@@ -17,7 +17,7 @@ import { summariesAiStep } from './summaries-step';
 import { textAiStep, type StoryTextSource } from './text-step';
 import { tiesAiStep } from './ties-step';
 
-const ASSEMBLE_VERSION = 2;
+const ASSEMBLE_VERSION = 3;
 
 /**
  * The pipeline name: the extraction version and every step's version, so a change to the text

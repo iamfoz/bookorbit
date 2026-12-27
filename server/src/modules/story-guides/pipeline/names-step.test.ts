@@ -9,8 +9,10 @@ import {
   NAMES_SCHEMA,
   NAMES_SHAPE,
   NAMES_SYSTEM,
+  REFERENCE_MAX_MENTIONS,
   bookFilter,
   checkNames,
+  countMentions,
   dropRoleNames,
   entryKind,
   nameCandidates,
@@ -235,7 +237,7 @@ describe('namesAiStep', () => {
 
   it('runs each passage on the fast slot after text', () => {
     const step = namesAiStep();
-    expect(step).toMatchObject({ id: 'names', version: 3, slot: 'fast', dependsOn: ['text'] });
+    expect(step).toMatchObject({ id: 'names', version: 4, slot: 'fast', dependsOn: ['text'] });
     expect(step.sequential).toBeFalsy();
     expect(step.units(fakeStepContext({ text: { book: text } }))).toEqual([{ id: 'c1p1' }, { id: 'c1p2' }]);
   });
@@ -327,6 +329,77 @@ describe('the saved public-domain replies', () => {
       narrators: 35,
     });
     expect(matched / inServerText).toBeGreaterThanOrEqual(0.98);
+  });
+});
+
+describe('countMentions', () => {
+  it('counts whole-word mentions of any of the names, a short name inside a longer one once', () => {
+    const text = 'Sherlock Holmes rose. “Holmes!” I cried; Mr. Holmes’s pipe lay by Holmesdale Road.';
+    expect(countMentions(text, ['Sherlock Holmes', 'Holmes'])).toBe(3);
+    expect(countMentions(text, ['Holmes', 'Sherlock Holmes', 'Holmes'])).toBe(3);
+    expect(countMentions(text, ['Watson'])).toBe(0);
+    expect(countMentions(text, [])).toBe(0);
+  });
+
+  it('leaves a name inside a longer name of another entry to that entry', () => {
+    const text = 'John Ferrier rode on. Ferrier spoke to Lucy Ferrier, and Lucy Ferrier smiled.';
+    expect(countMentions(text, ['John Ferrier', 'Ferrier'])).toBe(4);
+    expect(countMentions(text, ['John Ferrier', 'Ferrier'], undefined, ['Lucy Ferrier', 'Lucy'])).toBe(2);
+    expect(countMentions(text, ['Lucy Ferrier', 'Lucy'], undefined, ['John Ferrier', 'Ferrier'])).toBe(2);
+    expect(countMentions(text, ['Ferrier'], undefined, ['Ferrier', 'Lucy Ferrier'])).toBe(2);
+  });
+
+  it('counts a name with the case endings its language gives it', () => {
+    expect(countMentions('Boka szólt. Bokát hívták, és Bokának adták.', ['Boka'], storyLexicon('hu'))).toBe(3);
+  });
+});
+
+describe('how often a passage writes an entry, on the recorded replies', () => {
+  /** Entries two real builds of the book returned for these passages (DeepSeek-V4.1-Flash), as kept by the checks. */
+  const meta = { title: 'A Study in Scarlet', authors: ['Arthur Conan Doyle'] };
+  const recorded = {
+    c1p1: [entry('Sherlock Holmes', ['Holmes']), entry('Stamford'), entry('Murray'), entry('Afghanistan', [], 'place')],
+    c4p2: [entry('John Rance', ['Rance']), entry('Harry Murcher', ['Murcher']), entry('Norman Neruda'), entry('Chopin')],
+    c5p1: [entry('Enoch J. Drebber', ['Drebber']), entry('Holmes'), entry('Darwin'), entry('Charles'), entry('Philippe de Croy')],
+    c9p1: [entry('John Ferrier', ['Ferrier']), entry('Lucy Ferrier')],
+  };
+  const check = async (id: keyof typeof recorded, entries: RawNameEntry[] = recorded[id]) => {
+    const passage = (await labReplay()).text.passages.find((item) => item.id === id)!;
+    return checkNames({ narrator: null, entries }, passage, meta).entries;
+  };
+  const counts = (entries: { name: string; mentions: number }[]) => Object.fromEntries(entries.map((item) => [item.name, item.mentions]));
+
+  it('gives every kept entry its count, so a later step can tell a lead from a name dropped once', async () => {
+    expect(counts(await check('c1p1'))).toEqual({ 'Sherlock Holmes': 2, Stamford: 5, Murray: 1, Afghanistan: 1 });
+    expect(counts(await check('c4p2'))).toEqual({ 'John Rance': 7, 'Harry Murcher': 4, 'Norman Neruda': 1, Chopin: 1 });
+    expect(counts(await check('c5p1'))).toEqual({ 'Enoch J. Drebber': 2, Holmes: 3, Darwin: 1, Charles: 1, 'Philippe de Croy': 1 });
+  });
+
+  it('gives a shared surname to the entry whose full name is written, so a father is not counted for his daughter', async () => {
+    expect(counts(await check('c9p1'))).toEqual({ 'John Ferrier': 6, 'Lucy Ferrier': 3 });
+  });
+
+  it('loses no entry to the count: a real character named once is kept beside the allusions', async () => {
+    expect((await check('c1p1')).find((item) => item.name === 'Murray')).toMatchObject({ kind: 'character', mentions: 1 });
+    expect((await check('c5p1')).map((item) => item.kind)).toEqual(['character', 'character', 'character', 'character', 'character']);
+  });
+
+  it('files a person the model calls a reference as an idea, never dropping it', async () => {
+    const cited = recorded.c5p1.map((item) => (['Darwin', 'Charles'].includes(item.name) ? { ...item, kind: 'Reference' } : item));
+    const kinds = Object.fromEntries((await check('c5p1', cited)).map((item) => [item.name, item.kind]));
+    expect(kinds).toEqual({ 'Enoch J. Drebber': 'character', Holmes: 'character', Darwin: 'idea', Charles: 'idea', 'Philippe de Croy': 'character' });
+  });
+
+  it('keeps a name the passage writes often a character, whatever the model called it', async () => {
+    const cited = recorded.c4p2.map((item) => ({ ...item, kind: 'reference' }));
+    const result = await check('c4p2', cited);
+    expect(Object.fromEntries(result.map((item) => [item.name, item.kind]))).toEqual({
+      'John Rance': 'character',
+      'Harry Murcher': 'character',
+      'Norman Neruda': 'idea',
+      Chopin: 'idea',
+    });
+    expect(result.filter((item) => item.kind === 'character').every((item) => item.mentions > REFERENCE_MAX_MENTIONS)).toBe(true);
   });
 });
 

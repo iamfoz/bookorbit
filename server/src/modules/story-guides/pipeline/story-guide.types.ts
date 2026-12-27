@@ -24,6 +24,8 @@ export interface StoryNameEntry {
   what: string;
   /** Where the name and each alias first occur in the passage, by the name as written above. */
   at: Record<string, PassageSpan>;
+  /** How many times the passage writes the name or its aliases; absent on results saved before names version 4. */
+  mentions?: number;
 }
 
 /** `names`: one per passage. */
@@ -140,7 +142,10 @@ export type StoryTieDropReason =
   | 'points at itself'
   | 'quote not in the passage'
   | 'a side is not named near the quote'
-  | 'family only by a title';
+  | 'family only by a title'
+  | 'no family word in the quote'
+  | 'type not shown by the quote'
+  | 'the quote ties another name';
 
 /** `ties`: one per passage. */
 export interface StoryTiesResult {

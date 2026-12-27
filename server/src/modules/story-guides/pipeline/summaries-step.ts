@@ -1,7 +1,7 @@
 import type { AiRunContext, AiStep, AiStepContext, AiStepRequest } from '../../ai-jobs/ai-feature';
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
 import { askForJson, parseJsonReply, rewriteReply } from './json-reply';
-import { isPlaceholder, laterNames, linesUnits, namedLater, type LineNames, type LinesUnit } from './lines-step';
+import { isPlaceholder, laterNames, linesUnits, namedLater, checksCapitals, unknownNames, type LineNames, type LinesUnit } from './lines-step';
 import { ENGLISH_STORY_LEXICON, storyLexicon, writingIn, type StoryLexicon } from './story-lexicon';
 import { splitWords } from './name-text';
 import { unitText } from './profiles-step';
@@ -69,6 +69,8 @@ export function readSummaryAnswer(answer: Record<string, unknown>): string | nul
 export function summaryProblem(summary: string, names: LineNames): { reason: StorySummaryDropReason; detail: string } | null {
   const named = namedLater(summary, names);
   if (named.length > 0) return { reason: 'names-later-entity', detail: `names ${named.join(', ')}, not introduced yet` };
+  const unknown = unknownNames(summary, names);
+  if (unknown.length > 0) return { reason: 'names-later-entity', detail: `names ${unknown.join(', ')}, not introduced yet` };
   if (splitWords(summary).length > SUMMARY_MAX_WORDS) return { reason: 'too-long', detail: `is longer than ${SUMMARY_WORDS} words` };
   return null;
 }
@@ -155,7 +157,7 @@ export function summariesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'summaries',
-    version: 2,
+    version: 3,
     slot: 'fast',
     dependsOn: ['text', 'merge'],
     sequential: true,
@@ -170,12 +172,13 @@ export function summariesAiStep(): AiStep<StoryGuideSubject> {
     },
     async run(ctx, unit) {
       const { unit: summaryUnit, text, chapter, previous } = prepare(ctx, unit.id);
+      const language = ctx.subject.text.language;
       return writeSummary(
         ctx,
         summaryUnit.through,
         chapter,
         previous,
-        laterNames(summaryUnit.index, text, mergeResult(ctx), storyLexicon(ctx.subject.text.language)),
+        laterNames(summaryUnit.index, text, mergeResult(ctx), storyLexicon(language), checksCapitals(language)),
       );
     },
   };

@@ -205,6 +205,30 @@ describe('applyReview', () => {
     ]);
   });
 
+  it('takes no reveal from two names that are only near each other', () => {
+    for (const near of ['Holmes asked Jeff about Jefferson Hope.', 'Jeff was Jefferson Hope’s driver.', 'Jeff was not Jefferson Hope.']) {
+      const { id, review } = cabman(near);
+      const result = review([{ ids: [id('Jeff'), id('Jefferson Hope')], from: 3 }]);
+      expect(result.joins).toEqual([]);
+      expect(result.blocked.map((item) => item.reason)).toEqual(['reveal-without-quote', 'reveal-without-quote']);
+    }
+  });
+
+  it('dates a reveal where the text says it, not at the chapter the review guessed', () => {
+    const { id, review } = book(
+      [
+        ['Jeff drove the cab. Jefferson Hope sat in the cell.'],
+        ['Holmes asked Jeff about Jefferson Hope.'],
+        ['Jeff, better known as Jefferson Hope, confessed.'],
+      ],
+      { c1p1: [['Jeff'], ['Jefferson Hope']], c2p1: [['Jeff'], ['Jefferson Hope']], c3p1: [['Jeff'], ['Jefferson Hope']] },
+    );
+    const result = review([{ ids: [id('Jeff'), id('Jefferson Hope')], from: 2 }]);
+    expect(result.joins).toMatchObject([
+      { chapter: 3, reveal: true, at: { passage: 'c3p1', offset: 0, text: 'Jeff, better known as Jefferson Hope' } },
+    ]);
+  });
+
   it('keeps a reveal whose only quote is too long as two entries', () => {
     const { id, review } = cabman(`Jeff ${'and then the long road went on '.repeat(3)}to Jefferson Hope.`);
     expect(review([{ ids: [id('Jeff'), id('Jefferson Hope')], from: 3 }]).joins).toEqual([]);
@@ -245,6 +269,213 @@ describe('applyReview', () => {
     const result = review([{ ids: [id('Jeff'), id('Jeff Hope')] }]);
     expect(result.cast).toEqual([{ id: id('Jeff Hope'), name: 'Jeff Hope', kind: 'character', members: [id('Jeff Hope'), id('Jeff')] }]);
     expect(result.joins).toMatchObject([{ member: id('Jeff'), into: id('Jeff Hope'), chapter: 2, reveal: false }]);
+  });
+});
+
+describe('applyReview dating', () => {
+  const gregson = () =>
+    book([['Tobias Gregson wrote.'], ['Mr. Gregson came in.'], ['Gregson laughed.']], {
+      c1p1: [['Tobias Gregson']],
+      c2p1: [['Mr. Gregson']],
+      c3p1: [['Gregson']],
+    });
+
+  it('joins each member of a group where it first appears, not where the last one does', () => {
+    const { id, review } = gregson();
+    const result = review([{ ids: [id('Tobias Gregson'), id('Mr. Gregson'), id('Gregson')], from: 1 }]);
+    expect(result.joins).toMatchObject([
+      { member: id('Mr. Gregson'), into: id('Tobias Gregson'), chapter: 2, at: { passage: 'c2p1', text: 'Mr. Gregson' } },
+      { member: id('Gregson'), into: id('Tobias Gregson'), chapter: 3, at: { passage: 'c3p1', text: 'Gregson' } },
+    ]);
+  });
+
+  it('joins no member before the chapter the review gave', () => {
+    const { id, review } = gregson();
+    const result = review([{ ids: [id('Tobias Gregson'), id('Mr. Gregson'), id('Gregson')], from: 3 }]);
+    expect(result.joins).toMatchObject([
+      { member: id('Mr. Gregson'), chapter: 3, at: { passage: 'c3p1', text: 'Gregson' } },
+      { member: id('Gregson'), chapter: 3, at: { passage: 'c3p1', text: 'Gregson' } },
+    ]);
+  });
+});
+
+describe('applyReview generations', () => {
+  // The recorded run's entries for the Stangersons, with the book's sentences.
+  const stangersons = () =>
+    book(
+      [
+        ['Joseph Stangerson was named on the letters. Stangerson had sailed.'],
+        ['Mr. Joseph Stangerson was the private secretary. Stangerson was sought.'],
+        ['Nay, nay, Brother Stangerson, said the Elder who led them to his waggon. Stangerson nodded.'],
+        [
+          'She lay in the waggon of Elder Stangerson, with his son, a headstrong forward boy of twelve. Stangerson was one of the four principal Elders.',
+        ],
+        ['Stangerson has a son, and Drebber has a son, said Young. Stangerson, the Secretary, came later.'],
+      ],
+      {
+        c1p1: [['Joseph Stangerson', ['Stangerson']]],
+        c2p1: [['Mr. Joseph Stangerson', ['Stangerson']]],
+        c3p1: [['Brother Stangerson', ['Stangerson', 'Elder']]],
+        c4p1: [['Elder Stangerson', ['Stangerson']]],
+        c5p1: [['Stangerson', ['Secretary']]],
+      },
+    );
+  const members = (result: ReturnType<ReturnType<typeof book>['review']>) => result.cast.map((entity) => [...entity.members].sort((a, b) => a - b));
+
+  it('keeps a father apart from the son the review grouped him with', () => {
+    const { id, review } = stangersons();
+    const ids = ['Joseph Stangerson', 'Mr. Joseph Stangerson', 'Brother Stangerson', 'Elder Stangerson', 'Stangerson'].map(id);
+    const result = review([{ ids, from: 5 }]);
+    expect(members(result)).toEqual([
+      [id('Joseph Stangerson'), id('Mr. Joseph Stangerson'), id('Stangerson')],
+      [id('Brother Stangerson'), id('Elder Stangerson')],
+    ]);
+    expect(result.joins).toMatchObject([
+      { member: id('Mr. Joseph Stangerson'), into: id('Joseph Stangerson'), chapter: 2 },
+      { member: id('Elder Stangerson'), into: id('Brother Stangerson'), chapter: 4, at: { text: 'Elder Stangerson' } },
+      { member: id('Stangerson'), into: id('Joseph Stangerson'), chapter: 5 },
+    ]);
+  });
+
+  it('gives the elders no bare surname that a full-named person also carries', () => {
+    const { id, review } = stangersons();
+    const result = review([
+      { ids: [id('Joseph Stangerson'), id('Mr. Joseph Stangerson')], from: 2 },
+      { ids: [id('Brother Stangerson'), id('Elder Stangerson'), id('Stangerson')], from: 5 },
+    ]);
+    expect(members(result)).toEqual([
+      [id('Joseph Stangerson'), id('Mr. Joseph Stangerson')],
+      [id('Brother Stangerson'), id('Elder Stangerson')],
+      [id('Stangerson')],
+    ]);
+    expect(result.blocked).toContainEqual({ id: id('Stangerson'), reason: 'another-person' });
+  });
+
+  it('joins the two names of the elder without the review, and nothing else of the family', () => {
+    const { id, review } = stangersons();
+    expect(members(review([]))).toEqual([
+      [id('Joseph Stangerson'), id('Mr. Joseph Stangerson')],
+      [id('Brother Stangerson'), id('Elder Stangerson')],
+      [id('Stangerson')],
+    ]);
+  });
+
+  it('still joins an elder with a bare surname when nobody else carries it', () => {
+    const { id, review } = book([['Elder Kemball preached.'], ['Kemball sat.']], { c1p1: [['Elder Kemball']], c2p1: [['Kemball']] });
+    expect(review([{ ids: [id('Elder Kemball'), id('Kemball')], from: 2 }]).joins).toHaveLength(1);
+  });
+});
+
+describe('applyReview joins the names show without the review', () => {
+  const pairs = (result: ReturnType<ReturnType<typeof book>['review']>, merge: ReturnType<typeof book>['merge']) =>
+    result.joins.map((join) => `${merge.entities[join.member].name} > ${merge.entities[join.into].name} @ ${join.at.passage} ${join.at.text}`);
+
+  it('joins a name with and without its title where the later one first appears, as for Watson', () => {
+    const { review, merge } = book(
+      [['Watson was wounded.', 'This is Dr. Watson, said Stamford.'], ['Dr. Watson read.'], ['Doctor Watson read the papers.']],
+      {
+        c1p1: [['Watson']],
+        c1p2: [['Dr. Watson'], ['Stamford']],
+        c2p1: [['Dr. Watson']],
+        c3p1: [['Doctor Watson']],
+      },
+    );
+    expect(pairs(review([]), merge)).toEqual(['Watson > Dr. Watson @ c1p2 Dr. Watson', 'Doctor Watson > Dr. Watson @ c3p1 Doctor Watson']);
+    const late = review([{ ids: [0, 1, 3], from: 3 }]);
+    expect(pairs(late, merge)).toEqual(['Watson > Dr. Watson @ c1p2 Dr. Watson', 'Doctor Watson > Dr. Watson @ c3p1 Doctor Watson']);
+  });
+
+  it('joins a bare first name or surname to the one full name in the cast that has it', () => {
+    const { review, merge } = book(
+      [
+        ['Mr. Jefferson Hope was the cabman.'],
+        ['Wait till Jefferson comes.', 'Hope rode. Brigham Young spoke the terms.'],
+        ['Young himself came. Lucy Ferrier and John Ferrier sat. Ferrier rose.'],
+      ],
+      {
+        c1p1: [['Mr. Jefferson Hope']],
+        c2p1: [['Jefferson']],
+        c2p2: [['Hope'], ['Brigham Young']],
+        c3p1: [['Young'], ['Lucy Ferrier'], ['John Ferrier'], ['Ferrier']],
+      },
+    );
+    const result = review([]);
+    expect(pairs(result, merge)).toEqual([
+      'Jefferson > Mr. Jefferson Hope @ c2p1 Jefferson',
+      'Hope > Mr. Jefferson Hope @ c2p2 Hope',
+      'Young > Brigham Young @ c3p1 Young',
+    ]);
+    expect(result.blocked).toEqual([]);
+  });
+
+  it('leaves a bare name apart when two people could own it, or the chapters list it beside the full name', () => {
+    const { review } = book(
+      [
+        ['Mr. Bennet read to Mrs. Bennet. Bennet sighed.'],
+        ['Her name is Dennis, which Tom Dennis married her.'],
+        ['Mr. Gregson and Mrs. Gregson met Tobias Gregson.'],
+      ],
+      {
+        c1p1: [['Mr. Bennet'], ['Mrs. Bennet'], ['Bennet']],
+        c2p1: [['Dennis'], ['Tom Dennis']],
+        c3p1: [['Mr. Gregson'], ['Mrs. Gregson'], ['Tobias Gregson']],
+      },
+    );
+    expect(review([]).joins).toEqual([]);
+  });
+
+  it('joins an entry named by what the chapters call one other entry, in a chapter both are in', () => {
+    const { review, merge, id } = book(
+      [
+        ['He went to the City.'],
+        ['Our Prophet leads us. Brigham Young spoke.', 'Young came. The Prophet had spoken.'],
+        ['After his interview with the Mormon Prophet, Young waited. Salt Lake City, the City, slept.'],
+      ],
+      {
+        c1p1: [['City', [], 'place']],
+        c2p1: [['Prophet'], ['Brigham Young']],
+        c2p2: [['Young'], ['Prophet']],
+        c3p1: [
+          ['Young', ['Prophet', 'Mormon Prophet']],
+          ['Salt Lake City', ['City'], 'place'],
+        ],
+      },
+    );
+    const result = review([]);
+    // "Young" is tied to "Brigham Young" in chapter 2, and both to the entry with the most passages where chapter 3 calls Young the Prophet.
+    expect(pairs(result, merge)).toEqual(['Brigham Young > Prophet @ c3p1 Prophet', 'Young > Prophet @ c3p1 Prophet']);
+    expect(result.cast.find((entity) => entity.id === id('Prophet'))!.members).toEqual([id('Prophet'), id('Brigham Young'), id('Young')]);
+    expect(result.cast.find((entity) => entity.id === id('City'))!.members).toEqual([id('City')]);
+  });
+
+  it('does none of it outside English: not where names come in either order, are matched canonically or have two surnames', () => {
+    const { merge, text } = book([['Watson was wounded.', 'This is Dr. Watson.']], { c1p1: [['Watson']], c1p2: [['Dr. Watson']] });
+    for (const language of ['hu', 'fr', 'es']) expect(applyReview([], merge, text, storyLexicon(language)).joins).toEqual([]);
+    const spanish = book([['Juan García López llegó.'], ['López se fue.']], { c1p1: [['Juan García López']], c2p1: [['López']] });
+    expect(applyReview([], spanish.merge, spanish.text, storyLexicon('es')).joins).toEqual([]);
+  });
+
+  it('keeps a title word a title when the cast also puts it before a name', () => {
+    const texts = [['Edward King wrote.'], ['The King slept.']];
+    const plain = book(texts, { c1p1: [['Edward King']], c2p1: [['King']] });
+    expect(pairs(plain.review([]), plain.merge)).toEqual(['King > Edward King @ c2p1 King']);
+    const royal = book([...texts, ['King Henry woke.']], { c1p1: [['Edward King']], c2p1: [['King']], c3p1: [['King Henry']] });
+    expect(royal.review([]).joins).toEqual([]);
+    expect(royal.review([{ ids: [royal.id('King'), royal.id('Edward King')], from: 2 }]).blocked).toEqual([
+      { id: royal.id('King'), reason: 'honorific' },
+    ]);
+  });
+
+  it('reads a generation word that is all of a name as the name', () => {
+    const nickname = book([['Corrado Soprano sat.'], ['Corrado Soprano, known as Junior, laughed.']], {
+      c1p1: [['Corrado Soprano']],
+      c2p1: [['Corrado Soprano'], ['Junior']],
+    });
+    expect(pairs(nickname.review([{ ids: [nickname.id('Corrado Soprano'), nickname.id('Junior')], from: 2 }]), nickname.merge)).toEqual([
+      'Junior > Corrado Soprano @ c2p1 Junior',
+    ]);
+    const surname = book([['Elder drew.'], ['Mr. Elder smiled.']], { c1p1: [['Elder']], c2p1: [['Mr. Elder']] });
+    expect(pairs(surname.review([]), surname.merge)).toEqual(['Mr. Elder > Elder @ c2p1 Mr. Elder']);
   });
 });
 
@@ -320,7 +551,7 @@ describe('reviewAiStep', () => {
       JSON.stringify({ groups: [{ ids: [id('Jeff'), id('Jefferson Hope')], from: 2 }] }),
     );
     const step = reviewAiStep();
-    expect(step).toMatchObject({ id: 'review', version: 4, slot: 'careful', dependsOn: ['text', 'merge'] });
+    expect(step).toMatchObject({ id: 'review', version: 5, slot: 'careful', dependsOn: ['text', 'merge'] });
     expect(step.units(ctx)).toEqual([{ id: 'cast' }]);
     expect(step.fingerprint(ctx, { id: 'cast' })).toMatch(/^[0-9a-f]{64}$/);
     const result = await step.run(ctx, { id: 'cast' });
@@ -388,12 +619,23 @@ describe('the saved public-domain review', () => {
     expect(readReviewAnswer(parseJsonReply(replay.lab.review.raw) ?? {})).toHaveLength(replay.lab.review.groups.length);
     const sets = (groups: number[][]) => groups.map((ids) => [...ids].sort((a, b) => a - b).join(',')).sort();
     const labFinal = replay.lab.final as { ids: number[] }[];
-    expect(review.cast).toHaveLength(251);
-    expect(sets(review.cast.map((entity) => entity.members))).toEqual(sets(labFinal.map((entity) => entity.ids)));
+    // The lab joined "Elder Stangerson" with the bare "Stangerson" that is mostly his son, and left him apart from
+    // "Brother Stangerson"; it also kept "Kemball" and "Heber C. Kemball" as two.
+    const name = (id: number) => merge.entities[id].name;
+    expect([186, 203, 204, 227, 228].map(name)).toEqual(['Brother Stangerson', 'Elder Stangerson', 'Kemball', 'Stangerson', 'Heber C. Kemball']);
+    const expected = labFinal.map((entity) => entity.ids).filter((ids) => ![186, 203, 204, 227, 228].some((id) => ids.includes(id)));
+    expect(review.cast).toHaveLength(250);
+    expect(sets(review.cast.map((entity) => entity.members))).toEqual(sets([...expected, [186, 203], [204, 228], [227]]));
     expect(review.groups.map((group) => [group.ids, group.from])).toEqual(replay.lab.review.groups.map((group) => [group.ids, group.from]));
 
     const order = passageOrder(text);
-    expect(review.joins).toHaveLength(12);
+    expect(review.joins).toHaveLength(13);
+    // Watson is one entry from the passage that first says "Dr. Watson", not from chapter VI.
+    expect(review.joins.find((join) => name(join.member) === 'Watson')).toMatchObject({
+      into: 28,
+      chapter: 1,
+      at: { passage: 'c1p2', text: 'Dr. Watson' },
+    });
     expect(review.joins.filter((join) => join.reveal)).toHaveLength(0);
     for (const join of review.joins) {
       const sighting = firstSighting(merge.entities[join.member], order);
@@ -405,6 +647,8 @@ describe('the saved public-domain review', () => {
       { id: 156, reason: 'shared-surname' },
       { id: 163, reason: 'shared-surname' },
       { id: 202, reason: 'honorific' },
+      { id: 203, reason: 'another-person' },
+      { id: 227, reason: 'another-person' },
     ]);
   });
 });

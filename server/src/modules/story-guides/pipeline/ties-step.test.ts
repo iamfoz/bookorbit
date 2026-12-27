@@ -28,6 +28,7 @@ import {
   tiesRequest,
   type FilledNarrator,
   type PlacedTie,
+  type StoryTieCues,
 } from './ties-step';
 
 function passage(
@@ -198,6 +199,220 @@ describe('checkTies', () => {
   });
 });
 
+describe('acceptance checks on ties recorded from A Study in Scarlet', () => {
+  const word = (list: string) => new RegExp(`^(?:${list})$`, 'u');
+  const within = (list: string) => new RegExp(`(?<![\\p{L}\\p{N}_])(?:${list})(?![\\p{L}\\p{N}_])`, 'iu');
+  const cues: StoryTieCues = {
+    cue: {
+      parent_of: within('fathers?|mothers?|parents?|sons?|daughters?|child|children|adopted'),
+      sibling_of: within('brothers?|sisters?|siblings?|twins?'),
+    },
+    holder: {
+      works_for: { a: word('servants?|orderly|orderlies|secretary|secretaries'), b: word('employers?|masters?|mistress(?:es)?') },
+      parent_of: { a: word('father|mother'), b: word('sons?|daughters?|child|children') },
+    },
+  };
+  const withCues = { ...storyLexicon('en'), tieCues: cues };
+  const withoutCues = { ...storyLexicon('en'), tieCues: undefined };
+  const reasons = (result: ReturnType<typeof checkTies>) => result.dropped.map((item) => item.reason as string);
+  const sides = (result: ReturnType<typeof checkTies>) => result.kept.map((item) => `${item.a} ${item.type} ${item.b}`);
+
+  it('needs a family word in the quote of a family tie by birth', () => {
+    const text = [
+      '“Sally lives in lodgings at 3, Mayfield Place, Peckham.”',
+      '“And your name is?”',
+      '“My name is Sawyer, hers is Dennis, which Tom Dennis married her.”',
+      'John Ferrier and the little girl who had been adopted as his daughter went on with Lucy Ferrier.',
+    ].join('\n');
+    const { check } = passage(text, [['Sawyer'], ['Dennis', ['Tom Dennis']], ['Sally'], ['John Ferrier'], ['Lucy Ferrier']]);
+    const result = check(
+      tie('Sawyer', 'parent_of', 'Dennis', 'hers is Dennis'),
+      tie('Dennis', 'spouse_of', 'Sally', 'which Tom Dennis married her'),
+      tie('John Ferrier', 'parent_of', 'Lucy Ferrier', 'adopted as his daughter'),
+      tie('Sawyer', 'friend_of', 'Dennis', 'hers is Dennis'),
+    );
+    expect(reasons(result)).toEqual(['no family word in the quote']);
+    expect(sides(result)).toEqual(['Dennis spouse_of Sally', 'John Ferrier parent_of Lucy Ferrier', 'Sawyer friend_of Dennis']);
+  });
+
+  it('takes a marriage or a betrothal shown without a family word', () => {
+    const text = [
+      'Jefferson Hope threw the bridle over the fence and strode up the pathway.',
+      '“I am off, Lucy,” he said; “I won’t ask you to come with me now, but will you be ready to come when I am here again?”',
+      'Mr. Dursley and Mrs. Dursley were proud. Mr. and Mrs. Dursley, of number four, were normal.',
+    ].join('\n');
+    const { check } = passage(text, [['Jefferson Hope'], ['Lucy'], ['Mr. Dursley'], ['Mrs. Dursley']]);
+    const result = check(
+      tie('Jefferson Hope', 'betrothed_to', 'Lucy', 'will you be ready to come when I am here again'),
+      tie('Mr. Dursley', 'spouse_of', 'Mrs. Dursley', 'Mr. and Mrs. Dursley, of number four'),
+      tie('Jefferson Hope', 'sibling_of', 'Lucy', 'will you be ready to come when I am here again'),
+    );
+    expect(reasons(result)).toEqual(['no family word in the quote']);
+    expect(sides(result)).toEqual(['Jefferson Hope betrothed_to Lucy', 'Mr. Dursley spouse_of Mrs. Dursley']);
+  });
+
+  it('drops a tie whose quote gives the named side to another name of the missing side’s sort', () => {
+    const text = [
+      'John Rance sat down. “I met Harry Murcher, him who has the Holland Grove beat, and we stood together.”',
+      'Dr. Watson sat skipping over the pages of Henri Murger’s “Vie de Bohème.”',
+      'Both belonged to the Latter Day Saints, and Jefferson Hope, the deceased prisoner, hails also from Salt Lake City.',
+    ].join('\n');
+    const { check } = passage(text, [
+      ['John Rance'],
+      ['Harry Murcher'],
+      ['Holland Grove', [], 'place'],
+      ['Dr. Watson'],
+      ['Henri Murger'],
+      ['Vie de Bohème', [], 'object'],
+      ['Latter Day Saints', [], 'group'],
+      ['Jefferson Hope', ['Hope']],
+      ['Salt Lake City', [], 'place'],
+    ]);
+    const result = check(
+      tie('John Rance', 'works_for', 'Holland Grove', 'Harry Murcher, him who has the Holland Grove beat'),
+      tie('Dr. Watson', 'owns', 'Vie de Bohème', 'pages of Henri Murger’s “Vie de Bohème'),
+      tie('Jefferson Hope', 'member_of', 'Latter Day Saints', 'Hope, the deceased prisoner, hails also from Salt Lake City'),
+      tie('Harry Murcher', 'works_for', 'Holland Grove', 'Harry Murcher, him who has the Holland Grove beat'),
+      tie('Henri Murger', 'owns', 'Vie de Bohème', 'Henri Murger’s “Vie de Bohème'),
+      tie('Jefferson Hope', 'lives_at', 'Salt Lake City', 'hails also from Salt Lake City'),
+    );
+    expect(reasons(result)).toEqual(['the quote ties another name', 'the quote ties another name', 'the quote ties another name']);
+    expect(sides(result)).toEqual([
+      'Harry Murcher works_for Holland Grove',
+      'Henri Murger owns Vie de Bohème',
+      'Jefferson Hope lives_at Salt Lake City',
+    ]);
+  });
+
+  it('keeps a list of the same sort, a name that is the named side again and a quote that names neither side', () => {
+    const text = [
+      '“Sally lives in lodgings at 3, Mayfield Place, Peckham.”',
+      '“Let me introduce you to Mr. Jefferson Hope, the murderer of Enoch Drebber and of Joseph Stangerson.”',
+      'On the fly-leaf of ‘De Jure inter Gentes’ is written ‘Ex libris Guliolmi Whyte.’ I wonder who William Whyte was.',
+      'Jefferson Hope had been janitor and sweeper out of the laboratory at York College.',
+    ].join('\n');
+    const { check } = passage(text, [
+      ['Sally'],
+      ['Mayfield Place', [], 'place'],
+      ['Peckham', [], 'place'],
+      ['Jefferson Hope'],
+      ['Enoch Drebber'],
+      ['Joseph Stangerson'],
+      ['De Jure inter Gentes', [], 'object'],
+      ['Ex libris Guliolmi Whyte', [], 'object'],
+      ['William Whyte'],
+      ['York College', [], 'group'],
+    ]);
+    const result = check(
+      tie('Sally', 'lives_at', 'Peckham', 'Mayfield Place, Peckham'),
+      tie('Jefferson Hope', 'enemy_of', 'Joseph Stangerson', 'the murderer of Enoch Drebber and of Joseph Stangerson'),
+      tie('William Whyte', 'owns', 'De Jure inter Gentes', 'written ‘Ex libris Guliolmi Whyte'),
+      tie('Jefferson Hope', 'works_for', 'York College', 'janitor and sweeper out of the laboratory'),
+    );
+    expect(result.dropped).toEqual([]);
+    expect(result.kept).toHaveLength(4);
+  });
+
+  it('turns a tie round when a role word beside a name names the other side, where the lexicon has the words', () => {
+    const text = [
+      'I should have fallen into the hands of the Ghazis had it not been for the courage shown by Murray, my orderly, who threw me across a pack-horse.',
+      'He was accompanied in his travels by his private secretary, Mr. Joseph Stangerson. Enoch Drebber paid the bill.',
+      'Stangerson was a quiet reserved man, but his employer, I am sorry to say, was far otherwise.',
+    ].join('\n');
+    const entries: SyntheticEntry[] = [['Murray'], ['Joseph Stangerson', ['Stangerson']], ['Enoch Drebber']];
+    const watson = { name: 'Dr. Watson', names: ['Dr. Watson', 'watson'], entity: 7 };
+    const recorded = [
+      tie('Dr. Watson', 'works_for', 'Murray', 'Murray, my orderly'),
+      tie('Joseph Stangerson', 'works_for', 'Enoch Drebber', 'accompanied in his travels by his private secretary'),
+      tie('Enoch Drebber', 'works_for', 'Joseph Stangerson', 'accompanied in his travels by his private secretary'),
+      tie('Joseph Stangerson', 'works_for', 'Enoch Drebber', 'his employer'),
+    ];
+    const told = passage(text, entries, undefined, watson, withCues).check(...recorded);
+    expect(told.dropped).toEqual([]);
+    expect(sides(told)).toEqual([
+      'Murray works_for Dr. Watson',
+      'Joseph Stangerson works_for Enoch Drebber',
+      'Joseph Stangerson works_for Enoch Drebber',
+      'Joseph Stangerson works_for Enoch Drebber',
+    ]);
+    expect(told.kept[0]).toMatchObject({ aEntity: 0, bEntity: 7, evidence: 'quote' });
+    // A lexicon without the words leaves every direction as the model gave it.
+    expect(sides(passage(text, entries, undefined, watson, withoutCues).check(...recorded))).toEqual([
+      'Dr. Watson works_for Murray',
+      'Joseph Stangerson works_for Enoch Drebber',
+      'Enoch Drebber works_for Joseph Stangerson',
+      'Joseph Stangerson works_for Enoch Drebber',
+    ]);
+  });
+
+  it('reads no direction where a side stands on each hand of the role words', () => {
+    const text = 'There came Enoch Drebber, his secretary Stangerson and a porter. Then Drebber, his secretary, Mr. Stangerson, and I sat down.';
+    const { check } = passage(text, [['Enoch Drebber', ['Drebber']], ['Stangerson']], undefined, undefined, withCues);
+    const result = check(
+      tie('Stangerson', 'works_for', 'Enoch Drebber', 'Enoch Drebber, his secretary Stangerson'),
+      tie('Stangerson', 'works_for', 'Enoch Drebber', 'Drebber, his secretary, Mr. Stangerson'),
+    );
+    expect(sides(result)).toEqual(['Stangerson works_for Enoch Drebber', 'Stangerson works_for Enoch Drebber']);
+  });
+
+  it('does not read a role from a name that only stands near the word', () => {
+    const text = '“On your head be it, Alice!” cried her mother, and Madame Charpentier wept. Her father, Tom said, was at sea.';
+    const { check } = passage(text, [['Alice'], ['Madame Charpentier'], ['Tom']], undefined, undefined, withCues);
+    const result = check(
+      tie('Madame Charpentier', 'parent_of', 'Alice', 'Alice!” cried her mother'),
+      tie('Madame Charpentier', 'parent_of', 'Tom', 'Her father, Tom said'),
+    );
+    expect(sides(result)).toEqual(['Madame Charpentier parent_of Alice', 'Madame Charpentier parent_of Tom']);
+  });
+
+  it('drops a family tie whose quote shows another family type, where the lexicon has the words', () => {
+    const text = [
+      '“I next called upon Madame Charpentier. Her daughter was in the room, too.” Arthur Charpentier was away.',
+      '“I guess you are the daughter of John Ferrier,” he said to Lucy Ferrier.',
+      '“You have murdered your brother,” Alice said of Arthur Charpentier.',
+    ].join('\n');
+    const entries: SyntheticEntry[] = [['Madame Charpentier'], ['Arthur Charpentier'], ['John Ferrier'], ['Lucy Ferrier'], ['Alice']];
+    const recorded = [
+      tie('Arthur Charpentier', 'sibling_of', 'Madame Charpentier', 'Her daughter was in the room, too'),
+      tie('Lucy Ferrier', 'sibling_of', 'John Ferrier', 'the daughter of John Ferrier'),
+      tie('John Ferrier', 'parent_of', 'Lucy Ferrier', 'the daughter of John Ferrier'),
+      tie('Arthur Charpentier', 'sibling_of', 'Alice', 'You have murdered your brother'),
+    ];
+    const result = passage(text, entries, undefined, undefined, withCues).check(...recorded);
+    expect(reasons(result)).toEqual(['type not shown by the quote', 'type not shown by the quote']);
+    expect(sides(result)).toEqual(['John Ferrier parent_of Lucy Ferrier', 'Arthur Charpentier sibling_of Alice']);
+    expect(passage(text, entries, undefined, undefined, withoutCues).check(...recorded).kept).toHaveLength(4);
+  });
+
+  it('has the words for English, and none for marriage or for kin named by a title', () => {
+    const text = [
+      'I should have fallen into the hands of the Ghazis had it not been for the courage shown by Murray, my orderly, who threw me across a pack-horse.',
+      '“I next called upon Madame Charpentier. Her daughter was in the room, too.” Arthur Charpentier was away.',
+      'Jefferson Hope strode up the pathway. “I am off, Lucy,” he said; “will you be ready to come when I am here again?”',
+      'His Aunt Petunia hugged Harry Potter.',
+    ].join('\n');
+    const entries: SyntheticEntry[] = [
+      ['Murray'],
+      ['Madame Charpentier'],
+      ['Arthur Charpentier'],
+      ['Jefferson Hope'],
+      ['Lucy'],
+      ['Aunt Petunia'],
+      ['Harry Potter'],
+    ];
+    const watson = { name: 'Dr. Watson', names: ['Dr. Watson', 'watson'], entity: 9 };
+    const result = passage(text, entries, undefined, watson).check(
+      tie('Dr. Watson', 'works_for', 'Murray', 'Murray, my orderly'),
+      tie('Arthur Charpentier', 'sibling_of', 'Madame Charpentier', 'Her daughter was in the room, too'),
+      tie('Jefferson Hope', 'betrothed_to', 'Lucy', 'will you be ready to come when I am here again'),
+      tie('Aunt Petunia', 'aunt_or_uncle_of', 'Harry Potter', 'His Aunt Petunia hugged Harry Potter'),
+    );
+    expect(reasons(result)).toEqual(['type not shown by the quote']);
+    expect(sides(result)).toEqual(['Murray works_for Dr. Watson', 'Jefferson Hope betrothed_to Lucy', 'Aunt Petunia aunt_or_uncle_of Harry Potter']);
+    for (const language of ['es', 'hu', 'fr']) expect(storyLexicon(language).tieCues).toBeUndefined();
+  });
+});
+
 describe('narratorFill', () => {
   it('gives a first-person passage with no narrator its chapter’s, else the book’s when there is one', () => {
     const me = 'I walked. My feet hurt and I sat. Mary Morstan waved at me.';
@@ -257,6 +472,38 @@ describe('shipTies', () => {
     ]);
   });
 
+  it('drops an owns between two the book ties by family or love, and the weaker of two blood ties', () => {
+    const { kept, dropped } = shipTies(
+      [
+        placed('ann', 'parent_of', 'bo', 0),
+        placed('ann', 'owns', 'bo', 1),
+        placed('bo', 'owns', 'ann', 2),
+        placed('bo', 'sibling_of', 'ann', 3),
+        placed('cy', 'loves', 'ann', 4),
+        placed('cy', 'owns', 'ann', 5),
+        placed('ann', 'owns', 'inn', 6),
+        placed('bo', 'sibling_of', 'cy', 7),
+        placed('cy', 'parent_of', 'bo', 8),
+        placed('cy', 'parent_of', 'bo', 9),
+      ],
+      kindOf,
+    );
+    expect(kept.map((item) => `${item.a} ${item.type} ${item.b}`)).toEqual(['ann parent_of bo', 'cy loves ann', 'ann owns inn', 'cy parent_of bo']);
+    expect(dropped.map((item) => `${item.a} ${item.type} ${item.b}: ${item.reason}`)).toEqual([
+      'ann owns bo: owns a relative',
+      'bo owns ann: owns a relative',
+      'ann sibling_of bo: another blood tie between the same two',
+      'cy owns ann: owns a relative',
+      'bo sibling_of cy: another blood tie between the same two',
+    ]);
+  });
+
+  it('keeps an owns beside a family tie that its kinds rule out', () => {
+    const { kept, dropped } = shipTies([placed('ann', 'parent_of', 'inn', 0), placed('ann', 'owns', 'inn', 1)], kindOf);
+    expect(kept.map((item) => `${item.a} ${item.type} ${item.b}`)).toEqual(['ann owns inn']);
+    expect(dropped.map((item) => item.reason)).toEqual(['kind']);
+  });
+
   it('allows the kinds the shared registry allows', () => {
     for (const type of STORY_GUIDE_TIE_TYPES) {
       const { kept } = shipTies([placed('ann', type.type, 'bo')], (key) => (key === 'ann' ? type.from[0] : type.to[0]));
@@ -275,7 +522,7 @@ describe('tiesAiStep', () => {
     const reply = JSON.stringify({ relations: [tie('Holmes', 'friend_of', 'Watson', 'Holmes and Watson shared rooms')] });
     const ctx = fakeStepContext(results, () => reply);
     const step = tiesAiStep();
-    expect(step).toMatchObject({ id: 'ties', version: 4, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
+    expect(step).toMatchObject({ id: 'ties', version: 5, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
     expect(step.sequential).toBeFalsy();
     expect(step.units(ctx)).toEqual([{ id: 'c1p1' }]);
     expect(step.fingerprint(ctx, { id: 'c1p1' })).toMatch(/^[0-9a-f]{64}$/);
@@ -348,7 +595,9 @@ describe('the saved public-domain ties', () => {
     // lab's own text every decision and evidence kind matches.
     expect({ candidates, agree }).toEqual({ candidates: 77, agree: 67 });
     expect(new Set(differ.map((line) => line.split(' -> ')[0]))).toEqual(new Set(['a side is not named near the quote']));
-    expect(differ.every((line) => /-> (paragraph|nearby)$/.test(line))).toBe(true);
+    // "I guess she is now" (John Ferrier parent_of Lucy) has both sides near and no family word.
+    const outcomes = differ.map((line) => line.split(' -> ')[1]);
+    expect(outcomes.filter((outcome) => !/^(paragraph|nearby)$/.test(outcome))).toEqual(['no family word in the quote']);
   });
 
   it('ships the lab’s relations from the ties it kept, each allowed by the registry', async () => {
@@ -397,7 +646,8 @@ it('rejects a French family title as sole evidence without reusing the Spanish r
   const step = tiesAiStep();
   const es = ctx('es');
   const fr = ctx('fr');
-  expect(await step.run(es, unit)).toMatchObject({ kept: [{ type: 'aunt_or_uncle_of' }] });
+  // Spanish does not know "Tante" as a title, and no longer takes a family tie whose quote has no family word.
+  expect(await step.run(es, unit)).toMatchObject({ kept: [], dropped: [{ reason: 'no family word in the quote' }] });
   expect(await step.run(fr, unit)).toMatchObject({ kept: [], dropped: [{ reason: 'family only by a title' }] });
   expect(step.fingerprint(fr, unit)).not.toBe(step.fingerprint(es, unit));
   expect(step.fingerprint(ctx('en'), unit)).toBe(step.fingerprint(es, unit));

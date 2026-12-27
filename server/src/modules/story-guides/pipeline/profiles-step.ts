@@ -1,7 +1,17 @@
 import type { AiStep, AiStepContext, AiStepRequest } from '../../ai-jobs/ai-feature';
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
 import { askForJson, parseJsonReply, rewriteReply } from './json-reply';
-import { isPlaceholder, laterNames, linesRows, linesUnits, namedLater, type LineNames, type LinesUnit } from './lines-step';
+import {
+  isPlaceholder,
+  laterNames,
+  linesRows,
+  linesUnits,
+  namedLater,
+  checksCapitals,
+  unknownNames,
+  type LineNames,
+  type LinesUnit,
+} from './lines-step';
 import { nameKey, splitWords } from './name-text';
 import { mergeResult, reviewResult, textResult } from './step-context';
 import { ENGLISH_STORY_LEXICON, storyLexicon, writingIn, type StoryLexicon } from './story-lexicon';
@@ -16,9 +26,13 @@ import type {
 } from './story-guide.types';
 import type { TextStepResult } from './text-step';
 
-/** What the prompt asks for. A profile is checked against `PROFILE_MAX_WORDS`, which leaves the model some slack. */
+/**
+ * What the prompt asks for. A profile is checked against `PROFILE_MAX_WORDS`, which leaves the model
+ * half as much again: a profile dropped for its length leaves the character's older one in place,
+ * and most of those dropped at a hundred words were the ones telling a main character's fate.
+ */
 export const PROFILE_WORDS = 80;
-export const PROFILE_MAX_WORDS = 100;
+export const PROFILE_MAX_WORDS = 120;
 export const PROFILES_MAX_OUTPUT_TOKENS = 12000;
 /** Other names a row lists, so the model can tell who "Albus" or "the Headmaster" is in the chapter. */
 const MAX_ALIASES = 6;
@@ -178,7 +192,10 @@ export function readProfilesAnswer(answer: Record<string, unknown>, lexicon: Sto
 export function profileProblem(profile: string, names: LineNames): { reason: StoryProfileDropReason; detail: string } | null {
   const named = namedLater(profile, names);
   if (named.length > 0) return { reason: 'names-later-entity', detail: `names ${named.join(', ')}, who has not been introduced yet` };
-  if (splitWords(profile).length > PROFILE_MAX_WORDS) return { reason: 'too-long', detail: `is longer than ${PROFILE_WORDS} words` };
+  const unknown = unknownNames(profile, names);
+  if (unknown.length > 0) return { reason: 'names-later-entity', detail: `names ${unknown.join(', ')}, not introduced yet` };
+  const words = splitWords(profile).length;
+  if (words > PROFILE_MAX_WORDS) return { reason: 'too-long', detail: `is ${words} words, longer than ${PROFILE_WORDS} words` };
   if ((names.lexicon ?? ENGLISH_STORY_LEXICON).narrator.test(profile)) return { reason: 'narrator', detail: 'says "the narrator" instead of a name' };
   return null;
 }
@@ -294,7 +311,7 @@ export function profilesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'profiles',
-    version: 4,
+    version: 5,
     slot: 'fast',
     dependsOn: ['text', 'merge', 'review'],
     sequential: true,
@@ -308,12 +325,13 @@ export function profilesAiStep(): AiStep<StoryGuideSubject> {
     },
     async run(ctx, unit) {
       const { unit: profilesUnit, text, merge, rows, chapter } = prepare(ctx, unit.id);
+      const language = ctx.subject.text.language;
       return writeProfiles(
         ctx,
         profilesUnit.through,
         chapter,
         rows,
-        laterNames(profilesUnit.index, text, merge, storyLexicon(ctx.subject.text.language)),
+        laterNames(profilesUnit.index, text, merge, storyLexicon(language), checksCapitals(language)),
       );
     },
   };

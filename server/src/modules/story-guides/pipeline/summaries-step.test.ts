@@ -88,6 +88,15 @@ describe('summary checks', () => {
     expect(summaryProblem('Jeff tells Holmes he is Jefferson Hope.', laterNames(2, text, merge))).toBeNull();
   });
 
+  it('fails a summary using a name the text read so far never does, and passes it once the text has', () => {
+    const text = syntheticText([['Whatever have you been doing with yourself, Watson? asked Stamford.'], ['John Rance met Watson.']]);
+    const merge = mergeNames(text.passages, syntheticNames(text, { c1p1: [['Watson'], ['Stamford']], c2p1: [['John Rance'], ['Watson']] }));
+    const summary = 'Invalided home, John Watson meets Stamford.';
+    expect(summaryProblem(summary, laterNames(0, text, merge))).toEqual({ reason: 'names-later-entity', detail: 'names John, not introduced yet' });
+    expect(summaryProblem('Invalided home, Watson meets Stamford.', laterNames(0, text, merge))).toBeNull();
+    expect(summaryProblem(summary, laterNames(1, text, merge))).toBeNull();
+  });
+
   it('fails a summary over 120 words', () => {
     expect(summaryProblem(Array.from({ length: 121 }, () => 'word').join(' '), none)).toEqual({
       reason: 'too-long',
@@ -226,7 +235,7 @@ describe('summariesAiStep', () => {
   const step = summariesAiStep();
 
   it('chains the lines units in order on the fast slot, reading the merge only for names', () => {
-    expect(step).toMatchObject({ id: 'summaries', version: 2, slot: 'fast', sequential: true, dependsOn: ['text', 'merge'] });
+    expect(step).toMatchObject({ id: 'summaries', version: 3, slot: 'fast', sequential: true, dependsOn: ['text', 'merge'] });
   });
 
   it('has exactly the units of the lines step', () => {
@@ -266,6 +275,15 @@ describe('summariesAiStep', () => {
     const ctx = () => fakeStepContext({ text: { book: text }, merge: { book: merge } }, () => reply('Jefferson Hope tells Holmes the truth.'));
     expect(await step.run(ctx(), { id: 'c1' })).toMatchObject({ text: null, dropped: { reason: 'names-later-entity' } });
     expect(await step.run(ctx(), { id: 'c3' })).toMatchObject({ text: 'Jefferson Hope tells Holmes the truth.', dropped: null });
+  });
+
+  it('keeps a summary with a name the book prints only in a heading the passages leave out', async () => {
+    // The real chapter 1 summary says "John Watson"; the book has "John H. Watson" only in the heading of Part I.
+    const text = syntheticText([['Whatever have you been doing with yourself, Watson? asked Stamford.'], ['John Rance met Watson.']]);
+    const merge = mergeNames(text.passages, syntheticNames(text, { c1p1: [['Watson'], ['Stamford']], c2p1: [['John Rance'], ['Watson']] }));
+    const summary = 'Invalided home, John Watson meets Stamford.';
+    const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } }, () => reply(summary));
+    expect(await step.run(ctx, { id: 'c1' })).toEqual({ through: { chapter: 1, part: null }, text: summary, dropped: null, rewritten: false });
   });
 });
 

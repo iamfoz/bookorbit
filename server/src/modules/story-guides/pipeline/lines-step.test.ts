@@ -17,7 +17,9 @@ import {
   linesRows,
   linesState,
   linesUnits,
+  ownLexicon,
   readLinesAnswer,
+  unknownNames,
   writeLines,
   type LinesRow,
 } from './lines-step';
@@ -307,7 +309,7 @@ describe('linesAiStep', () => {
     const results = (lines: Record<string, unknown>) => ({ text: { book: text }, merge: { book: merge }, review: { cast: review }, lines });
     const ctx = fakeStepContext(results({ c1: first }), () => reply({ Holmes: 'Consulting detective' }));
     const step = linesAiStep();
-    expect(step).toMatchObject({ id: 'lines', version: 1, slot: 'fast', sequential: true, dependsOn: ['text', 'merge', 'review'] });
+    expect(step).toMatchObject({ id: 'lines', version: 2, slot: 'fast', sequential: true, dependsOn: ['text', 'merge', 'review'] });
     expect(step.units(ctx)).toEqual([{ id: 'c1' }, { id: 'c2' }, { id: 'c3' }]);
     expect(await step.run(ctx, { id: 'c2' })).toEqual({
       through: { chapter: 2, part: null },
@@ -344,7 +346,8 @@ describe('the saved public-domain lines', () => {
       }
     }
     expect(written).toBe(111);
-    expect(flagged).toEqual(['6 Wiggins: names-later-entity', '7 Enoch J. Drebber: names-later-entity']);
+    // "Murdered American boarder" was flagged too, for a cast entry "American" first anchored later, though chapter 3 says "American".
+    expect(flagged).toEqual(['6 Wiggins: names-later-entity']);
   });
 
   it('writes no line that names an entity before its anchor when the model answers with the lab’s lines', async () => {
@@ -373,7 +376,7 @@ describe('the saved public-domain lines', () => {
       written: results.reduce((sum, result) => sum + result.lines.length, 0),
       rewritten: results.reduce((sum, result) => sum + result.rewritten, 0),
       dropped: results.flatMap((result) => result.dropped.map((line) => `${result.through.chapter} ${line.name}: ${line.reason}`)),
-    }).toEqual({ rows: 141, written: 107, rewritten: 2, dropped: ['6 Wiggins: names-later-entity', '7 Enoch J. Drebber: names-later-entity'] });
+    }).toEqual({ rows: 140, written: 107, rewritten: 1, dropped: ['6 Wiggins: names-later-entity'] });
   });
 });
 
@@ -432,5 +435,94 @@ describe('French identity lines', () => {
       rewritten: 1,
     });
     expect(ctx.requests).toHaveLength(2);
+  });
+});
+
+/** Sentences of A Study in Scarlet, and the cast entries two real builds made of them. */
+describe('names the text has already used', () => {
+  function scarlet() {
+    const text = syntheticText([
+      [
+        'There was a card bearing the name of Enoch J. Drebber, of Cleveland. Gregson had a stud of an American pattern. ' +
+          'Hope was all that Gregson had left. We are the Mormons, said the constable to Madame Charpentier.',
+      ],
+      ['Mr. Jefferson Hope, the murderer of Enoch Drebber, was an American. Drebber knew Hope. John Rance saw Lucy.'],
+    ]);
+    const names = syntheticNames(text, {
+      c1p1: [['Enoch J. Drebber'], ['Gregson'], ['Madame Charpentier']],
+      c2p1: [['Jefferson Hope'], ['Enoch Drebber'], ['American', [], 'group'], ['Drebber'], ['Hope'], ['John Rance'], ['Lucy']],
+    });
+    return laterNames(0, text, mergeNames(text.passages, names));
+  }
+
+  it('does not take a name the unit has printed for a later one, whichever entry first holds it', () => {
+    const names = scarlet();
+    expect(names.later.map((name) => name.text)).toEqual(expect.arrayContaining(['American', 'Drebber', 'Enoch Drebber', 'Hope']));
+    expect(lineProblem('Murdered American boarder from Cleveland', names)).toBeNull();
+    expect(lineProblem('Detective who found letters addressed to Drebber', names)).toBeNull();
+  });
+
+  it('takes a later name for a shorter form of one already met', () => {
+    expect(lineProblem('Private secretary of Enoch Drebber', scarlet())).toBeNull();
+  });
+
+  it('takes the full stop of a title or of an initial inside a name for no sentence end, but that of a lone capital for one', () => {
+    const text = syntheticText([
+      ['Gregson read a letter from Arthur H. Staunton. He asked for Mr. Stangerson. Nobody was as glad as I. Hope was gone.'],
+      ['Staunton met Stangerson. Hope came.'],
+    ]);
+    const names = syntheticNames(text, { c1p1: [['Gregson']], c2p1: [['Staunton'], ['Stangerson'], ['Hope']] });
+    const later = laterNames(0, text, mergeNames(text.passages, names));
+    expect(lineProblem('Detective who read letters of Staunton and Stangerson', later)).toBeNull();
+    expect(lineProblem('Detective hunting Hope', later)?.detail).toBe('names Hope, who the notes have not introduced yet');
+    expect(unknownNames('Detective who distrusts Mr. Moriarty and Arthur H. Staunton', later)).toEqual(['Moriarty']);
+  });
+
+  it('does not take a later name with a title the name already met lacks for that name', () => {
+    const text = syntheticText([['Letters lay there for Joseph Stangerson.'], ['Brother Stangerson spoke. Mrs. Stangerson wept.']]);
+    const names = syntheticNames(text, { c1p1: [['Joseph Stangerson']], c2p1: [['Brother Stangerson'], ['Mrs. Stangerson']] });
+    const later = laterNames(0, text, mergeNames(text.passages, names));
+    expect(lineProblem('Husband of Mrs. Stangerson', later)?.detail).toBe('names Mrs. Stangerson, who the notes have not introduced yet');
+    expect(lineProblem('Son of Brother Stangerson', later)?.detail).toBe('names Brother Stangerson, who the notes have not introduced yet');
+  });
+
+  it('still fails a later name the text has only as the first word of a sentence, and one it has not at all', () => {
+    const names = scarlet();
+    expect(lineProblem('Detective hunting Hope', names)?.detail).toBe('names Hope, who the notes have not introduced yet');
+    expect(lineProblem('Detective who questions Lucy', names)?.detail).toBe('names Lucy, who the notes have not introduced yet');
+  });
+
+  it('fails a capitalised word the text read so far never uses, as a name from outside the book', () => {
+    const names = scarlet();
+    expect(unknownNames('Wounded in Afghanistan, John Watson meets Gregson and Professor Moriarty', names)).toEqual([
+      'Afghanistan',
+      'John',
+      'Watson',
+      'Moriarty',
+    ]);
+    expect(lineProblem('Rival of Moriarty', names)).toEqual({
+      reason: 'names-later-entity',
+      detail: 'names Moriarty, which the notes have not introduced yet',
+    });
+  });
+
+  it('leaves alone the first word of a sentence, a word the text has in another case or with another ending, and the lexicon’s title words', () => {
+    const names = scarlet();
+    expect(
+      unknownNames('Rescued by a Mormon caravan. Lodger of the Charpentiers, whom Constable Gregson and Inspector Gregson met on Tuesday', names),
+    ).toEqual([]);
+  });
+
+  it('takes a written word whose ending changed the accent before it for the word the text has', () => {
+    const text = syntheticText([['Gregson met Boka in the street.'], ['Lucy came.']]);
+    const later = laterNames(0, text, mergeNames(text.passages, syntheticNames(text, { c1p1: [['Gregson'], ['Boka']], c2p1: [['Lucy']] })));
+    expect(unknownNames('Detective who follows Bokát and Csónakost', later)).toEqual(['Csónakost']);
+  });
+
+  it('checks no capitals without the text, or where the lexicon stands in for another language', () => {
+    const names = scarlet();
+    expect(unknownNames('Rival of Moriarty', { ...names, read: undefined })).toEqual([]);
+    expect(unknownNames('Ein Detektiv in London, Rivale von Moriarty', { ...names, capitals: false })).toEqual([]);
+    expect([ownLexicon('en'), ownLexicon(null), ownLexicon('fr'), ownLexicon('de'), ownLexicon('en-GB')]).toEqual([true, true, true, false, false]);
   });
 });

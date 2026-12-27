@@ -1,5 +1,6 @@
 import type { StoryGuideTieType } from '@bookorbit/types';
 
+import type { StoryTieCues } from './ties-step';
 import { FAMILY_AND_ROLE_WORDS, HONORIFICS, HONORIFIC_ONLY, NAME_PREFIX_WORDS, NUMBER_ONLY, TITLES, WORD_CHAR, WORD_EDGE } from './name-text';
 
 /**
@@ -17,6 +18,8 @@ export interface StoryLexicon {
   surnameParticles?: ReadonlySet<string>;
   honorificOnly: ReadonlySet<string>;
   honorifics: ReadonlySet<string>;
+  /** Words that mark the older or the younger of two namesakes ("Elder Drebber", "Drebber Junior"). */
+  generationWords: { elder: ReadonlySet<string>; younger: ReadonlySet<string> };
   familyAndRoleWords: ReadonlySet<string>;
   /** Pronouns: never a name, so never an alias ("He", "Them"). */
   pronouns: ReadonlySet<string>;
@@ -40,6 +43,13 @@ export interface StoryLexicon {
   thirdPerson: RegExp;
   /** Words that say in the text that one name is another ("known as", "née"), for the review's joins. */
   aliasCue: RegExp;
+  /**
+   * Whether the words between two names say that the two are one ("Jeff was Jefferson Hope"), given what
+   * follows the second name; a reveal is dated by it.
+   */
+  identityLink: (between: string, after: string) => boolean;
+  /** Words for the ties step's type and direction checks; a language without them gets neither check. */
+  tieCues?: StoryTieCues;
   /** Lines, profiles and summaries. */
   narrator: RegExp;
   hedge: RegExp;
@@ -59,6 +69,12 @@ export interface StoryLexicon {
    */
   nameFold: (word: string) => string;
   canonicalNameMatches?: boolean;
+  /**
+   * Whether a name is written titles first, then the given name, then the surname. Its last word is then a surname even
+   * when it is also a title word ("Brigham Young"), and a bare first name or surname can be matched to the one full
+   * name that has it.
+   */
+  givenNameFirst?: boolean;
   /**
    * For a language whose names take case endings in the text: a regex source for an already escaped
    * name with the endings it can carry ("Boka", "Bokát"). Null where names stand as they are.
@@ -100,6 +116,32 @@ const EN_AUNT_OR_UNCLE = '(?:great[- ])*(?:aunt|aunty|auntie|uncle)';
 const EN_GRANDPARENT = '(?:great[- ])*(?:gran|granny|grandma|grandpa|grandmother|grandfather|nan|nana)';
 const EN_FIRST_PERSON_WORDS = ['i', 'my', 'me', 'mine', 'myself', "i'm", "i've", "i'd", "i'll"];
 const EN_HONORIFIC_PREFIX = 'Mr|Mrs|Ms|Dr|St';
+const cueWord = (list: string) => new RegExp(`^(?:${list})$`, 'u');
+const cueWithin = (list: string) => new RegExp(`${WORD_EDGE}(?:${list})${WORD_EDGE}`, 'iu');
+// A parent or sibling tie must show its own sort ("daughter" is no sibling). Marriage and betrothal are told without such a word, and
+// an aunt, uncle, cousin or grandparent often only by the title in the name ("His Aunt Petunia"), so those have no cue.
+const EN_TIE_CUES: StoryTieCues = {
+  cue: {
+    parent_of: cueWithin(
+      `fathers?|mothers?|parents?|sons?|daughters?|child|children|kids?|baby|mum|mom|mommy|mummy|dad|daddy|da|ma|pa|papa|mama|` +
+        `step${WORD_CHAR}+|adopted|born|heir|firstborn|eldest|youngest`,
+    ),
+    sibling_of: cueWithin(`brothers?|sisters?|siblings?|twins?|half-${WORD_CHAR}+|step(?:brother|sister)s?`),
+  },
+  holder: {
+    works_for: {
+      a: cueWord(
+        'servants?|orderly|orderlies|secretary|secretaries|maids?|handmaids?|butlers?|valets?|clerks?|assistants?|housekeepers?|' +
+          'footm[ae]n|coachm[ae]n|stewards?|employees?|apprentices?|squires?|governess(?:es)?',
+      ),
+      b: cueWord('employers?|masters?|mistress(?:es)?|boss(?:es)?'),
+    },
+    parent_of: {
+      a: cueWord('father|mother|stepfather|stepmother|mum|mom|mommy|mummy|dad|daddy|papa|mama'),
+      b: cueWord('sons?|daughters?|child|children|stepsons?|stepdaughters?'),
+    },
+  },
+};
 // Dashes as escapes: the source holds no em dash characters.
 const EN_QUOTE_EDGE_CHARS = '"\'.,;:!?…\u2014\u2013-()';
 
@@ -111,7 +153,17 @@ const EN_PRONOUNS = new Set(
 );
 
 const EN_ALIAS_CUE =
-  'known as|also called|so called|whom \\w+ called|who (?:was|is) called|nicknamed|n[ée]e|alias|aka|a\\.k\\.a|formerly|better known|now called|now known|otherwise known';
+  'known as|also called|so called|whom \\w+ called|who (?:was|is) called|nicknamed|n[ée]e|alias|aka|a\\.k\\.a|formerly|better known|now called|now known|otherwise known|' +
+  'real name|true name|none other than|no other than|one and the same';
+// "Jeff was Jefferson Hope", never "Jeff was not Hope" or "Jeff was Hope's driver".
+const EN_IDENTITY_LINK = new RegExp(
+  `^[\\s,]*(?:(?:who|that)\\s+)?(?:is|was|am|are|were|has been|had been|turned out to be|proved to be)` +
+    `(?:\\s+(?:really|truly|indeed|actually|also|in fact|in truth|in reality|himself|herself))*(?:\\s+(?:mr|mrs|ms|miss|dr|sir|lady|lord)\\.?)?[\\s,]*$`,
+  'iu',
+);
+const ES_IDENTITY_LINK =
+  /^[\s,]*(?:(?:que|quien)\s+)?(?:es|era|fue|soy|son|eran|result[oó] ser)(?:\s+(?:en realidad|realmente|en verdad|tambi[eé]n))*[\s,]*$/iu;
+const englishIdentityLink = (between: string, after: string) => EN_IDENTITY_LINK.test(between) && !/^(?:['’]s|-)/u.test(after);
 const ES_ALIAS_CUE =
   'conocid[oa]s? (?:como|por)|tambi[ée]n conocid[oa]|llamad[oa]s?|apodad[oa]s?|alias|nacid[oa]|antes (?:llamad|conocid)[oa]|a quien(?:es)? llamab[a-z]*';
 
@@ -135,6 +187,7 @@ export const ENGLISH_STORY_LEXICON: StoryLexicon = {
   namePrefixWords: NAME_PREFIX_WORDS,
   honorificOnly: HONORIFIC_ONLY,
   honorifics: HONORIFICS,
+  generationWords: { elder: new Set(words('elder senior sr snr')), younger: new Set(words('younger junior jr jnr')) },
   familyAndRoleWords: FAMILY_AND_ROLE_WORDS,
   pronouns: EN_PRONOUNS,
   roleOnly: EN_ROLE_ONLY,
@@ -142,9 +195,9 @@ export const ENGLISH_STORY_LEXICON: StoryLexicon = {
   connectives: new Set(['the', 'and']),
   numberOnly: NUMBER_ONLY,
   houseWords: ['house'],
-  run: capitalRun(EN_HONORIFIC_PREFIX, '[A-Z]'),
+  run: capitalRun(EN_HONORIFIC_PREFIX, '\\p{Lu}'),
   sentenceStart: /(?:^|[.!?…]["”’]?\s+|["“]\s*)\n?$/u,
-  lowerWord: new RegExp(`(?<!${WORD_CHAR})[a-z][\\p{L}\\p{N}_’'-]*`, 'gu'),
+  lowerWord: new RegExp(`(?<!${WORD_CHAR})\\p{Ll}[\\p{L}\\p{N}_’'-]*`, 'gu'),
   pronounRuns: new Set(['I', 'I’m', 'I’ve', 'I’ll', 'I’d', 'Mr', 'Mrs']),
   dialogue: /“[^”]*”|"[^"\n]*"/gu,
   firstPerson: new RegExp(
@@ -153,10 +206,12 @@ export const ENGLISH_STORY_LEXICON: StoryLexicon = {
   ),
   thirdPerson: new RegExp(`${WORD_EDGE}(?:he|she|him|her|his|hers|himself|herself)${WORD_EDGE}`, 'giu'),
   aliasCue: new RegExp(`${WORD_EDGE}(?:${EN_ALIAS_CUE})${WORD_EDGE}`, 'iu'),
+  identityLink: englishIdentityLink,
+  tieCues: EN_TIE_CUES,
   narrator: new RegExp(`${WORD_EDGE}the narrator${WORD_EDGE}`, 'iu'),
   hedge: new RegExp(`${WORD_EDGE}or${WORD_EDGE}`, 'iu'),
   placeholder: /^(?:none|unknown|n\/?a|no (?:identity )?line|not (?:stated|known))$/iu,
-  kinTitle: new RegExp(`${WORD_EDGE}(?:${EN_KIN_WORDS.map(anyCase).join('|')})\\s+[A-Z]`, 'u'),
+  kinTitle: new RegExp(`${WORD_EDGE}(?:${EN_KIN_WORDS.map(anyCase).join('|')})\\s+\\p{Lu}`, 'u'),
   familyWords: new RegExp(`${WORD_EDGE}(?:${EN_FAMILY})${WORD_EDGE}`, 'iu'),
   possessiveKin: new RegExp(EN_POSSESSIVE_KIN, 'iu'),
   elderTitle: {
@@ -165,13 +220,14 @@ export const ENGLISH_STORY_LEXICON: StoryLexicon = {
   },
   tieStop: new Set([...HONORIFICS, ...FAMILY_AND_ROLE_WORDS, 'the', 'of', 'and', 'mr', 'mrs', 'ms', 'miss']),
   firstPersonWords: EN_FIRST_PERSON_WORDS,
-  nameToken: /[A-Za-z][\p{L}\p{N}_']*/gu,
+  nameToken: /\p{L}[\p{L}\p{N}_']*/gu,
   quoteEdgeChars: EN_QUOTE_EDGE_CHARS,
   nameFold: (word) => word,
   nameInflection: null,
   caseStems: () => [],
   namesRule: null,
   eitherNameOrder: false,
+  givenNameFirst: true,
 };
 
 // Spanish. Words are given with and without accents, since older texts and OCR drop them.
@@ -234,6 +290,8 @@ export const SPANISH_STORY_LEXICON: StoryLexicon = {
   namePrefixWords: union(NAME_PREFIX_WORDS, ES_NAME_PREFIX_WORDS),
   honorificOnly: union(HONORIFIC_ONLY, ES_HONORIFIC_ONLY),
   honorifics: ES_HONORIFIC_SET,
+  // "Sr" is "señor" here, never "senior".
+  generationWords: { elder: new Set(words('senior sénior')), younger: new Set(words('junior júnior jr')) },
   familyAndRoleWords: ES_FAMILY_SET,
   pronouns: union(EN_PRONOUNS, words('él el ella ellos ellas nosotros nosotras vosotros vosotras usted ustedes yo tú')),
   roleOnly: union(EN_ROLE_ONLY, [...ES_FAMILY_AND_ROLE_WORDS, ...ES_ROLE_ONLY]),
@@ -252,6 +310,7 @@ export const SPANISH_STORY_LEXICON: StoryLexicon = {
   firstPerson: new RegExp(`${WORD_EDGE}(?:yo|me|mi|mí|mis|conmigo|mío|mía|míos|mías)${WORD_EDGE}`, 'giu'),
   thirdPerson: new RegExp(`${WORD_EDGE}(?:él|ella|su|sus|suyo|suya|suyos|suyas|consigo|le|les)${WORD_EDGE}`, 'giu'),
   aliasCue: new RegExp(`${WORD_EDGE}(?:${EN_ALIAS_CUE}|${ES_ALIAS_CUE})${WORD_EDGE}`, 'iu'),
+  identityLink: (between, after) => englishIdentityLink(between, after) || ES_IDENTITY_LINK.test(between),
   narrator: new RegExp(`${WORD_EDGE}(?:the narrator|el narrador|la narradora)${WORD_EDGE}`, 'iu'),
   hedge: new RegExp(`${WORD_EDGE}(?:or|o|u)${WORD_EDGE}`, 'iu'),
   placeholder:
@@ -428,6 +487,7 @@ export const HUNGARIAN_STORY_LEXICON: StoryLexicon = {
   namePrefixWords: union(NAME_PREFIX_WORDS, HU_NAME_PREFIX_WORDS),
   honorificOnly: union(HONORIFIC_ONLY, HU_HONORIFIC_ONLY),
   honorifics: HU_HONORIFIC_SET,
+  generationWords: { elder: new Set(words('id idősebb idősb senior')), younger: new Set(words('ifj ifjabb junior jr')) },
   familyAndRoleWords: HU_FAMILY_SET,
   roleOnly: union(EN_ROLE_ONLY, [...HU_FAMILY_AND_ROLE_WORDS, ...HU_ROLE_ONLY]),
   pronouns: union(EN_PRONOUNS, words('én te ő mi ti ők ön önök maga maguk')),
@@ -448,6 +508,7 @@ export const HUNGARIAN_STORY_LEXICON: StoryLexicon = {
   narrator: new RegExp(`${WORD_EDGE}(?:the narrator|narrátor${WORD_CHAR}*|elbeszélő${WORD_CHAR}*)${WORD_EDGE}`, 'iu'),
   hedge: new RegExp(`${WORD_EDGE}(?:or|vagy|avagy)${WORD_EDGE}`, 'iu'),
   aliasCue: new RegExp(`${WORD_EDGE}(?:${EN_ALIAS_CUE}|${HU_ALIAS_CUE})${WORD_EDGE}`, 'iu'),
+  identityLink: () => false,
   placeholder:
     /^(?:none|unknown|n\/?a|no (?:identity )?line|not (?:stated|known)|nincs(?: adat| információ| sor)?|ismeretlen|nem ismert|nem tudni|semmi)$/iu,
   kinTitle: new RegExp(
@@ -509,6 +570,7 @@ export const FRENCH_STORY_LEXICON: StoryLexicon = {
   surnameParticles: new Set(['de', 'du', 'des', 'la', 'le']),
   honorificOnly: union(HONORIFIC_ONLY, words('majesté altesse excellence éminence seigneurie')),
   honorifics: union(HONORIFICS, FR_HONORIFICS),
+  generationWords: { elder: new Set(words('senior')), younger: new Set(words('junior jr')) },
   familyAndRoleWords: union(FAMILY_AND_ROLE_WORDS, [...FR_HONORIFICS, ...FR_ROLES]),
   roleOnly: union(EN_ROLE_ONLY, [...FR_HONORIFICS, ...FR_ROLES, ...FR_PRONOUNS, ...words('le la les un une des du cet cette')]),
   pronouns: union(EN_PRONOUNS, FR_PRONOUNS),
@@ -526,6 +588,8 @@ export const FRENCH_STORY_LEXICON: StoryLexicon = {
   dialogue: /“[^”]*”|"[^"\n]*"|«[^»]*»|^[ \t]*[\u2014\u2013\u2015].*$/gmu,
   firstPerson: new RegExp(`${WORD_EDGE}(?:je|j(?=['’])|me|m(?=['’])|moi|mon|ma|mes)${WORD_EDGE}`, 'giu'),
   thirdPerson: new RegExp(`${WORD_EDGE}(?:il|elle|ils|elles|lui|eux|leur|leurs|son|sa|ses)${WORD_EDGE}`, 'giu'),
+  identityLink: () => false,
+  tieCues: undefined,
   aliasCue: new RegExp(`^[\\s,:«»“”"]*(?:${FR_ALIAS_CUE}|(?:also )?known as|(?:is|was) (?:also )?(?:called|nicknamed)|aka)[\\s,:«»“”"]*$`, 'iu'),
   narrator: new RegExp(`${WORD_EDGE}(?:the narrator|(?:le |la )?narrat(?:eur|rice))${WORD_EDGE}`, 'iu'),
   hedge: new RegExp(`${WORD_EDGE}(?:ou|peut-être|il se peut|semble|semblait)${WORD_EDGE}`, 'iu'),
@@ -547,6 +611,7 @@ export const FRENCH_STORY_LEXICON: StoryLexicon = {
   quoteEdgeChars: `${EN_QUOTE_EDGE_CHARS}«»“”`,
   nameFold: (word) => word.normalize('NFC'),
   canonicalNameMatches: true,
+  givenNameFirst: false,
   namesRule:
     'Keep French names exactly as printed, including accents, particles, apostrophes and hyphens. M., Mme, Mlle, Dr and Dre are titles. ' +
     'Keep namesakes separate. If the text disambiguates two people by a role next to their shared name, keep that exact wording with each name. ' +

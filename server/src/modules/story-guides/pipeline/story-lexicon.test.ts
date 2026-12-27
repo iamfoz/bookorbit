@@ -56,8 +56,12 @@ describe('story lexicon', () => {
       expect(listed).not.toContain('Ud');
     });
 
-    it('reads English accents out of the checklist as before', () => {
-      expect(nameCandidates('They met Óscar in town. Óscar smiled.')).not.toContain('Óscar');
+    it('lists a name that starts with an accented capital in an English book too', () => {
+      expect(nameCandidates('They met Óscar in town. Óscar smiled.')).toContain('Óscar');
+      expect(nameCandidates('He saw Éowyn ride out. He spoke to Östen and to Łukasz Nowak.')).toEqual(
+        expect.arrayContaining(['Éowyn', 'Östen', 'Łukasz Nowak']),
+      );
+      expect(nameCandidates('Élan was all he had. His élan carried them.')).not.toContain('Élan');
     });
   });
 
@@ -139,7 +143,8 @@ describe('story lexicon', () => {
   describe('Spanish ties', () => {
     it('reads accented names and leaves out titles and family words', () => {
       expect([...nameTokens(['Ángela', 'Doña Perfecta', 'tía Remedios'], es)]).toEqual(['ángela', 'perfecta', 'remedios']);
-      expect([...nameTokens(['Ángela'])]).toEqual(['ngela']);
+      expect([...nameTokens(['Ángela'])]).toEqual(['ángela']);
+      expect([...nameTokens(['Éowyn of Rohan', 'Østergaard'])]).toEqual(['éowyn', 'rohan', 'østergaard']);
     });
 
     it('finds a quote whatever Spanish punctuation edges it', () => {

@@ -2,7 +2,16 @@ import type { StoryGuideEntityKind } from '@bookorbit/types';
 
 import type { AiStep } from '../../ai-jobs/ai-feature';
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
-import { callingWords, familyPart, mostCommon, nameKey, namePattern, namesConflict as namesConflictIn, ownWords as ownWordsIn } from './name-text';
+import {
+  callingWords,
+  familyPart,
+  generationOf,
+  mostCommon,
+  nameKey,
+  namePattern,
+  namesConflict as namesConflictIn,
+  ownWords as ownWordsIn,
+} from './name-text';
 import { ENGLISH_STORY_LEXICON, storyLexicon, type StoryLexicon } from './story-lexicon';
 import { namesResults, textResult } from './step-context';
 import type { StoryGuideSubject } from './story-guide-subject';
@@ -25,7 +34,8 @@ export function entityKind(entity: Pick<StoryMergedEntity, 'kinds'>): StoryGuide
  * both are groups. A bare first name goes to the person its entry names in full, or, when several
  * people share it, to the one seen last in the chapter; a titled one ("Mr. Drake") only by its exact
  * name. A full name never joins a person whose name conflicts with it, and a person never collects
- * another person's name as an alias.
+ * another person's name as an alias, nor a full-named one a name that marks another generation ("Elder Drebber") from
+ * an entry that does not name them in full.
  */
 export function mergeNames(
   passages: readonly StoryPassage[],
@@ -154,7 +164,16 @@ export function mergeNames(
           // A one-word name a person already goes by alone ("Drake") stays theirs, even when it is also this entry's surname.
           const anotherPersonsWord =
             either && other !== undefined && other !== target && person(other) && theirs.length === 1 && ownWords(entities[other].name).length === 1;
-          if (anotherPerson || anotherFirstName || anotherPersonsWord) continue;
+          // "Elder Drebber" from a bare "Drebber" entry that went to "Enoch Drebber" is the father: only an entry that names
+          // the person in full gives them a name that marks a generation.
+          const mark = generationOf(name, lexicon.generationWords);
+          const anotherGeneration =
+            mark !== null &&
+            mark !== generationOf(entity.name, lexicon.generationWords) &&
+            own.length < 2 &&
+            mine.length >= 2 &&
+            theirs.some((word) => mine.includes(word));
+          if (anotherPerson || anotherFirstName || anotherPersonsWord || anotherGeneration) continue;
         }
         const match = matchKey(name);
         if (!entity.names.has(match)) {
@@ -269,7 +288,7 @@ function add<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
 export function mergeAiStep(): AiStep<StoryGuideSubject> {
   return {
     id: 'merge',
-    version: 5,
+    version: 6,
     slot: null,
     dependsOn: ['text', 'names'],
     units: () => [{ id: 'book' }],

@@ -5,6 +5,9 @@ import { hashOf } from '../../ai-jobs/ai-fingerprint';
 import { splitWhileTooLong } from '../../ai-jobs/ai-split';
 import { askForJson } from './json-reply';
 import {
+  CANONICAL_WORD_CHAR,
+  WORD_CHAR,
+  escapeRegExp,
   locateName,
   nameComparison,
   nameKey,
@@ -379,7 +382,39 @@ export function entryKind(kind: string): StoryGuideEntityKind {
   return KINDS.has(plain) ? (plain as StoryGuideEntityKind) : 'idea';
 }
 
-/** Every code check on one passage's answer, and where each kept name first occurs in it. */
+/**
+ * How many times a text writes any of one entry's names, as whole words. A short name inside a longer
+ * one of the same entry ("Holmes" in "Sherlock Holmes") counts once, and one inside a longer name of
+ * another entry ("Ferrier" in "Lucy Ferrier") is not counted: it is that entry's mention.
+ */
+export function countMentions(
+  text: string,
+  names: readonly string[],
+  lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
+  others: readonly string[] = [],
+): number {
+  const canonical = !!lexicon.canonicalNameMatches;
+  const fold = (list: readonly string[]) => [...new Set(list.map((name) => nameComparison(name, canonical)).filter(Boolean))];
+  const own = new Set(fold(names));
+  if (own.size === 0) return 0;
+  const forms = [...own, ...fold(others).filter((form) => !own.has(form))].sort((a, b) => b.length - a.length);
+  const word = canonical ? CANONICAL_WORD_CHAR : WORD_CHAR;
+  const inflect = lexicon.nameInflection;
+  const any = forms.map((form, at) => `(?<n${at}>${inflect ? inflect(escapeRegExp(form)) : escapeRegExp(form)})`).join('|');
+  let count = 0;
+  for (const match of nameSearchText(text, canonical).text.matchAll(new RegExp(`(?<!${word})(?:${any})(?!${word})`, 'gu'))) {
+    if (forms.some((form, at) => match.groups?.[`n${at}`] !== undefined && own.has(form))) count += 1;
+  }
+  return count;
+}
+
+/** A kind for a person the chapter only cites. The prompt does not offer it yet; an answer that uses it is filed as an idea. */
+export const REFERENCE_KIND = 'reference';
+
+/** A name the passage writes more often than this is no passing reference, whatever the model called it. */
+export const REFERENCE_MAX_MENTIONS = 3;
+
+/** Every code check on one passage's answer, where each kept name first occurs in it and how often it is written. */
 export function checkNames(
   answer: NamesAnswer,
   passage: StoryPassage,
@@ -410,7 +445,12 @@ export function checkNames(
         : matches.find((match) => nameComparison(match.text, false) === nameComparison(entry.name, false));
       if (chosen) at[entry.name] = chosen;
     }
-    return [{ name: entry.name, aliases: entry.aliases.filter((alias) => at[alias]), kind: entryKind(entry.kind), what: entry.what, at }];
+    const written = entry.aliases.filter((alias) => at[alias]);
+    const others = kept.flatMap((other) => (other === entry ? [] : [other.name, ...other.aliases]));
+    const mentions = Math.max(1, countMentions(passage.text, [entry.name, ...written], lexicon, others));
+    const cited = entry.kind.trim().toLowerCase() === REFERENCE_KIND;
+    const kind = cited && mentions > REFERENCE_MAX_MENTIONS ? 'character' : entryKind(entry.kind);
+    return [{ name: entry.name, aliases: written, kind, what: entry.what, at, mentions }];
   });
   const byName = new Map<string, string>();
   const ambiguous = new Set<string>();
@@ -436,7 +476,7 @@ function bookOf(subject: StoryGuideSubject): NamesBook {
 export function namesAiStep(): AiStep<StoryGuideSubject> {
   return {
     id: 'names',
-    version: 3,
+    version: 4,
     slot: 'fast',
     dependsOn: ['text'],
     units: (ctx) => textResult(ctx).passages.map((passage) => ({ id: passage.id })),

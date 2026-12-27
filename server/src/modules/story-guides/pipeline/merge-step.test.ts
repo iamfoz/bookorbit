@@ -85,6 +85,33 @@ describe('mergeNames', () => {
     expect(result.placement.c1p4).toEqual({ john: 1, 'john rance': 1 });
   });
 
+  it('gives a full-named person no alias that marks another generation, as the recorded run did for Drebber', () => {
+    const result = merge(
+      [
+        ['Enoch J. Drebber lay dead. Drebber was of Cleveland.'],
+        ['This here is the son of Elder Drebber, said Drebber. Shall I tell Brother Drebber?', 'Smith Senior sat by Smith.'],
+      ],
+      {
+        c1p1: [['Enoch J. Drebber', ['Drebber']]],
+        c2p1: [['Drebber', ['Elder Drebber', 'Brother Drebber']]],
+        c2p2: [['Smith', ['Smith Senior']]],
+      },
+    );
+    expect(result.entities.map((entity) => entity.name)).toEqual(['Enoch J. Drebber', 'Smith']);
+    expect(names(result.entities[0])).toEqual(['enoch j drebber', 'drebber', 'brother drebber']);
+    expect(names(result.entities[1])).toEqual(['smith', 'smith senior']);
+    expect(result.placement.c2p1).toEqual({ drebber: 0, 'elder drebber': 0, 'brother drebber': 0 });
+  });
+
+  it('keeps a name that marks a generation when the entry names the person in full', () => {
+    const result = merge([['William Pitt, whom men called Pitt the Elder, spoke.', 'Kevin Price, now Elder Price, preached.']], {
+      c1p1: [['William Pitt', ['Pitt the Elder']]],
+      c1p2: [['Kevin Price', ['Elder Price']]],
+    });
+    expect(names(result.entities[0])).toEqual(['william pitt', 'pitt the elder']);
+    expect(names(result.entities[1])).toEqual(['kevin price', 'elder price']);
+  });
+
   it('takes the kind most entries gave, ties to the first', () => {
     const result = merge([['Baker Street. Baker Street.', 'Baker Street!', 'Baker Street?']], {
       c1p1: [['Baker Street', [], 'place']],
@@ -130,7 +157,7 @@ describe('mergeAiStep', () => {
     const results = Object.fromEntries(syntheticNames(text, { c1p1: [['Mary']], c1p2: [['Mary']] }));
     const ctx = fakeStepContext({ text: { book: text }, names: results });
     const step = mergeAiStep();
-    expect(step).toMatchObject({ id: 'merge', version: 5, slot: null, dependsOn: ['text', 'names'] });
+    expect(step).toMatchObject({ id: 'merge', version: 6, slot: null, dependsOn: ['text', 'names'] });
     expect(step.units(ctx)).toEqual([{ id: 'book' }]);
     expect(await step.run(ctx, { id: 'book' })).toEqual(mergeNames(text.passages, new Map(Object.entries(results))));
     expect(ctx.requests).toHaveLength(0);

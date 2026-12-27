@@ -1,4 +1,4 @@
-import { storyGuideTieType, type StoryGuideEntityKind, type StoryGuideTieType } from '@bookorbit/types';
+import { STORY_GUIDE_TIE_TYPES, storyGuideTieType, type StoryGuideEntityKind, type StoryGuideTieType } from '@bookorbit/types';
 
 import type { AiStep, AiStepRequest } from '../../ai-jobs/ai-feature';
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
@@ -84,6 +84,23 @@ export const TIES_MAX_OUTPUT_TOKENS = 6000;
 /** One side may be named in the quote's paragraph and the other this many characters before it ("His aunt and uncle"). */
 export const TIE_WINDOW = 1500;
 
+/** How far before and after the quote a name standing beside a role word is read ("his private secretary", then ", Mr. Joseph Stangerson"). */
+const TIE_ROLE_REACH = 40;
+
+/**
+ * The words a language gives the type and direction checks, as `tieCues` on its lexicon. A language
+ * without them gets neither check.
+ */
+export interface StoryTieCues {
+  /** Per type, a word the quote must hold besides the names ("brother" for sibling_of), tested on the quote. */
+  cue: Partial<Record<StoryGuideTieType, RegExp>>;
+  /**
+   * Per directed type, the role words that name each side, each tested on one lowercase word:
+   * for works_for `a` is who serves ("orderly") and `b` who is served ("employer").
+   */
+  holder: Partial<Record<StoryGuideTieType, { a: RegExp; b: RegExp }>>;
+}
+
 /** The narrator a first-person passage with none of its own takes from its chapter or the book. */
 export interface FilledNarrator {
   name: string;
@@ -106,6 +123,8 @@ export interface TiesCast {
   canonicalOwners?: TieOwner[];
   /** Entry name to all its names. */
   namesOf: Map<string, string[]>;
+  /** Entry name to its kind in this passage. */
+  kindOf?: Map<string, StoryGuideEntityKind>;
   /** The "Names" list sent with the passage. */
   lines: string[];
   narrator: string | null;
@@ -123,11 +142,13 @@ export function tiesCast(
 ): TiesCast {
   const lookup = new Map<string, string>();
   const namesOf = new Map<string, string[]>();
+  const kindOf = new Map<string, StoryGuideEntityKind>();
   const canonicalOwners: TieOwner[] | undefined = lexicon.canonicalNameMatches ? [] : undefined;
   const lines: string[] = [];
   for (const entry of names.entries) {
     const all = [entry.name, ...entry.aliases];
     namesOf.set(entry.name, all);
+    kindOf.set(entry.name, entry.kind);
     canonicalOwners?.push({ name: entry.name, names: all });
     for (const name of all) if (!lookup.has(nameKey(name))) lookup.set(nameKey(name), entry.name);
     lines.push(`${entry.name} (${entry.kind})` + (entry.aliases.length > 0 ? `, also ${entry.aliases.join(', ')}` : ''));
@@ -140,11 +161,12 @@ export function tiesCast(
     canonicalOwners?.push({ name: fill.name, names: [fill.name, ...fill.names], filledEntity: fill.entity });
     if (!namesOf.has(fill.name)) {
       namesOf.set(fill.name, fill.names);
+      kindOf.set(fill.name, 'character');
       for (const name of fill.names) if (!lookup.has(nameKey(name))) lookup.set(nameKey(name), fill.name);
       lines.push(`${fill.name} (character)`);
     }
   }
-  return { lookup, canonicalOwners, namesOf, lines, narrator, filled, lexicon };
+  return { lookup, canonicalOwners, namesOf, kindOf, lines, narrator, filled, lexicon };
 }
 
 export function tiesRequest(passageText: string, cast: Pick<TiesCast, 'lines' | 'narrator'>): AiStepRequest {
@@ -415,6 +437,66 @@ function cleanName(value: unknown): string {
     .trim();
 }
 
+/**
+ * Whether the quote pairs the one side it names with another cast name of the missing side's sort:
+ * "Harry Murcher, him who has the Holland Grove beat" gives the beat to Murcher, whoever the model
+ * filed it under, and "Hope hails also from Salt Lake City" names no church. Only for a tie between
+ * a character and something else, where the other name is a person for the missing person or a
+ * place, group or thing for the missing one. `unnamed` is the quote without the two sides' names; a
+ * name that shares a word with the named side is that side again ("Ex libris Guliolmi Whyte").
+ */
+function tiesAnother(unnamed: string, missing: string, named: readonly string[], cast: TiesCast): boolean {
+  const lexicon = cast.lexicon ?? ENGLISH_STORY_LEXICON;
+  const person = (name: string) => cast.kindOf?.get(name) === 'character';
+  const comparison = (value: string) => (lexicon.canonicalNameMatches ? straight(value).normalize('NFC') : straight(value));
+  const own = nameTokens(named, lexicon);
+  for (const [name, names] of cast.namesOf) {
+    if (name === missing || !cast.kindOf?.has(name) || person(name) !== person(missing) || overlaps(own, nameTokens(names, lexicon))) continue;
+    if (names.some((one) => new RegExp(`${WORD_EDGE}${escapeRegExp(comparison(one))}(?:'s)?${WORD_EDGE}`, 'u').test(unnamed))) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a role word beside a name says the tie runs the other way: "Murray, my orderly" names
+ * Murray as the one who serves, so "a works_for Murray" is turned round. Read only where a
+ * possessive stands before the role word and the name stands right beside it ("his private
+ * secretary, Mr. Joseph Stangerson"); false when the text does not say, or says both, as it does
+ * with a side on each hand of the words ("Drebber, his secretary Stangerson").
+ */
+function turnedByRole(
+  around: string,
+  roles: { a: RegExp; b: RegExp },
+  ta: ReadonlySet<string>,
+  tb: ReadonlySet<string>,
+  lexicon: StoryLexicon,
+): boolean {
+  const words = frenchTokens(around);
+  const wordAt = (index: number) => words[index]?.word ?? '';
+  const sideOf = (word: string) => (ta.has(word) === tb.has(word) ? null : ta.has(word) ? 'a' : 'b');
+  const gap = (from: number) => (words[from] && words[from + 1] ? around.slice(words[from].end, words[from + 1].start) : '');
+  const spaced = (from: number) => /^\s+$/u.test(gap(from));
+  const said = new Set<boolean>();
+  words.forEach(({ word }, at) => {
+    const role = roles.a.test(word) ? 'a' : roles.b.test(word) ? 'b' : null;
+    if (!role) return;
+    // The possessive stands right before the role word, or one word before it ("his private secretary").
+    const owner = [at - 1, at - 2].find((index) => lexicon.pronouns.has(wordAt(index)) && spaced(index) && spaced(at - 1));
+    if (owner === undefined) return;
+    const before = /^,\s+$/u.test(gap(owner - 1)) ? sideOf(wordAt(owner - 1)) : null;
+    let after: 'a' | 'b' | null = null;
+    if (spaced(at) || (/^,\s+$/u.test(gap(at)) && lexicon.honorifics.has(wordAt(at + 1)))) {
+      let next = at + 1;
+      while (lexicon.honorifics.has(wordAt(next)) && /^\.?\s+$/u.test(gap(next))) next++;
+      after = sideOf(wordAt(next));
+    }
+    if (before && after && before !== after) return;
+    const holder = before ?? after;
+    if (holder) said.add(holder !== role);
+  });
+  return said.size === 1 && said.has(true);
+}
+
 /** Python's `str.rfind(sub, 0, end)` for one character. */
 function lastBefore(text: string, char: string, end: number): number {
   return end <= 0 ? -1 : text.lastIndexOf(char, end - 1);
@@ -424,8 +506,12 @@ function lastBefore(text: string, char: string, end: number): number {
  * The code checks on one passage's relations: a type on the list, both names in the passage's cast
  * and different, the quote really in the passage, and both sides named in the quote, in its
  * paragraph or the one before, or one there and the other within `TIE_WINDOW` characters before it.
- * In a first-person passage, "I" and "my" name its narrator. A family tie whose quote uses a kin
- * title needs a family word besides the names, or a possessive before the title.
+ * In a first-person passage, "I" and "my" name its narrator. A family tie by birth needs a family
+ * word in its quote besides the names, or a possessive before a kin title; a marriage or betrothal
+ * needs one only where the quote uses a kin title. A tie between a character and
+ * something else is dropped when its quote gives the one side it names to another name. Where the
+ * lexicon has `tieCues`, the quote must hold a word for the type, and a role word beside a name
+ * turns a tie that runs the wrong way round.
  */
 export function checkTies(
   relations: readonly unknown[],
@@ -437,6 +523,8 @@ export function checkTies(
   const lexicon = cast.lexicon ?? ENGLISH_STORY_LEXICON;
   const kept: StoryTie[] = [];
   const dropped: StoryDroppedTie[] = [];
+  const tieCues = lexicon.tieCues;
+  const isCharacter = (name: string) => cast.kindOf?.get(name) === 'character';
   const french = lexicon.canonicalNameMatches ? frenchTieEvidence(cast, placement, lexicon) : undefined;
   const frenchNarrator = french && cast.narrator ? french.resolve(cast.narrator)?.entity : undefined;
   const search = nameSearchText(straight(text), !!lexicon.canonicalNameMatches);
@@ -458,6 +546,7 @@ export function checkTies(
     const quote = typeof relation.quote === 'string' ? relation.quote : '';
     const span = findQuote(quote, text, lexicon, search);
     let reason: StoryTieDropReason | null = null;
+    let turned = false;
     let evidence: StoryTie['evidence'] | null = null;
     if (!storyGuideTieType(type)) reason = 'type not on the list';
     else if (!a || !b) reason = 'name not in the cast';
@@ -490,6 +579,10 @@ export function checkTies(
           const words = textWords(text.slice(start, end));
           return [inA(words), inB(words)];
         };
+        const roles = tieCues?.holder[type as StoryGuideTieType];
+        const lineStart = lastBefore(text, '\n', span[0]) + 1;
+        const around = text.slice(Math.max(lineStart, span[0] - TIE_ROLE_REACH), Math.min(paragraphEnd, span[1] + TIE_ROLE_REACH));
+        turned = !!roles && turnedByRole(around, roles, ta, tb, lexicon);
       }
       const [quotedA, quotedB] = mentioned(span[0], span[1]);
       if (quotedA && quotedB) evidence = 'quote';
@@ -504,20 +597,26 @@ export function checkTies(
       }
       const rawQuote = text.slice(span[0], span[1]);
       const shown = lexicon.canonicalNameMatches ? straight(rawQuote).normalize('NFC') : straight(rawQuote);
-      if (
-        !reason &&
-        storyGuideTieType(type)!.group === 'family' &&
-        lexicon.kinTitle.test(shown) &&
-        !lexicon.familyWords.test(withoutNames(shown, [...namesA, ...namesB], lexicon)) &&
-        !lexicon.possessiveKin.test(shown)
-      ) {
-        reason = 'family only by a title';
+      const unnamed = withoutNames(shown, [...namesA, ...namesB], lexicon);
+      const family = storyGuideTieType(type)!.group === 'family';
+      const cue = tieCues?.cue[type as StoryGuideTieType];
+      const unstated = family && !lexicon.familyWords.test(unnamed) && !lexicon.possessiveKin.test(shown);
+      const titled = lexicon.kinTitle.test(shown);
+      if (!reason) {
+        if (unstated && titled) reason = 'family only by a title';
+        else if (unstated && !BY_MARRIAGE.has(type)) reason = 'no family word in the quote';
+        else if (cue && !cue.test(unnamed)) reason = 'type not shown by the quote';
+        else if (quotedA !== quotedB && isCharacter(a) !== isCharacter(b) && tiesAnother(unnamed, quotedA ? b : a, quotedA ? namesA : namesB, cast)) {
+          reason = 'the quote ties another name';
+        }
       }
     }
     const elder = lexicon.elderTitle[type as StoryGuideTieType];
     const hasElderTitle = (names: readonly string[]) =>
       names.some((name) => elder?.test(lexicon.canonicalNameMatches ? name.normalize('NFC') : name));
-    if (!reason && a && b && elder && hasElderTitle(bOwner?.names ?? cast.namesOf.get(b)!) && !hasElderTitle(aOwner?.names ?? cast.namesOf.get(a)!)) {
+    const elderFirst =
+      elder && a && b && hasElderTitle(bOwner?.names ?? cast.namesOf.get(b)!) && !hasElderTitle(aOwner?.names ?? cast.namesOf.get(a)!);
+    if (!reason && a && b && (elderFirst || (turned && !elder))) {
       [a, b] = [b, a];
       [aOwner, bOwner] = [bOwner, aOwner];
     }
@@ -578,16 +677,22 @@ export interface ShippedTie {
   count: number;
 }
 
-export type TieShipDropReason = 'reversed family link' | 'kind' | 'vague duplicate of a family tie';
+export type TieShipDropReason =
+  'reversed family link' | 'kind' | 'vague duplicate of a family tie' | 'owns a relative' | 'another blood tie between the same two';
 
 const DIRECTED_FAMILY: ReadonlySet<string> = new Set(['parent_of', 'grandparent_of', 'aunt_or_uncle_of']);
-const SPECIFIC_FAMILY: ReadonlySet<string> = new Set([...DIRECTED_FAMILY, 'sibling_of', 'spouse_of', 'betrothed_to', 'cousin_of']);
+const BY_MARRIAGE: ReadonlySet<string> = new Set(['spouse_of', 'betrothed_to']);
+const SPECIFIC_FAMILY: ReadonlySet<string> = new Set([...DIRECTED_FAMILY, 'sibling_of', ...BY_MARRIAGE, 'cousin_of']);
+/** Two people are one of these to each other, never two. */
+const BLOOD_FAMILY: readonly string[] = [...DIRECTED_FAMILY, 'sibling_of'];
 
 /**
  * The book's ties from every passage's, for assemble: one per (a, type, b), the sides of a symmetric
  * type in key order, with its quotes and count. Dropped: a directed family tie also found the other
- * way at least as often, sides of kinds the type does not allow, and a `relative_of` beside a more
- * specific family tie between the same two.
+ * way at least as often, sides of kinds the type does not allow, a `relative_of` beside a more
+ * specific family tie between the same two, an `owns` between two people the book also ties by family or
+ * love ("she's mine", "John Ferrier's property"), and the weaker of two blood ties between the same
+ * two (parent and sibling at once): the one with fewer quotes, or the later one when they draw.
  */
 export function shipTies(
   ties: readonly PlacedTie[],
@@ -606,18 +711,40 @@ export function shipTies(
     } else byKey.set(key, { a, type: tie.type, b, quotes: [tie.quote], count: 1 });
   }
   const has = (a: string, type: string, b: string) => byKey.get(`${a}|${type}|${b}`);
+  const either = (tie: ShippedTie, type: string) => has(tie.a, type, tie.b) ?? has(tie.b, type, tie.a);
+  const place = new Map([...byKey.values()].map((tie, index) => [tie, index]));
+  const closeTypes = STORY_GUIDE_TIE_TYPES.filter((info) => info.group === 'family' || info.group === 'love').map((info) => info.type);
+  const fits = (tie: ShippedTie) => {
+    const info = storyGuideTieType(tie.type)!;
+    const kindA = kindOf(tie.a);
+    const kindB = kindOf(tie.b);
+    return !!kindA && !!kindB && info.from.includes(kindA) && info.to.includes(kindB);
+  };
   const kept: ShippedTie[] = [];
   const dropped: (ShippedTie & { reason: TieShipDropReason })[] = [];
   for (const tie of byKey.values()) {
-    const info = storyGuideTieType(tie.type)!;
     const reverse = DIRECTED_FAMILY.has(tie.type) ? has(tie.b, tie.type, tie.a) : undefined;
-    const kindA = kindOf(tie.a);
-    const kindB = kindOf(tie.b);
     let reason: TieShipDropReason | null = null;
     if (reverse && reverse.count >= tie.count) reason = 'reversed family link';
-    else if (!kindA || !kindB || !info.from.includes(kindA) || !info.to.includes(kindB)) reason = 'kind';
-    else if (tie.type === 'relative_of' && [...SPECIFIC_FAMILY].some((type) => has(tie.a, type, tie.b) || has(tie.b, type, tie.a))) {
+    else if (!fits(tie)) reason = 'kind';
+    else if (tie.type === 'relative_of' && [...SPECIFIC_FAMILY].some((type) => either(tie, type))) {
       reason = 'vague duplicate of a family tie';
+    } else if (
+      tie.type === 'owns' &&
+      closeTypes.some((type) => {
+        const close = either(tie, type);
+        return close && fits(close);
+      })
+    ) {
+      reason = 'owns a relative';
+    } else if (
+      BLOOD_FAMILY.includes(tie.type) &&
+      BLOOD_FAMILY.some((type) => {
+        const other = type === tie.type ? undefined : either(tie, type);
+        return other && (other.count > tie.count || (other.count === tie.count && place.get(other)! < place.get(tie)!));
+      })
+    ) {
+      reason = 'another blood tie between the same two';
     }
     if (reason) dropped.push({ ...tie, reason });
     else kept.push(tie);
@@ -643,7 +770,7 @@ export function tiesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'ties',
-    version: 4,
+    version: 5,
     slot: 'fast',
     dependsOn: ['text', 'names', 'merge', 'review'],
     units: (ctx) => passagesWithCast(textResult(ctx), namesResults(ctx)).map((passage) => ({ id: passage.id })),

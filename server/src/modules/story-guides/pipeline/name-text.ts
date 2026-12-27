@@ -215,6 +215,13 @@ export function ownWords(
   return lexicon.nameFold ? words.map(lexicon.nameFold) : words;
 }
 
+/** The generation a name marks its bearer as ("Elder Drebber", "Drebber Junior"), or null for none. */
+export function generationOf(name: string, words: StoryLexicon['generationWords']): 'elder' | 'younger' | null {
+  const all = nameKey(name).split(' ');
+  if (all.some((word) => words.elder.has(word))) return 'elder';
+  return all.some((word) => words.younger.has(word)) ? 'younger' : null;
+}
+
 function variants(a: string, b: string): boolean {
   return a.startsWith(b) || b.startsWith(a) || (a.length >= 4 && a.slice(0, 4) === b.slice(0, 4));
 }

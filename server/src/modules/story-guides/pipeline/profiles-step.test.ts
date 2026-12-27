@@ -139,11 +139,44 @@ describe('profile checks', () => {
     expect(profileProblem('A cab driver whom Holmes watches.', laterNames(0, text, merge))).toBeNull();
   });
 
-  it('fails a profile over a hundred words and one that says the narrator, but lets "or" through', () => {
-    expect(profileProblem(Array.from({ length: 101 }, () => 'word').join(' '), none)?.reason).toBe('too-long');
-    expect(profileProblem(Array.from({ length: 100 }, () => 'word').join(' '), none)).toBeNull();
+  it('fails a profile over 120 words, telling the rewrite how long it is, and one that says the narrator, but lets "or" through', () => {
+    expect(profileProblem(Array.from({ length: 121 }, () => 'word').join(' '), none)).toEqual({
+      reason: 'too-long',
+      detail: 'is 121 words, longer than 80 words',
+    });
+    expect(profileProblem(Array.from({ length: 120 }, () => 'word').join(' '), none)).toBeNull();
     expect(profileProblem('The narrator’s brother.', none)?.reason).toBe('narrator');
     expect(profileProblem('He can neither read or write.', none)).toBeNull();
+  });
+});
+
+describe('profile checks on real profiles', () => {
+  /** Lucy Ferrier's profile at the chapter of her death, as a real build wrote it: 104 words, dropped at the old limit of 100. */
+  const lucy =
+    'The adopted daughter of John Ferrier, saved as a small girl from the alkali plain and raised in his farmhouse among the Mormons; ' +
+    'she grew into a beautiful, fearless horsewoman. Rescued from a cattle stampede by Jefferson Hope, she agreed to marry him with her ' +
+    "father's consent, and fled with him and her father by night toward the mountains. Overtaken by the pursuers while Hope hunted, she was " +
+    'carried back and forced to marry Drebber the next day; she never held up her head again, pined away, and died within a month, and was ' +
+    'buried without her wedding-ring, which Hope took from her corpse.';
+
+  it('keeps the profile that tells a character’s fate a few words over a hundred', () => {
+    expect(lucy.split(' ')).toHaveLength(104);
+    expect(profileProblem(lucy, { later: [], visible: [] })).toBeNull();
+  });
+
+  it('keeps a profile that calls someone the chapter names by the surname alone, and fails one naming someone the book has not', () => {
+    const text = syntheticText([
+      ['Gregson found a card bearing the name of Enoch J. Drebber, and letters for Joseph Stangerson.'],
+      ['Drebber had lodged in Camberwell. Lucy was dead.'],
+    ]);
+    const names = syntheticNames(text, { c1p1: [['Gregson'], ['Enoch J. Drebber'], ['Joseph Stangerson']], c2p1: [['Drebber'], ['Lucy']] });
+    const later = laterNames(0, text, mergeNames(text.passages, names));
+    expect(profileProblem('A detective. He collected letters addressed to Drebber and Stangerson.', later)).toBeNull();
+    expect(profileProblem('A detective who mourns Lucy.', later)?.detail).toBe('names Lucy, who has not been introduced yet');
+    expect(profileProblem('A detective, the rival of Professor Moriarty.', later)).toEqual({
+      reason: 'names-later-entity',
+      detail: 'names Moriarty, not introduced yet',
+    });
   });
 });
 

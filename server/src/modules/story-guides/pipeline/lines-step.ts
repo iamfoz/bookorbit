@@ -2,7 +2,7 @@ import type { AiStep, AiStepContext, AiStepRequest } from '../../ai-jobs/ai-feat
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
 import { askForJson, parseJsonReply, rewriteReply } from './json-reply';
 import { entityKind } from './merge-step';
-import { isNumberOnly, nameComparison, nameKey, namePattern, splitWords, stripChars } from './name-text';
+import { WORD_CHAR, escapeRegExp, isNumberOnly, nameComparison, nameKey, namePattern, ownWords, splitWords, stripChars } from './name-text';
 import { mergeResult, passageOrder, reviewResult, textResult } from './step-context';
 import { ENGLISH_STORY_LEXICON, storyLexicon, writingIn, type StoryLexicon } from './story-lexicon';
 import type { StoryGuideSubject } from './story-guide-subject';
@@ -205,6 +205,14 @@ export interface LineNames {
   visible: LineName[];
   /** The book's lexicon, for the checks on what is written; English when absent. */
   lexicon?: StoryLexicon;
+  /**
+   * The story text a reader at the end of the unit has read, spelled as names are compared. A later
+   * name it already holds is no secret, and a capitalised word it lacks is not from the book. Absent,
+   * neither is looked up.
+   */
+  read?: string;
+  /** Whether a capital inside a sentence marks a name: false where the lexicon stands in for a language it does not cover. */
+  capitals?: boolean;
 }
 
 function lineName(name: string, lexicon: StoryLexicon): LineName {
@@ -221,6 +229,7 @@ export function laterNames(
   text: Pick<TextStepResult, 'chapters' | 'passages'>,
   merge: StoryMergeResult,
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
+  capitals = true,
 ): LineNames {
   const { unitOf } = linesUnits(text);
   const firstUnit = new Map<string, { unit: number; text: string }>();
@@ -247,7 +256,81 @@ export function laterNames(
     later: [...later.values()].map((name) => lineName(name, lexicon)),
     visible: [...firstUnit.values()].filter((name) => name.unit <= index).map((name) => lineName(name.text, lexicon)),
     lexicon,
+    read: nameComparison(
+      text.passages
+        .filter((passage) => unitOf.get(passage.id)! <= index)
+        .map((passage) => passage.text)
+        .join('\n\n'),
+      !!lexicon.canonicalNameMatches,
+    ),
+    capitals,
   };
+}
+
+/** Whether the lexicon for a book's language is its own, not the English one standing in for a language without one. */
+export function ownLexicon(language: string | null | undefined): boolean {
+  return !language || storyLexicon(language).language === language;
+}
+
+/**
+ * Whether the steps fail what is written for a capitalised word the text read so far lacks. Off: on two real builds
+ * of one book it caught nothing wrong and twice refused a word the book prints, a name from a heading the passages
+ * leave out and a spelling the book gives with an accent.
+ */
+export const UNKNOWN_CAPITALS_CHECK: boolean = false;
+
+/** The `capitals` a step gives `laterNames` for a book in this language. */
+export function checksCapitals(language: string | null | undefined): boolean {
+  return UNKNOWN_CAPITALS_CHECK && ownLexicon(language);
+}
+
+const ABBREVIATED = new RegExp(`(?<!${WORD_CHAR})(\\p{Lu}\\p{L}*)\\.\\s+$`, 'u');
+const INITIAL = new RegExp(`(?<!${WORD_CHAR})\\p{Lu}\\p{L}*\\.?\\s+\\p{Lu}\\.\\s+$`, 'u');
+
+/**
+ * Whether a word at `at` opens a sentence. The full stop of a title or of an initial inside a name
+ * ("Mr. Drebber", "Enoch J. Drebber") ends none; a lone capital after other words does ("as glad as I.").
+ */
+function sentenceStart(text: string, at: number, lexicon: StoryLexicon): boolean {
+  if (at === 0) return true;
+  const before = text.slice(Math.max(0, at - 200), at);
+  if (/\n\s*$/u.test(before)) return true;
+  if (!lexicon.sentenceStart.test(before)) return false;
+  const short = ABBREVIATED.exec(before)?.[1].toLowerCase();
+  if (!short) return true;
+  if (short.length === 1) return !INITIAL.test(before);
+  return !(lexicon.titles.has(short) || lexicon.honorifics.has(short) || lexicon.namePrefixWords.has(short));
+}
+
+/** Whether the text read so far holds the name inside a sentence, where its capital is its own. */
+function readHolds(name: LineName, names: LineNames): boolean {
+  if (names.read === undefined) return false;
+  const lexicon = names.lexicon ?? ENGLISH_STORY_LEXICON;
+  for (const match of names.read.matchAll(name.pattern)) {
+    if (!sentenceStart(names.read, match.index, lexicon)) return true;
+  }
+  return false;
+}
+
+const visibleWords = new WeakMap<LineNames, { own: Set<string>; all: Set<string> }[]>();
+
+/**
+ * Whether a later name is a shorter form of one already seen that keeps its last word, the family
+ * name ("Enoch Drebber" of "Enoch J. Drebber"). A first name alone may be someone else's, a title the
+ * seen name lacks may mark someone else ("Mrs. Watson" beside "John Watson"), and where names come in
+ * either order no word is known to be the family name.
+ */
+function shortens(name: LineName, names: LineNames): boolean {
+  const lexicon = names.lexicon ?? ENGLISH_STORY_LEXICON;
+  const words = ownWords(name.text, lexicon);
+  if (words.length === 0 || lexicon.eitherNameOrder) return false;
+  let seen = visibleWords.get(names);
+  if (!seen) {
+    seen = names.visible.map((item) => ({ own: new Set(ownWords(item.text, lexicon)), all: new Set(nameKey(item.text).split(' ')) }));
+    visibleWords.set(names, seen);
+  }
+  const all = nameKey(name.text).split(' ');
+  return seen.some(({ own, all: full }) => own.size > 1 && words.at(-1) === [...own].at(-1) && all.every((word) => full.has(word)));
 }
 
 /** The later names a line uses, other than inside a name seen by then. */
@@ -272,13 +355,73 @@ export function namedLater(line: string, names: LineNames): string[] {
         return !visible.some((hit) => hit.start <= start && end <= hit.end && (!exact || hit.exact));
       }),
     )
+    .filter((name) => !readHolds(name, names) && !shortens(name, names))
     .map((name) => name.text);
+}
+
+const CAPITAL_WORD = new RegExp(`(?<!${WORD_CHAR})\\p{Lu}[\\p{L}\\p{M}\\p{N}_]+`, 'gu');
+const genericWords = new WeakMap<StoryLexicon, Set<string>>();
+const readWords = new WeakMap<LineNames, { text: string; known: Map<string, boolean> }>();
+
+/** Words a lexicon lists that take a capital without naming anyone: titles, role and family words, days and months. */
+function generic(lexicon: StoryLexicon): Set<string> {
+  let words = genericWords.get(lexicon);
+  if (!words) {
+    words = new Set(
+      [lexicon.titles, lexicon.namePrefixWords, lexicon.honorificOnly, lexicon.honorifics, lexicon.familyAndRoleWords, lexicon.calendar].flatMap(
+        (set) => [...set],
+      ),
+    );
+    genericWords.set(lexicon, words);
+  }
+  return words;
+}
+
+function unaccented(text: string): string {
+  return text.normalize('NFD').replace(/\p{M}+/gu, '');
+}
+
+/**
+ * Whether the text read so far has the word in either case, or a word that differs from it only by an
+ * ending. Accents are not compared, since an ending can change the one before it ("Boka", "Bokát").
+ */
+function readHasWord(word: string, names: LineNames): boolean {
+  let read = readWords.get(names);
+  if (!read) readWords.set(names, (read = { text: unaccented(names.read!), known: new Map() }));
+  let has = read.known.get(word);
+  if (has === undefined) {
+    const plain = unaccented(word);
+    const stem = plain.slice(0, Math.max(4, plain.length - 3));
+    has = new RegExp(`(?<!${WORD_CHAR})${escapeRegExp(stem)}`, 'iu').test(read.text);
+    read.known.set(word, has);
+  }
+  return has;
+}
+
+/**
+ * The capitalised words inside a sentence of what was written that the story text read so far never
+ * uses: names the model brought from outside the book. A sentence's first word is left alone, since
+ * its capital says nothing, and so are the lexicon's title, role and calendar words.
+ */
+export function unknownNames(written: string, names: LineNames): string[] {
+  if (names.read === undefined || !names.capitals) return [];
+  const lexicon = names.lexicon ?? ENGLISH_STORY_LEXICON;
+  const folded = nameComparison(written, !!lexicon.canonicalNameMatches);
+  const unknown = new Set<string>();
+  for (const match of folded.matchAll(CAPITAL_WORD)) {
+    const word = match[0];
+    if (unknown.has(word) || generic(lexicon).has(word.toLowerCase()) || sentenceStart(folded, match.index, lexicon)) continue;
+    if (!readHasWord(word, names)) unknown.add(word);
+  }
+  return [...unknown];
 }
 
 /** Why a line fails the checks, with what to tell the model, or null when it passes. */
 export function lineProblem(line: string, names: LineNames): { reason: StoryLineDropReason; detail: string } | null {
   const named = namedLater(line, names);
   if (named.length > 0) return { reason: 'names-later-entity', detail: `names ${named.join(', ')}, who the notes have not introduced yet` };
+  const unknown = unknownNames(line, names);
+  if (unknown.length > 0) return { reason: 'names-later-entity', detail: `names ${unknown.join(', ')}, which the notes have not introduced yet` };
   if (splitWords(line).length > LINE_WORDS) return { reason: 'too-long', detail: 'is longer than twelve words' };
   const lexicon = names.lexicon ?? ENGLISH_STORY_LEXICON;
   if (lexicon.hedge.test(line)) return { reason: 'hedged', detail: lexicon.language === 'fr' ? 'uses an uncertainty marker' : 'hedges with "or"' };
@@ -386,7 +529,7 @@ export function linesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'lines',
-    version: 1,
+    version: 2,
     slot: 'fast',
     dependsOn: ['text', 'merge', 'review'],
     sequential: true,
@@ -401,7 +544,8 @@ export function linesAiStep(): AiStep<StoryGuideSubject> {
     },
     async run(ctx, unit) {
       const { unit: linesUnit, text, merge, rows } = prepare(ctx, unit.id);
-      return writeLines(ctx, linesUnit.through, rows, laterNames(linesUnit.index, text, merge, storyLexicon(ctx.subject.text.language)));
+      const language = ctx.subject.text.language;
+      return writeLines(ctx, linesUnit.through, rows, laterNames(linesUnit.index, text, merge, storyLexicon(language), checksCapitals(language)));
     },
   };
 }
