@@ -4,7 +4,7 @@ import { Permission, type StoryGuideCopiesChoice, type StoryGuideFixesChoice, ty
 
 import { usePermissions } from '@/features/auth/composables/usePermissions'
 import { useAppInfo } from '@/features/settings/composables/useAppInfo'
-import { errorMessage } from '@/lib/api-json'
+import { ApiError, errorMessage } from '@/lib/api-json'
 import { buildStoryGuide, cancelStoryGuide, deleteStoryGuide, getStoryGuideStatus, matchStoryGuide, retryStoryGuide } from '../api/story-guide.api'
 import { watchStoryGuide } from '../lib/story-guide-socket'
 import {
@@ -18,8 +18,14 @@ import {
 
 export const STORY_GUIDE_FIRST_POLL_MS = 5_000
 export const STORY_GUIDE_LONGEST_POLL_MS = 60_000
+export const STORY_GUIDE_PAUSED_POLL_MS = 30_000
 export const STORY_GUIDE_CHECKING_AGAIN_MS = 3_000
 export const STORY_GUIDE_STILL_THE_CASE_MS = 4_000
+
+/** A refusal the same ask would meet again; anything else (offline, a server error, too many asks) may pass. */
+function isLastingRefusal(reason: unknown): boolean {
+  return reason instanceof ApiError && reason.status >= 400 && reason.status < 500 && reason.status !== 408 && reason.status !== 429
+}
 
 function failureKey(action: StoryGuideServerAction): string {
   switch (action) {
@@ -53,8 +59,10 @@ function failureKey(action: StoryGuideServerAction): string {
  * is asked for when it is visible again, as is a build in progress. A status that says the server
  * is still reading the file is asked once more after 3 seconds; after that the socket says when the
  * reading is done, and without the socket it is asked again, waiting twice as long each time up to
- * a minute. Answers for a book the page has since left, and answers older than one already shown,
- * are dropped.
+ * a minute. A paused job is asked about every 30 seconds, socket or not, since the server resumes
+ * some pauses by itself; a failed job is final and is not. An ask that failed for a passing reason
+ * while nothing else would ask again is repeated, from 5 seconds and doubling up to a minute.
+ * Answers for a book the page has since left, and answers older than one already shown, are dropped.
  */
 export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
   const { hasPermission } = usePermissions()
@@ -103,6 +111,10 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
   let checkingWait = STORY_GUIDE_CHECKING_AGAIN_MS
   /** Bumped when an action's answer is shown, so a poll that left before it cannot undo it. */
   let revision = 0
+  /** The newest ask failed for a reason that may pass, so what is shown may be out of date. */
+  let failed = false
+  let failedWait = STORY_GUIDE_FIRST_POLL_MS
+  let failedTimer: ReturnType<typeof setTimeout> | null = null
 
   function pageVisible(): boolean {
     return typeof document === 'undefined' || document.visibilityState !== 'hidden'
@@ -128,6 +140,8 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
 
   function stopTimers() {
     stopPolling()
+    if (failedTimer) clearTimeout(failedTimer)
+    failedTimer = null
     if (checkingTimer) {
       clearTimeout(checkingTimer)
       checkingTimer = null
@@ -152,6 +166,7 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
     const ask = ++asked
     try {
       const answer = await getStoryGuideStatus(toValue(bookId), null, etag)
+      if (current === generation && ask === asked) failed = false
       if (current !== generation || atRevision !== revision || ask < applied) return false
       applied = ask
       if (answer.kind === 'not-modified') return false
@@ -165,15 +180,20 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
       etag = answer.etag
       status.value = answer.status
       return changed
-    } catch {
+    } catch (reason) {
       // Offline or refused: the last status stays.
+      if (current === generation && ask === asked) failed = !isLastingRefusal(reason)
       return false
     }
   }
 
   /** Something the server does by itself will change the status. */
   function isMoving(): boolean {
-    return isStoryGuideBuilding(status.value)
+    return isStoryGuideBuilding(status.value) || isPaused()
+  }
+
+  function isPaused(): boolean {
+    return status.value?.job?.state === 'paused'
   }
 
   function startPolling(current: number) {
@@ -191,11 +211,13 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
           schedule()
           return
         }
-        if (live) next(STORY_GUIDE_LONGEST_POLL_MS)
+        if (isPaused()) next(STORY_GUIDE_PAUSED_POLL_MS)
+        else if (live) next(STORY_GUIDE_LONGEST_POLL_MS)
         else next(changed ? STORY_GUIDE_FIRST_POLL_MS : Math.min(wait * 2, STORY_GUIDE_LONGEST_POLL_MS))
       }, wait)
     }
-    next(live ? STORY_GUIDE_LONGEST_POLL_MS : STORY_GUIDE_FIRST_POLL_MS)
+    if (isPaused()) next(STORY_GUIDE_PAUSED_POLL_MS)
+    else next(live ? STORY_GUIDE_LONGEST_POLL_MS : STORY_GUIDE_FIRST_POLL_MS)
   }
 
   /**
@@ -273,6 +295,20 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
         if (current === generation) schedule()
       }, wait)
     }
+    if (!failed) {
+      failedWait = STORY_GUIDE_FIRST_POLL_MS
+      if (failedTimer) clearTimeout(failedTimer)
+      failedTimer = null
+    } else if (!polling && !checkingTimer && !failedTimer) {
+      const wait = failedWait
+      failedWait = Math.min(wait * 2, STORY_GUIDE_LONGEST_POLL_MS)
+      failedTimer = setTimeout(async () => {
+        failedTimer = null
+        if (current !== generation || !pageVisible()) return
+        await fetchStatus(current)
+        if (current === generation) schedule()
+      }, wait)
+    }
   }
 
   async function load() {
@@ -281,6 +317,8 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
     stopTimers()
     stopWatching()
     stale = false
+    failed = false
+    failedWait = STORY_GUIDE_FIRST_POLL_MS
     status.value = null
     etag = null
     askedAgain = false
@@ -343,6 +381,8 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
       // The answer is newer than any ETag held; the next poll asks afresh.
       etag = null
       status.value = next
+      // A wait chosen for the status before the action, a paused job's above all, is too long for the one after it.
+      stopPolling()
       if (action === 'retry' && before.job?.state === 'paused' && next.job?.state === 'paused' && before.job.reason === next.job.reason) {
         showStillTheCase()
       }
@@ -360,7 +400,7 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
 
   function handleVisibilityChange() {
     if (!pageVisible()) stopTimers()
-    else if (stale || isMoving()) void refreshNow()
+    else if (stale || failed || isMoving()) void refreshNow()
     else schedule()
   }
 

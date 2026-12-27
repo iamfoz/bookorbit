@@ -255,6 +255,113 @@ describe('useStoryGuideStatus', () => {
     expect(getStatus).toHaveBeenCalledTimes(8)
   })
 
+  it('keeps asking about a paused job every 30 seconds, socket or not, and shows a build the server resumed', async () => {
+    mocks.permissions = new Set()
+    const paused = status({ canManage: false, build: { allowed: false }, estimate: undefined, job: { kind: 'build', state: 'paused' } })
+    getStatus.mockResolvedValueOnce(fresh(paused, '"e1"')).mockResolvedValue({ kind: 'not-modified' })
+    const { api } = mountStatus()
+    await flushPromises()
+    socket.watchers.get(7)?.live(true)
+    await flushPromises()
+    expect(getStatus).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(getStatus).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(getStatus).toHaveBeenCalledTimes(3)
+    expect(getStatus).toHaveBeenLastCalledWith(7, null, '"e1"')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(getStatus).toHaveBeenCalledTimes(4)
+
+    const guide = { ...GUIDE, counts: { people: 29, places: 24, terms: 16, ties: 31, summaries: 14 } }
+    getStatus.mockResolvedValueOnce(fresh({ ...paused, job: { kind: 'build', state: 'running', phase: 'lines', done: 3, total: 30 } }, '"e2"'))
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(api().status.value?.job?.state).toBe('running')
+
+    getStatus.mockResolvedValueOnce(fresh({ ...paused, job: null, guide }, '"e3"'))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(api().reader.value).toEqual({ kind: 'ready', counts: guide.counts, coverage: 1 })
+    const asks = getStatus.mock.calls.length
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(getStatus).toHaveBeenCalledTimes(asks)
+  })
+
+  it('does not poll a failed job', async () => {
+    getStatus.mockResolvedValue(fresh(status({ job: { kind: 'build', state: 'failed', reason: 'error' } })))
+    mountStatus()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(getStatus).toHaveBeenCalledOnce()
+  })
+
+  it('asks soon after Try again resumed a paused build, not after the wait of the pause', async () => {
+    getStatus
+      .mockResolvedValueOnce(fresh(status({ job: { kind: 'build', state: 'paused', reason: 'budget' } })))
+      .mockResolvedValue({ kind: 'not-modified' })
+    vi.mocked(storyGuideApi.retryStoryGuide).mockResolvedValue(RUNNING)
+    const { api } = mountStatus()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(10_000)
+    await api().perform('retry')
+    expect(getStatus).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(getStatus).toHaveBeenCalledTimes(2)
+  })
+
+  it('asks again, waiting twice as long each time, after a first ask that failed, and stops once answered', async () => {
+    getStatus
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockRejectedValueOnce(new ApiError('Bad gateway', 502, null, null))
+      .mockResolvedValue(fresh(status({ guide: GUIDE })))
+    const { api } = mountStatus()
+    await flushPromises()
+    expect(api().status.value).toBeNull()
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(getStatus).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(9_999)
+    expect(getStatus).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(getStatus).toHaveBeenCalledTimes(3)
+    expect(api().presentation.value.menu).toEqual(['rebuild', 'delete'])
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(getStatus).toHaveBeenCalledTimes(3)
+  })
+
+  it('asks again after a pushed change whose ask failed, so a finished guide does not stay stale', async () => {
+    getStatus.mockResolvedValueOnce(fresh(status({ guide: GUIDE })))
+    const { api } = mountStatus()
+    await flushPromises()
+    getStatus.mockRejectedValueOnce(new ApiError('Unavailable', 503, null, null)).mockResolvedValue(fresh(RUNNING, '"e2"'))
+    socket.watchers.get(7)?.changed()
+    await flushPromises()
+    expect(api().presentation.value.menu).toEqual(['rebuild', 'delete'])
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(api().presentation.value.rows[0]).toMatchObject({ kind: 'progress' })
+  })
+
+  it('does not repeat an ask the server refused', async () => {
+    getStatus.mockRejectedValue(new ApiError('Forbidden', 403, null, 'Forbidden'))
+    mountStatus()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(getStatus).toHaveBeenCalledOnce()
+  })
+
+  it('asks at once on return to a page whose last ask failed while it was hidden', async () => {
+    getStatus.mockResolvedValueOnce(fresh(status({ guide: GUIDE })))
+    mountStatus()
+    await flushPromises()
+    getStatus.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValue({ kind: 'not-modified' })
+    socket.watchers.get(7)?.changed()
+    await flushPromises()
+    setVisibility('hidden')
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(getStatus).toHaveBeenCalledTimes(2)
+    setVisibility('visible')
+    await flushPromises()
+    expect(getStatus).toHaveBeenCalledTimes(3)
+  })
+
   it('stops polling while the page is hidden, and asks at once when a build is still going on its return', async () => {
     getStatus.mockResolvedValueOnce(fresh(RUNNING)).mockResolvedValue({ kind: 'not-modified' })
     mountStatus()
