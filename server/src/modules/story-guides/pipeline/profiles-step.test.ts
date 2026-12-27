@@ -1,3 +1,5 @@
+import { AiUnitSkipped } from '../../ai-jobs/ai-feature';
+import { AiError } from '../../ai-jobs/ai-jobs.ports';
 import { laterNames } from './lines-step';
 import { mergeNames } from './merge-step';
 import {
@@ -170,6 +172,29 @@ describe('writeProfiles', () => {
       user: '- Jeff: "A cab driver who is really Jefferson Hope." (names Jefferson Hope, who has not been introduced yet)',
       schema: PROFILES_SCHEMA,
     });
+  });
+
+  it.each([new AiError('too-long'), new AiError('invalid-json'), new AiUnitSkipped('refused'), new AiUnitSkipped('filtered')])(
+    'keeps the profiles already accepted when the rewrite fails with %s',
+    async (failure) => {
+      const ctx = fakeStepContext({}, (_, index) =>
+        index === 0 ? reply({ Holmes: 'A detective who watches cabs.', Jeff: 'A cab driver who is really Jefferson Hope.' }) : failure,
+      );
+      expect(await writeProfiles(ctx, through, 'Jeff drove the cab. Holmes watched Jeff.', rows(0), later)).toEqual({
+        through,
+        profiles: [{ entity: id('Holmes'), name: 'Holmes', text: 'A detective who watches cabs.' }],
+        dropped: [{ entity: id('Jeff'), name: 'Jeff', text: 'A cab driver who is really Jefferson Hope.', reason: 'names-later-entity' }],
+        rewritten: 1,
+      });
+      expect(ctx.requests).toHaveLength(2);
+    },
+  );
+
+  it('passes on a rewrite failure that another try could fix', async () => {
+    const ctx = fakeStepContext({}, (_, index) =>
+      index === 0 ? reply({ Jeff: 'A cab driver who is really Jefferson Hope.' }) : new AiError('provider-down'),
+    );
+    await expect(writeProfiles(ctx, through, 'Jeff drove the cab.', rows(0), later)).rejects.toMatchObject({ code: 'provider-down' });
   });
 
   it("keeps a joined entry's profile for a character with none that the answer leaves out", async () => {

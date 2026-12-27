@@ -1,7 +1,12 @@
 import { createHash } from 'crypto';
 
+import { AiUnitSkipped } from '../../ai-jobs/ai-feature';
+import { AiError } from '../../ai-jobs/ai-jobs.ports';
+import { isStrictCompatible } from '../../ai/adapters/ai-adapter-common';
+import { validateJson } from '../../ai/ai-json';
 import { labReplay } from './lab-replay.testing';
 import {
+  LINES_SCHEMA,
   LINES_SYSTEM,
   isPlaceholder,
   laterNames,
@@ -12,6 +17,7 @@ import {
   linesRows,
   linesState,
   linesUnits,
+  readLinesAnswer,
   writeLines,
   type LinesRow,
 } from './lines-step';
@@ -55,7 +61,7 @@ const reply = (lines: Record<string, string>) => JSON.stringify({ lines });
 
 describe('lines prompt', () => {
   it('is the reference prompt', () => {
-    expect(createHash('sha256').update(LINES_SYSTEM).digest('hex').slice(0, 16)).toBe('10588cd16a5c3374');
+    expect(createHash('sha256').update(LINES_SYSTEM).digest('hex').slice(0, 16)).toBe('8e73a99bd08f37a5');
   });
 
   it('sends each character with its line and notes at medium effort', () => {
@@ -64,9 +70,26 @@ describe('lines prompt', () => {
     ).toEqual({
       system: LINES_SYSTEM,
       user: '- Holmes | current: Detective | notes: A detective; new: Lives on Baker Street\n- Jeff | current: none | notes: ',
+      schema: LINES_SCHEMA,
       maxOutputTokens: 8000,
       effort: 'medium',
     });
+  });
+
+  it('asks for a list of name and line, the shape its schema fits and a strict provider enforces', () => {
+    const answer = { lines: [{ name: 'Holmes', line: 'Consulting detective' }] };
+    expect(LINES_SYSTEM).toContain('{"lines": [{"name": "<name>", "line": "<identity line>"}]}');
+    expect(validateJson(answer, LINES_SCHEMA)).toBeNull();
+    expect(validateJson({ lines: [] }, LINES_SCHEMA)).toBeNull();
+    expect(validateJson({ lines: { Holmes: 'Consulting detective' } }, LINES_SCHEMA)).toContain('$.lines must be array');
+    expect(isStrictCompatible(LINES_SCHEMA)).toBe(true);
+    expect(readLinesAnswer(answer)).toEqual(new Map([['holmes', 'Consulting detective']]));
+  });
+
+  it('still reads lines keyed by name, and refuses an answer without lines', () => {
+    expect(readLinesAnswer({ lines: { Holmes: 'Consulting detective' } })).toEqual(new Map([['holmes', 'Consulting detective']]));
+    expect(readLinesAnswer({ lines: [{ name: 'Holmes' }, 'Jeff', { name: 'Jeff', line: 'Cab driver' }] })).toEqual(new Map([['jeff', 'Cab driver']]));
+    expect(readLinesAnswer({ names: [] })).toBeNull();
   });
 });
 
@@ -206,6 +229,48 @@ describe('writeLines', () => {
       later,
     );
     expect(unreadable.dropped).toMatchObject([{ text: 'Cab driver who knows Jefferson Hope', reason: 'names-later-entity' }]);
+  });
+
+  it('writes the lines of a reply in the list shape, and sends the schema with the request and its rewrite', async () => {
+    const ctx = fakeStepContext({}, (_, index) =>
+      JSON.stringify({
+        lines:
+          index === 0
+            ? [
+                { name: 'Jeff', line: 'Cab driver who knows Jefferson Hope' },
+                { name: 'Holmes', line: 'Consulting detective' },
+              ]
+            : [{ name: 'Jeff', line: 'Cab driver' }],
+      }),
+    );
+    expect((await writeLines(ctx, through, rows(0), later)).lines).toEqual([
+      { entity: id('Holmes'), name: 'Holmes', text: 'Consulting detective' },
+      { entity: id('Jeff'), name: 'Jeff', text: 'Cab driver' },
+    ]);
+    expect(ctx.requests.map((request) => request.schema)).toEqual([LINES_SCHEMA, LINES_SCHEMA]);
+  });
+
+  it.each([new AiError('too-long'), new AiError('invalid-json'), new AiUnitSkipped('refused'), new AiUnitSkipped('filtered')])(
+    'keeps the lines already accepted when the rewrite fails with %s',
+    async (failure) => {
+      const ctx = fakeStepContext({}, (_, index) =>
+        index === 0 ? reply({ Jeff: 'Cab driver who knows Jefferson Hope', Holmes: 'Consulting detective' }) : failure,
+      );
+      expect(await writeLines(ctx, through, rows(0), later)).toEqual({
+        through,
+        lines: [{ entity: id('Holmes'), name: 'Holmes', text: 'Consulting detective' }],
+        dropped: [{ entity: id('Jeff'), name: 'Jeff', text: 'Cab driver who knows Jefferson Hope', reason: 'names-later-entity' }],
+        rewritten: 1,
+      });
+      expect(ctx.requests).toHaveLength(2);
+    },
+  );
+
+  it('passes on a rewrite failure that another try could fix', async () => {
+    const ctx = fakeStepContext({}, (_, index) =>
+      index === 0 ? reply({ Jeff: 'Cab driver who knows Jefferson Hope' }) : new AiError('provider-down'),
+    );
+    await expect(writeLines(ctx, through, rows(0), later)).rejects.toMatchObject({ code: 'provider-down' });
   });
 
   it('records only changed lines, and skips placeholders and characters it was not sent', async () => {

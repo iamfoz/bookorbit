@@ -14,7 +14,13 @@ import {
 import { AiConnectionService } from '../ai/ai-connection.service';
 import { AiSettingsService } from '../ai/ai-settings.service';
 import { AiStepRates } from '../ai-jobs/ai-step-rates.service';
-import { estimateStoryGuide, STORY_GUIDE_STEP_COSTS, storyGuideMinutesLeft, type StoryGuideStepRates } from './story-guide-estimate';
+import {
+  estimateStoryGuide,
+  STORY_GUIDE_STEP_COSTS,
+  storyGuideMinutesLeft,
+  type StoryGuidePlanStep,
+  type StoryGuideStepRates,
+} from './story-guide-estimate';
 
 type Sections = { sections: readonly { words: number }[]; language?: string | null };
 
@@ -24,6 +30,8 @@ export interface StoryGuideRunProgress {
   phase: string | null;
   done: number;
   total: number;
+  /** How the runner starts the steps. */
+  plan?: readonly StoryGuidePlanStep[];
 }
 
 const TIMED_STEPS = new Set<string>(STORY_GUIDE_TIMED_STEPS);
@@ -41,8 +49,8 @@ export class StoryGuideEstimator {
     private readonly rates: AiStepRates,
   ) {}
 
-  /** `models` are the connections and models the steps would use. */
-  async estimate(text: Sections, steps: readonly string[], models: AiJobModels): Promise<AiJobEstimate> {
+  /** `models` are the connections and models the steps would use; `plan` is how the runner starts the steps. */
+  async estimate(text: Sections, steps: readonly string[], models: AiJobModels, plan?: readonly StoryGuidePlanStep[]): Promise<AiJobEstimate> {
     const [slots, rates] = await Promise.all([this.settings.slots(), this.ratesFor(steps, models)]);
     return estimateStoryGuide({
       sections: text.sections,
@@ -50,6 +58,7 @@ export class StoryGuideEstimator {
       steps,
       prices: { fast: slots.fast.prices, careful: slots.careful.prices },
       rates,
+      plan,
     });
   }
 
@@ -81,6 +90,7 @@ export class StoryGuideEstimator {
       phase: progress.phase,
       done: progress.done,
       total: progress.total,
+      plan: progress.plan,
     });
   }
 

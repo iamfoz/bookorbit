@@ -1,9 +1,12 @@
 import { createHash } from 'crypto';
 
 import { AiError } from '../../ai-jobs/ai-jobs.ports';
+import { isStrictCompatible } from '../../ai/adapters/ai-adapter-common';
+import { validateJson } from '../../ai/ai-json';
 import { parseJsonReply } from './json-reply';
 import { labReplay } from './lab-replay.testing';
 import {
+  NAMES_SCHEMA,
   NAMES_SHAPE,
   NAMES_SYSTEM,
   bookFilter,
@@ -42,9 +45,28 @@ describe('names prompt', () => {
 
   it('sends the book, the chapter and its checklist at medium effort', () => {
     const request = namesRequest({ title: 'The Long Road', authors: ['Ann Writer', 'Bo Other'] }, 'Mary met Tom.');
-    expect(request).toMatchObject({ system: NAMES_SYSTEM, maxOutputTokens: 8000, effort: 'medium' });
+    expect(request).toMatchObject({ system: NAMES_SYSTEM, schema: NAMES_SCHEMA, maxOutputTokens: 8000, effort: 'medium' });
     expect(request.user).toBe('Book: The Long Road, by Ann Writer and Bo Other\n\nChapter:\nMary met Tom.\n\nChecklist:\nTom' + NAMES_SHAPE);
     expect(namesRequest({ title: 'Untitled', authors: [] }, 'x').user.startsWith('Book: Untitled\n\n')).toBe(true);
+  });
+});
+
+describe('names schema', () => {
+  const entry = { name: 'Mary', aliases: ['Miss Morstan'], what: 'a guest', kind: 'character' };
+
+  it('fits the shape the prompt asks for, with or without a narrator, and what the step reads from it', () => {
+    for (const narrator of ['Mary', null]) {
+      const answer = { narrator, found: ['Mary', 'Miss Morstan'], entries: [entry] };
+      expect(validateJson(answer, NAMES_SCHEMA)).toBeNull();
+      expect(readNamesAnswer(answer)).toEqual({ narrator, entries: [entry] });
+    }
+    expect(validateJson({ narrator: null, found: [], entries: [] }, NAMES_SCHEMA)).toBeNull();
+  });
+
+  it('refuses a reply the step could not read, and is one a strict provider enforces', () => {
+    expect(validateJson({ narrator: null, found: ['Mary'] }, NAMES_SCHEMA)).toContain('$.entries is missing');
+    expect(validateJson({ narrator: null, found: [], entries: [{ ...entry, aliases: 'Miss Morstan' }] }, NAMES_SCHEMA)).toContain('aliases');
+    expect(isStrictCompatible(NAMES_SCHEMA)).toBe(true);
   });
 });
 
@@ -232,6 +254,13 @@ describe('namesAiStep', () => {
     const result = await namesAiStep().run(ctx, { id: 'c1p1' });
     expect(result).toMatchObject({ passage: 'c1p1', chapter: 1, part: 1, narrator: null, entries: [{ name: 'Mary', kind: 'character' }] });
     expect(ctx.requests[0].effort).toBe('medium');
+  });
+
+  it('sends the schema, and reads a looser reply once the client has given up on it', async () => {
+    const ctx = fakeStepContext({ text: { book: text } }, (_, index) => (index === 0 ? new AiError('invalid-json') : reply));
+    expect(await namesAiStep().run(ctx, { id: 'c1p1' })).toMatchObject({ entries: [{ name: 'Mary' }] });
+    expect(ctx.requests.map((request) => request.schema)).toEqual([NAMES_SCHEMA, undefined]);
+    expect(ctx.requests[1].user).toContain('Your last reply to this request could not be used');
   });
 
   it('leaves a passage out after two unreadable replies', async () => {

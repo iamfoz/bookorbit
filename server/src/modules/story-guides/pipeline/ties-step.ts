@@ -57,6 +57,28 @@ export const TIES_SYSTEM =
   'Answer with JSON only: {"relations": [{"a": "...", "type": "...", "b": "...", "quote": "..."}]}. An empty list is a good answer when ' +
   'the passage states no lasting tie.';
 
+/**
+ * The answer's shape as a schema, so a provider that enforces one always answers valid JSON and the
+ * client asks again when a reply does not fit. The type stays free text: the checks read "family:
+ * parent_of" as parent_of and drop a type that is not on the list.
+ */
+export const TIES_SCHEMA: NonNullable<AiStepRequest['schema']> = {
+  type: 'object',
+  properties: {
+    relations: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { a: { type: 'string' }, type: { type: 'string' }, b: { type: 'string' }, quote: { type: 'string' } },
+        required: ['a', 'type', 'b', 'quote'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['relations'],
+  additionalProperties: false,
+};
+
 export const TIES_MAX_OUTPUT_TOKENS = 6000;
 
 /** One side may be named in the quote's paragraph and the other this many characters before it ("His aunt and uncle"). */
@@ -130,6 +152,7 @@ export function tiesRequest(passageText: string, cast: Pick<TiesCast, 'lines' | 
   return {
     system: TIES_SYSTEM,
     user: 'Passage:\n' + passageText + told + '\n\nNames:\n' + cast.lines.join('\n'),
+    schema: TIES_SCHEMA,
     maxOutputTokens: TIES_MAX_OUTPUT_TOKENS,
     effort: 'medium',
   };
@@ -628,11 +651,13 @@ export function tiesAiStep(): AiStep<StoryGuideSubject> {
       const { passage, cast } = prepare(ctx, unit.id);
       const request = tiesRequest(passage.text, cast);
       return cast.lexicon?.language === 'fr'
-        ? hashOf('ties', request.system, request.user, 'fr-validation-5')
-        : hashOf('ties', request.system, request.user);
+        ? hashOf('ties', request.system, request.user, request.schema, 'fr-validation-5')
+        : hashOf('ties', request.system, request.user, request.schema);
     },
     async run(ctx, unit) {
       const { passage, cast, placement } = prepare(ctx, unit.id);
+      // A tie needs two different names from the list.
+      if (cast.lines.length < 2) return checkTies([], passage, cast, placement);
       const answers = await splitWhileTooLong(passage.text, (part) => askForJson(ctx, tiesRequest(part, cast), readTiesAnswer, 'relations'));
       return checkTies(answers.flat(), passage, cast, placement);
     },

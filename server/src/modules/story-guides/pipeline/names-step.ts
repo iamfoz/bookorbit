@@ -67,6 +67,34 @@ export const NAMES_SHAPE =
   '\n\nAnswer with JSON only, in this shape: {"narrator": "... or null", "found": ["..."], "entries": [{"name": "...", "aliases": ["..."], ' +
   '"what": "...", "kind": "character, group, place, event, object or idea"}]}';
 
+/**
+ * The shape above as a schema, so a provider that enforces one always answers valid JSON and the
+ * client asks again when a reply does not fit. It asks no more of a value than the checks read.
+ */
+export const NAMES_SCHEMA: NonNullable<AiStepRequest['schema']> = {
+  type: 'object',
+  properties: {
+    narrator: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+    found: { type: 'array', items: { type: 'string' } },
+    entries: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          aliases: { type: 'array', items: { type: 'string' } },
+          what: { type: 'string' },
+          kind: { type: 'string' },
+        },
+        required: ['name', 'aliases', 'what', 'kind'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['narrator', 'found', 'entries'],
+  additionalProperties: false,
+};
+
 /** Room for the reply and the model's reasoning; the client doubles it once when a reply is cut short. */
 export const NAMES_MAX_OUTPUT_TOKENS = 8000;
 
@@ -145,7 +173,7 @@ export function namesRequest(book: NamesBook, text: string, lexicon: StoryLexico
   const user =
     `Book: ${book.title}${by ? `, by ${by}` : ''}\n\nChapter:\n` + text + '\n\nChecklist:\n' + nameCandidates(text, lexicon).join('\n') + NAMES_SHAPE;
   const system = lexicon.namesRule ? `${NAMES_SYSTEM}\n\n${lexicon.namesRule}` : NAMES_SYSTEM;
-  return { system, user, maxOutputTokens: NAMES_MAX_OUTPUT_TOKENS, effort: 'medium' };
+  return { system, user, schema: NAMES_SCHEMA, maxOutputTokens: NAMES_MAX_OUTPUT_TOKENS, effort: 'medium' };
 }
 
 /** The answer's narrator and entries, or null when it has no list of entries. */
@@ -416,8 +444,8 @@ export function namesAiStep(): AiStep<StoryGuideSubject> {
       const lexicon = storyLexicon(ctx.subject.text.language);
       const request = namesRequest(bookOf(ctx.subject), passageById(textResult(ctx), unit.id).text, lexicon);
       return lexicon.language === 'fr'
-        ? hashOf('names', request.system, request.user, 'fr-validation-4')
-        : hashOf('names', request.system, request.user);
+        ? hashOf('names', request.system, request.user, request.schema, 'fr-validation-4')
+        : hashOf('names', request.system, request.user, request.schema);
     },
     async run(ctx, unit) {
       const book = bookOf(ctx.subject);

@@ -1,5 +1,6 @@
 import type { BookFileTextRow } from '../../../db/schema';
 import { AiUnitSkipped } from '../../ai-jobs/ai-feature';
+import { AiError } from '../../ai-jobs/ai-jobs.ports';
 import { laterNames, linesUnits } from './lines-step';
 import { mergeNames } from './merge-step';
 import { fakeStepContext, syntheticNames, syntheticText } from './step-context.testing';
@@ -185,7 +186,7 @@ describe('writeSummary', () => {
     expect(ctx.requests).toHaveLength(2);
   });
 
-  it('leaves the unit out when the provider refuses or filters the request or its rewrite', async () => {
+  it('leaves the unit out when the provider refuses the request, and only the summary out when a rewrite fails', async () => {
     await expect(
       writeSummary(
         fakeStepContext({}, () => new AiUnitSkipped('refused')),
@@ -197,8 +198,27 @@ describe('writeSummary', () => {
     ).rejects.toMatchObject({
       reason: 'refused',
     });
-    const rewrite = fakeStepContext({}, (_, index) => (index === 0 ? reply('Jefferson Hope drives a cab.') : new AiUnitSkipped('filtered')));
-    await expect(writeSummary(rewrite, through, chapter, null, later)).rejects.toMatchObject({ reason: 'filtered' });
+    for (const failure of [new AiUnitSkipped('filtered'), new AiUnitSkipped('refused'), new AiError('too-long'), new AiError('invalid-json')]) {
+      const rewrite = fakeStepContext({}, (_, index) => (index === 0 ? reply('Jefferson Hope drives a cab.') : failure));
+      expect(await writeSummary(rewrite, through, chapter, null, later)).toEqual({
+        through,
+        text: null,
+        dropped: { text: 'Jefferson Hope drives a cab.', reason: 'names-later-entity' },
+        rewritten: true,
+      });
+    }
+  });
+
+  it('keeps a second rewrite that passes after the first one failed outright', async () => {
+    const ctx = fakeStepContext({}, (_, index) =>
+      index === 0 ? reply('Jefferson Hope drives a cab.') : index === 1 ? new AiError('too-long') : reply('Jeff drives a cab.'),
+    );
+    expect(await writeSummary(ctx, through, chapter, null, later)).toMatchObject({ text: 'Jeff drives a cab.', dropped: null, rewritten: true });
+  });
+
+  it('passes on a rewrite failure that another try could fix', async () => {
+    const ctx = fakeStepContext({}, (_, index) => (index === 0 ? reply('Jefferson Hope drives a cab.') : new AiError('provider-down')));
+    await expect(writeSummary(ctx, through, chapter, null, later)).rejects.toMatchObject({ code: 'provider-down' });
   });
 });
 

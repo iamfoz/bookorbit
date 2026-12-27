@@ -25,10 +25,13 @@ import {
   type AiStep,
   type AiSubjectLabel,
 } from '../ai-jobs/ai-feature';
+import { AI_JOBS_STEP_ORDER } from '../ai-jobs/ai-jobs.constants';
+import { stepGates } from '../ai-jobs/ai-step-plan';
 import { BookService } from '../book/book.service';
 import { storyGuidePipelineName } from './pipeline/create-pipeline';
 import { STORY_GUIDE_PIPELINE, type StoryGuidePipeline } from './pipeline/story-guide-pipeline';
 import type { StoryGuideSubject } from './pipeline/story-guide-subject';
+import type { StoryGuidePlanStep } from './story-guide-estimate';
 import { StoryGuideEstimator } from './story-guide-estimator.service';
 import { StoryGuidesRepository } from './story-guides.repository';
 import { StoryTextService, storyTextRefusal } from './story-text.service';
@@ -63,6 +66,8 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
   readonly permission = Permission.LibraryGenerateStoryGuide;
   readonly steps: AiStep<StoryGuideSubject>[];
   readonly pipeline: string;
+  /** Each step with the steps the runner finishes before it, for timing steps that run side by side. */
+  readonly plan: StoryGuidePlanStep[];
 
   constructor(
     private readonly texts: StoryTextService,
@@ -74,6 +79,8 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
   ) {
     this.steps = parts.steps;
     this.pipeline = storyGuidePipelineName(parts.steps, parts.assembleVersion);
+    const gates = stepGates(parts.steps, AI_JOBS_STEP_ORDER);
+    this.plan = parts.steps.map((step) => ({ id: step.id, after: gates.get(step.id) ?? [] }));
   }
 
   async resolveSubject(ref: AiJobSubjectRef): Promise<StoryGuideSubject> {
@@ -96,7 +103,7 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
   }
 
   estimate(subject: StoryGuideSubject, reuse: AiEstimateReuse): Promise<AiJobEstimate> {
-    return this.estimator.estimate(subject.text, this.stepsToRun(reuse), reuse.models);
+    return this.estimator.estimate(subject.text, this.stepsToRun(reuse), reuse.models, this.plan);
   }
 
   /** What a build runs: everything, except an update, which runs the steps whose version or model changed. */

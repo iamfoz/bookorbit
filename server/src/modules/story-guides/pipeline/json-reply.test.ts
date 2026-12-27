@@ -1,4 +1,5 @@
 import { AiUnitSkipped } from '../../ai-jobs/ai-feature';
+import { AiError } from '../../ai-jobs/ai-jobs.ports';
 import { askForJson, firstJsonObject, leadingJsonList, parseJsonReply } from './json-reply';
 import { fakeStepContext } from './step-context.testing';
 
@@ -62,6 +63,57 @@ describe('askForJson', () => {
     expect(error).toBeInstanceOf(AiUnitSkipped);
     expect(error).toMatchObject({ reason: 'invalid-json' });
     expect(ctx.requests).toHaveLength(2);
+  });
+
+  it('tells the model what was wrong with its reply when it asks again', async () => {
+    const prose = fakeStepContext({}, (_, index) => (index === 0 ? 'not json' : '{"items": [1]}'));
+    await askForJson(prose, request, read);
+    expect(prose.requests[0]).toEqual(request);
+    expect(prose.requests[1]).toEqual({
+      ...request,
+      user: 'u\n\nYour last reply to this request could not be used: it was not one complete JSON object. Answer again with only the JSON object, in exactly the shape asked for.',
+    });
+
+    const fields = fakeStepContext({}, (_, index) => (index === 0 ? '{"other": true}' : '{"items": [1]}'));
+    await askForJson(fields, request, read);
+    expect(fields.requests[1].user).toContain('could not be used: its JSON object did not have the fields asked for.');
+  });
+
+  describe('with a schema', () => {
+    const schema = { type: 'object', properties: { items: { type: 'array' } }, required: ['items'], additionalProperties: false };
+    const strict = { ...request, schema };
+    const refused = () => Object.assign(new AiError('invalid-json'), { details: { validation: '$.items is missing' } });
+
+    it('asks once more without the schema when the client gives up on it, saying what did not fit', async () => {
+      const ctx = fakeStepContext({}, (_, index) => (index === 0 ? refused() : 'Here you go: {"items": [1,],}'));
+      await expect(askForJson(ctx, strict, read)).resolves.toEqual([1]);
+      expect(ctx.requests).toHaveLength(2);
+      expect(ctx.requests[0]).toEqual(strict);
+      expect(ctx.requests[1]).not.toHaveProperty('schema');
+      expect(ctx.requests[1].user).toContain('could not be used: it did not match the JSON asked for ($.items is missing).');
+    });
+
+    it('keeps the schema when the reply fits it and the reader still cannot use it', async () => {
+      const picky = (answer: Record<string, unknown>) => (Array.isArray(answer.items) && answer.items.length > 0 ? answer.items : null);
+      const ctx = fakeStepContext({}, (_, index) => (index === 0 ? '{"items": []}' : '{"items": [2]}'));
+      await expect(askForJson(ctx, strict, picky)).resolves.toEqual([2]);
+      expect(ctx.requests[1].schema).toBe(schema);
+    });
+
+    it('leaves the unit out when the looser request fails too', async () => {
+      const unreadable = fakeStepContext({}, (_, index) => (index === 0 ? refused() : 'no json'));
+      await expect(askForJson(unreadable, strict, read)).rejects.toMatchObject({ reason: 'invalid-json' });
+      expect(unreadable.requests).toHaveLength(2);
+    });
+
+    it('passes on an error that is not about the JSON, and one for a request with no schema', async () => {
+      const cut = fakeStepContext({}, () => new AiError('too-long'));
+      await expect(askForJson(cut, strict, read)).rejects.toMatchObject({ code: 'too-long' });
+      expect(cut.requests).toHaveLength(1);
+      const loose = fakeStepContext({}, () => new AiError('invalid-json'));
+      await expect(askForJson(loose, request, read)).rejects.toMatchObject({ code: 'invalid-json' });
+      expect(loose.requests).toHaveLength(1);
+    });
   });
 
   it('passes a client error on without asking again', async () => {

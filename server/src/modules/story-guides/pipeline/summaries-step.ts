@@ -1,6 +1,6 @@
 import type { AiRunContext, AiStep, AiStepContext, AiStepRequest } from '../../ai-jobs/ai-feature';
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
-import { askForJson, parseJsonReply } from './json-reply';
+import { askForJson, parseJsonReply, rewriteReply } from './json-reply';
 import { isPlaceholder, laterNames, linesUnits, namedLater, type LineNames, type LinesUnit } from './lines-step';
 import { ENGLISH_STORY_LEXICON, storyLexicon, writingIn, type StoryLexicon } from './story-lexicon';
 import { splitWords } from './name-text';
@@ -95,7 +95,7 @@ export const SUMMARY_REWRITES = 2;
  * Writes one unit's summary from its text and the summary before it. A summary that fails a check
  * gets up to two rewrites, the second told that the first did not fix it, since a model run cold
  * answers the same request the same way. One that still fails is left out, never replaced by
- * anything the code writes.
+ * anything the code writes, and so is one whose rewrite fails: the unit keeps its record of why.
  */
 export async function writeSummary(
   ctx: Pick<AiStepContext, 'complete'>,
@@ -116,8 +116,7 @@ export async function writeSummary(
   let current = summary;
   for (let attempt = 1; attempt <= SUMMARY_REWRITES; attempt++) {
     const detail = attempt === 1 ? problem.detail : `${problem.detail}; the last rewrite did not fix this, so leave it out`;
-    const reply = await ctx.complete(summariesRewriteRequest(current, detail, lexicon));
-    const parsed = parseJsonReply(reply.text);
+    const parsed = parseJsonReply(await rewriteReply(ctx, summariesRewriteRequest(current, detail, lexicon)));
     const rewritten = parsed ? readSummaryAnswer(parsed) : null;
     const usable = rewritten && !isPlaceholder(rewritten, later.lexicon) ? rewritten : null;
     const again = usable ? summaryProblem(usable, later) : null;

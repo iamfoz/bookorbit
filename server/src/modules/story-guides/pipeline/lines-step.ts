@@ -1,6 +1,6 @@
 import type { AiStep, AiStepContext, AiStepRequest } from '../../ai-jobs/ai-feature';
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
-import { askForJson, parseJsonReply } from './json-reply';
+import { askForJson, parseJsonReply, rewriteReply } from './json-reply';
 import { entityKind } from './merge-step';
 import { isNumberOnly, nameComparison, nameKey, namePattern, splitWords, stripChars } from './name-text';
 import { mergeResult, passageOrder, reviewResult, textResult } from './step-context';
@@ -27,7 +27,28 @@ export const LINES_SYSTEM =
   'older, or a belief about them proved false), the new line states the change and drops the old fact. Leave out scene events, opinions ' +
   'and guesses, and never add anything the notes do not say, even if you know the book or its series. When the notes say little, keep the ' +
   'line short. Never hedge ("his sister or cousin"): write only what the notes make certain. Use the names exactly as given.\n' +
-  'Answer with JSON only: {"lines": {"<name>": "<identity line>"}}';
+  'Answer with JSON only, naming each character exactly as listed: {"lines": [{"name": "<name>", "line": "<identity line>"}]}';
+
+/**
+ * Both requests send it, so a provider that enforces a schema always answers valid JSON. Names are
+ * values, not keys: a strict schema closes every object.
+ */
+export const LINES_SCHEMA: NonNullable<AiStepRequest['schema']> = {
+  type: 'object',
+  properties: {
+    lines: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { name: { type: 'string' }, line: { type: 'string' } },
+        required: ['name', 'line'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['lines'],
+  additionalProperties: false,
+};
 
 export const LINES_MAX_OUTPUT_TOKENS = 8000;
 export const LINE_WORDS = 12;
@@ -130,7 +151,7 @@ function linesSystem(lexicon: StoryLexicon): string {
 }
 
 export function linesRequest(rows: readonly LinesRow[], lexicon: StoryLexicon = ENGLISH_STORY_LEXICON): AiStepRequest {
-  return { system: linesSystem(lexicon), user: linesUser(rows), maxOutputTokens: LINES_MAX_OUTPUT_TOKENS, effort: 'medium' };
+  return { system: linesSystem(lexicon), user: linesUser(rows), schema: LINES_SCHEMA, maxOutputTokens: LINES_MAX_OUTPUT_TOKENS, effort: 'medium' };
 }
 
 function lineKey(name: string, lexicon: StoryLexicon): string {
@@ -138,14 +159,24 @@ function lineKey(name: string, lexicon: StoryLexicon): string {
   return lexicon.canonicalNameMatches ? lexicon.nameFold(key) : key;
 }
 
-/** The answer's lines by name key, or null when it has no `lines` object. */
+/**
+ * The answer's lines by name key, or null when it has no `lines`. They are a list of name and line;
+ * an object keyed by name, the shape asked for before the schema, is still read.
+ */
 export function readLinesAnswer(answer: Record<string, unknown>, lexicon: StoryLexicon = ENGLISH_STORY_LEXICON): Map<string, string> | null {
   const lines = answer.lines;
-  if (lines === null || typeof lines !== 'object' || Array.isArray(lines)) return null;
+  if (lines === null || typeof lines !== 'object') return null;
+  const pairs: [unknown, unknown][] = Array.isArray(lines)
+    ? (lines as unknown[]).flatMap((item): [unknown, unknown][] => {
+        if (item === null || typeof item !== 'object') return [];
+        const { name, line } = item as Record<string, unknown>;
+        return [[name, line]];
+      })
+    : Object.entries(lines as Record<string, unknown>);
   const keyed = new Map<string, string>();
   const conflicts = new Set<string>();
-  for (const [name, line] of Object.entries(lines as Record<string, unknown>)) {
-    if (typeof line !== 'string') continue;
+  for (const [name, line] of pairs) {
+    if (typeof name !== 'string' || typeof line !== 'string') continue;
     const key = lineKey(name, lexicon);
     const prior = keyed.get(key);
     if (lexicon.canonicalNameMatches && prior !== undefined && prior.trim().normalize('NFC') !== line.trim().normalize('NFC')) conflicts.add(key);
@@ -265,7 +296,7 @@ export function linesRewriteRequest(
     linesUser(failed.map((item) => item.row)) +
     '\n\nThese lines broke a rule. Write each again, following every rule above:\n' +
     failed.map((item) => `- ${item.row.name}: "${item.line}" (${item.detail})`).join('\n');
-  return { system: linesSystem(lexicon), user, maxOutputTokens: LINES_MAX_OUTPUT_TOKENS, effort: 'medium' };
+  return { system: linesSystem(lexicon), user, schema: LINES_SCHEMA, maxOutputTokens: LINES_MAX_OUTPUT_TOKENS, effort: 'medium' };
 }
 
 /** Every line after the units so far, by entity: each unit's changes applied in order. */
@@ -277,7 +308,8 @@ export function linesState(results: Iterable<StoryLinesResult>): Map<number, str
 
 /**
  * Writes one unit's lines: asks for them, keeps an answer only when it changes a line, and gives any
- * line that fails a check one rewrite before dropping it, which keeps the previous line.
+ * line that fails a check one rewrite before dropping it, which keeps the previous line. A rewrite
+ * that fails drops only the lines it was for: the ones already accepted stay.
  */
 export async function writeLines(
   ctx: Pick<AiStepContext, 'complete'>,
@@ -316,8 +348,7 @@ export async function writeLines(
   if (failed.length === 0) return result;
 
   result.rewritten = failed.length;
-  const reply = await ctx.complete(linesRewriteRequest(rows, failed, lexicon));
-  const parsed = parseJsonReply(reply.text);
+  const parsed = parseJsonReply(await rewriteReply(ctx, linesRewriteRequest(rows, failed, lexicon)));
   const rewritten = (parsed && readLinesAnswer(parsed, lexicon)) ?? new Map<string, string>();
   for (const item of failed) {
     const line = lookup(rewritten, item.row);
@@ -365,8 +396,8 @@ export function linesAiStep(): AiStep<StoryGuideSubject> {
       const lexicon = storyLexicon(ctx.subject.text.language);
       const request = linesRequest(rows, lexicon);
       return lexicon.language === 'fr'
-        ? hashOf('lines', unit.id, request.system, request.user, 'fr-validation-4')
-        : hashOf('lines', unit.id, request.system, request.user);
+        ? hashOf('lines', unit.id, request.system, request.user, request.schema, 'fr-validation-4')
+        : hashOf('lines', unit.id, request.system, request.user, request.schema);
     },
     async run(ctx, unit) {
       const { unit: linesUnit, text, merge, rows } = prepare(ctx, unit.id);

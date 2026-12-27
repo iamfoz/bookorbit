@@ -108,14 +108,21 @@ export class StoryAnchors {
     return null;
   }
 
-  /** Where a line holds from: a chapter's end, or the last words of a part that is not its chapter's last. */
+  /**
+   * Where a line holds from: a chapter's end, or the last words of a part that is not its chapter's
+   * last. A part cut inside a block too long to hold a cut has no line of its own: it ends with the
+   * block it lies in, whose last words stand for it.
+   */
   through(through: StoryLinesThrough): StoryGuideAnchor | null {
     const chapter = this.chapters.get(through.chapter);
     if (!chapter) return null;
     if (through.part === null || through.part >= chapter.parts.length) return { s: chapter.s, end: true };
     const part = chapter.parts[through.part - 1];
     if (!part) return null;
-    const last = this.chapterLines(chapter).filter((item) => item.line.at >= part.start && item.line.at < part.end && item.map);
+    const lines = this.chapterLines(chapter);
+    const inPart = lines.filter((item) => item.line.at >= part.start && item.line.at < part.end);
+    const last =
+      inPart.length > 0 ? inPart.filter((item) => item.map) : lines.filter((item) => item.line.at < part.start && item.end > part.start && item.map);
     const item = last[last.length - 1];
     if (!item) return null;
     return this.anchor(chapter, item, 0, item.line.text.length, ANCHOR_WORDS, 'end');

@@ -677,6 +677,7 @@ export class StoryGuidesService {
       phase: row.phase,
       done: row.done,
       total: row.total,
+      plan: this.feature.plan,
     });
   }
 
@@ -692,7 +693,7 @@ export class StoryGuidesService {
       models,
       artifact: artifact ? { pipeline: artifact.pipeline, generation: artifact.generation, models: artifact.models } : null,
     });
-    const estimate = await this.estimator.estimate(text, steps, models);
+    const estimate = await this.estimator.estimate(text, steps, models, this.feature.plan);
     return { words: estimate.words, minutes: estimate.minutes, ...(withCost ? { cost: estimate.cost } : {}) };
   }
 }

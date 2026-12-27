@@ -3,6 +3,9 @@ import { createHash } from 'crypto';
 
 import { STORY_GUIDE_TIE_TYPES, storyGuideTieType } from '@bookorbit/types';
 
+import { isStrictCompatible } from '../../ai/adapters/ai-adapter-common';
+import { validateJson } from '../../ai/ai-json';
+
 import { labReplay } from './lab-replay.testing';
 import { mergeNames } from './merge-step';
 import { toldInFirstPerson } from './names-step';
@@ -12,6 +15,7 @@ import { passageOrder } from './step-context';
 import { fakeStepContext, syntheticNames, syntheticText, type SyntheticEntry } from './step-context.testing';
 import type { PassageSpan } from './story-guide.types';
 import {
+  TIES_SCHEMA,
   TIES_SYSTEM,
   checkTies,
   findQuote,
@@ -62,11 +66,20 @@ describe('ties prompt', () => {
     expect(tiesRequest('Text.', cast)).toEqual({
       system: TIES_SYSTEM,
       user: 'Passage:\nText.\n\nThis passage is told by Mary Morstan as "I".\n\nNames:\nMary Morstan (character)',
+      schema: TIES_SCHEMA,
       maxOutputTokens: 6000,
       effort: 'medium',
     });
     expect(readTiesAnswer({ relations: [] })).toEqual([]);
     expect(readTiesAnswer({ ties: [] })).toBeNull();
+  });
+
+  it('sends a schema that fits the shape asked for and the loose types the checks read, and that a strict provider enforces', () => {
+    expect(validateJson({ relations: [] }, TIES_SCHEMA)).toBeNull();
+    expect(validateJson({ relations: [tie('Holmes', 'family: sibling_of', 'Mycroft', 'his brother Mycroft')] }, TIES_SCHEMA)).toBeNull();
+    expect(validateJson({ ties: [] }, TIES_SCHEMA)).toContain('$.relations is missing');
+    expect(validateJson([tie('Holmes', 'friend_of', 'Watson', 'x')], TIES_SCHEMA)).toContain('must be object');
+    expect(isStrictCompatible(TIES_SCHEMA)).toBe(true);
   });
 
   it('lists each entry with its kind and other names', () => {
@@ -273,6 +286,22 @@ describe('tiesAiStep', () => {
     });
     expect(ctx.requests[0]).toMatchObject({ effort: 'medium', maxOutputTokens: 6000 });
     expect(ctx.requests[0].user).toContain('\n\nNames:\nHolmes (character)\nWatson (character)');
+  });
+
+  it('asks nothing for a passage whose cast cannot hold a tie', async () => {
+    const lone = syntheticText([['Holmes and Watson shared rooms.', 'Holmes slept.', 'The fog came.']]);
+    const cast = syntheticNames(lone, { c1p1: [['Holmes'], ['Watson']], c1p2: [['Holmes']], c1p3: [] });
+    const merged = mergeNames(lone.passages, cast);
+    const saved = { text: { book: lone }, names: Object.fromEntries(cast), merge: { book: merged }, review: { cast: applyReview([], merged, lone) } };
+    const reply = JSON.stringify({ relations: [tie('Holmes', 'friend_of', 'Watson', 'Holmes slept')] });
+    const ctx = fakeStepContext(saved, () => reply);
+    const step = tiesAiStep();
+    expect(step.units(ctx)).toEqual([{ id: 'c1p1' }, { id: 'c1p2' }, { id: 'c1p3' }]);
+    expect(await step.run(ctx, { id: 'c1p2' })).toMatchObject({ passage: 'c1p2', kept: [], dropped: [] });
+    expect(await step.run(ctx, { id: 'c1p3' })).toMatchObject({ passage: 'c1p3', kept: [], dropped: [] });
+    expect(ctx.requests).toHaveLength(0);
+    await step.run(ctx, { id: 'c1p1' });
+    expect(ctx.requests).toHaveLength(1);
   });
 
   it('leaves a passage out after two replies with no relations', async () => {

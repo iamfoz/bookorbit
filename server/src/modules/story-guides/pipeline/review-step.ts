@@ -45,6 +45,27 @@ export const REVIEW_SYSTEM =
   'Most entries have no match. Leave them out. If nothing matches, return {"groups": []}. Close the JSON after the last group and stop.\n' +
   'Answer with JSON only, in this shape: {"groups": [{"ids": [1, 2], "from": 3}]}';
 
+/**
+ * The answer's shape as a schema, so a provider that enforces one always answers valid JSON and the
+ * client asks again when a reply does not fit.
+ */
+export const REVIEW_SCHEMA: NonNullable<AiStepRequest['schema']> = {
+  type: 'object',
+  properties: {
+    groups: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { ids: { type: 'array', items: { type: 'integer' } }, from: { type: 'integer' } },
+        required: ['ids', 'from'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['groups'],
+  additionalProperties: false,
+};
+
 export const REVIEW_MAX_OUTPUT_TOKENS = 16000;
 /** The Careful model's context when the model list does not say; the step cannot see the list. */
 export const REVIEW_CONTEXT_TOKENS = 100_000;
@@ -145,6 +166,7 @@ export function reviewRequests(
   return reviewBatches(merge.entities, lines, budget, lexicon).map((ids) => ({
     system: REVIEW_SYSTEM,
     user: ids.map((id) => lines[id]).join('\n'),
+    schema: REVIEW_SCHEMA,
     maxOutputTokens: REVIEW_MAX_OUTPUT_TOKENS,
     effort: 'medium',
   }));
@@ -665,6 +687,7 @@ export function reviewAiStep(): AiStep<StoryGuideSubject> {
       const requests = reviewRequests(mergeResult(ctx), textResult(ctx), REVIEW_CONTEXT_TOKENS, lexicon).map((request) => [
         request.system,
         request.user,
+        request.schema,
       ]);
       return lexicon.language === 'fr' ? hashOf('review', requests, 'fr-validation-3') : hashOf('review', requests);
     },

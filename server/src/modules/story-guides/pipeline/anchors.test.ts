@@ -91,6 +91,23 @@ describe('StoryAnchors', () => {
     });
     expect(split.through({ chapter: 2, part: 2 })).toEqual({ s: 6, end: true });
   });
+
+  it('stamps a part cut inside one long block with the last words of that block', () => {
+    const block = 'A wall of words runs on with no break at all and it goes on and on until it stops here.';
+    const rest = 'Then a new paragraph.';
+    const raw = block + rest;
+    const cut = block.indexOf('and it goes');
+    const parts = [
+      { part: 1, start: 0, end: cut },
+      { part: 2, start: cut, end: block.length },
+      { part: 3, start: block.length, end: raw.length },
+    ];
+    const text = textOf([chapter(1, 2, raw, [0, block.length], parts)]);
+    expect(text.passages.map((item) => item.end)).toEqual([raw.length]);
+    const q = 'at all and it goes on and on until it stops here.';
+    expect(new StoryAnchors(text, new Map([[2, raw]])).through({ chapter: 1, part: 2 })).toEqual({ s: 2, o: block.indexOf(q), q });
+    expect(block.indexOf(q) + q.length).toBe(parts[1].end);
+  });
 });
 
 it('keeps a French quotation with narrow spaces and a curly apostrophe at its literal UTF-16 location', () => {

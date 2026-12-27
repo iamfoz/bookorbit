@@ -3,10 +3,13 @@ import { createHash } from 'crypto';
 
 import { AiJobPause, AiUnitSkipped } from '../../ai-jobs/ai-feature';
 import { AiError } from '../../ai-jobs/ai-jobs.ports';
+import { isStrictCompatible } from '../../ai/adapters/ai-adapter-common';
+import { validateJson } from '../../ai/ai-json';
 import { parseJsonReply } from './json-reply';
 import { labReplay } from './lab-replay.testing';
 import { mergeNames } from './merge-step';
 import {
+  REVIEW_SCHEMA,
   REVIEW_SYSTEM,
   applyReview,
   firstSighting,
@@ -94,8 +97,16 @@ describe('review prompt', () => {
     const { text, merge } = cabman('Holmes laughed.');
     const requests = reviewRequests(merge, text);
     expect(requests).toHaveLength(1);
-    expect(requests[0]).toMatchObject({ system: REVIEW_SYSTEM, maxOutputTokens: 16000, effort: 'medium' });
+    expect(requests[0]).toMatchObject({ system: REVIEW_SYSTEM, schema: REVIEW_SCHEMA, maxOutputTokens: 16000, effort: 'medium' });
     expect(requests[0].user.split('\n')).toHaveLength(merge.entities.length);
+  });
+
+  it('sends a schema that fits the shape asked for, and that a strict provider enforces', () => {
+    expect(validateJson({ groups: [] }, REVIEW_SCHEMA)).toBeNull();
+    expect(validateJson({ groups: [{ ids: [1, 2], from: 3 }] }, REVIEW_SCHEMA)).toBeNull();
+    expect(validateJson({ answer: 'none' }, REVIEW_SCHEMA)).toContain('$.groups is missing');
+    expect(validateJson({ groups: [{ ids: ['1', '2'], from: 3 }] }, REVIEW_SCHEMA)).toContain('must be integer');
+    expect(isStrictCompatible(REVIEW_SCHEMA)).toBe(true);
   });
 });
 
@@ -328,7 +339,7 @@ describe('reviewAiStep', () => {
   it.each([
     ['truncated JSON', '{"groups":[{"ids":[2,3]},{"ids":[2,2]},', 4],
     ['output limit', new AiError('too-long'), 3],
-    ['invalid provider JSON', new AiError('invalid-json'), 3],
+    ['invalid provider JSON', new AiError('invalid-json'), 4],
   ] as const)('keeps both surrounding batches after %s and leaves the missing pair apart', async (_, failure, calls) => {
     const ctx = threeBatches(({ user }) => {
       if (user.startsWith('2 |')) return failure;

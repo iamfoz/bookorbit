@@ -1,6 +1,6 @@
 import type { AiStep, AiStepContext, AiStepRequest } from '../../ai-jobs/ai-feature';
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
-import { askForJson, parseJsonReply } from './json-reply';
+import { askForJson, parseJsonReply, rewriteReply } from './json-reply';
 import { isPlaceholder, laterNames, linesRows, linesUnits, namedLater, type LineNames, type LinesUnit } from './lines-step';
 import { nameKey, splitWords } from './name-text';
 import { mergeResult, reviewResult, textResult } from './step-context';
@@ -207,7 +207,8 @@ export function profilesState(results: Iterable<StoryProfilesResult>): Map<numbe
  * Writes one unit's profiles: asks for them with the unit's text, keeps an answer only when it changes
  * a profile, and gives any profile that fails a check one rewrite before dropping it, which keeps the
  * previous profile. A character with no profile that took in a joined entry and got none keeps that
- * entry's, so the join does not leave it blank.
+ * entry's, so the join does not leave it blank. A rewrite that fails drops only the profiles it was
+ * for: the ones already accepted stay.
  */
 export async function writeProfiles(
   ctx: Pick<AiStepContext, 'complete'>,
@@ -250,8 +251,7 @@ export async function writeProfiles(
 
   if (failed.length > 0) {
     result.rewritten = failed.length;
-    const reply = await ctx.complete(profilesRewriteRequest(failed, lexicon));
-    const parsed = parseJsonReply(reply.text);
+    const parsed = parseJsonReply(await rewriteReply(ctx, profilesRewriteRequest(failed, lexicon)));
     const rewritten = (parsed && readProfilesAnswer(parsed, lexicon)) ?? new Map<string, string>();
     for (const item of failed) {
       const profile = lookup(rewritten, item.row);
