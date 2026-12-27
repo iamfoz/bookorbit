@@ -17,6 +17,7 @@ import {
   namesConflict,
   ownWords,
   splitWords,
+  thingKey,
 } from './name-text';
 import { ENGLISH_STORY_LEXICON, storyLexicon, type StoryLexicon } from './story-lexicon';
 import { mergeResult, passageOrder, textResult } from './step-context';
@@ -249,7 +250,17 @@ function shareName(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
 }
 
 /**
- * Applies the review's groups. Code keeps out of a group: names made only of titles, honorifics,
+ * Applies the review's groups. A group is only what the review listed together, which can be what merely
+ * appears together: code reads it as the sets of two or more entries of one kind that their names link,
+ * and leaves the rest alone. People are linked by a shared name word. Places, groups and things are linked
+ * only by the same name, compared without articles, case, spelling marks and number, or by a name the
+ * chapters gave one of them that is the other's: a part of its own name ("Yard" for "Scotland Yard") only
+ * when no other entry holds it and both are in one chapter. A part and its whole ("Nevada
+ * Mountains", "Nevada") and two names for one thing that share no whole name stay apart. Text that says
+ * in words that two are one links either. An entry the review used in several groups joins by the first
+ * that links it.
+ *
+ * Code keeps out of a group: names made only of titles, honorifics,
  * role words or numbers; a one-word surname two or more people carry; members of another kind than
  * most; and a full name that conflicts with every kept one, with the bare names of who left. A name
  * that marks a generation ("Elder Stangerson") only joins names with the same mark when someone else
@@ -271,8 +282,8 @@ function shareName(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
  *
  * Where names are written given name first, code also joins what the cast's own names show to be one,
  * whatever the review answered: a name with and without its title, a bare first name or surname only
- * one person in the whole cast has, and an entry named by what the chapters gave one other entry as
- * a name. These pass the same checks as the review's groups.
+ * one person in the whole cast has, a full name with and without its middle names, and an entry named
+ * by what the chapters gave one other entry as a name. These pass the same checks as the review's groups.
  */
 export function applyReview(
   groups: readonly StoryReviewGroup[],
@@ -350,11 +361,83 @@ export function applyReview(
         .filter((word) => !marker(word))
         .at(-1) ?? '',
     );
+  const allWords = new Map<number, Set<string>>();
+  const wordsOf = (id: number) => {
+    let words = allWords.get(id);
+    if (!words) allWords.set(id, (words = new Set(entities[id].names.flatMap((name) => ownOf(name.text)))));
+    return words;
+  };
+  // The entries the chapters gave a name that is not their own, by that name.
+  const holders = new Map<string, Set<number>>();
+  for (const entity of entities) {
+    for (const name of entity.names) {
+      if (name.key !== nameKey(entity.name)) holders.set(name.key, (holders.get(name.key) ?? new Set()).add(entity.id));
+    }
+  }
+  // The one other entry the chapters gave this entry's name to, when both are in one chapter.
+  const holderOf = (id: number): number | null => {
+    const [holder, ...more] = [...(holders.get(nameKey(entities[id].name)) ?? [])].filter((other) => other !== id);
+    if (holder === undefined || more.length > 0 || kind(holder) !== kind(id)) return null;
+    const chapters = new Set(entities[holder].passages.map((passage) => chapterOf.get(passage)));
+    return entities[id].passages.some((passage) => chapters.has(chapterOf.get(passage))) ? holder : null;
+  };
+  // Two entries that are not people are one only by name: the same name but for articles, case, spelling marks and
+  // number, or a name the chapters gave one that is the other's. A name that is a part of its holder's own ("Yard" in
+  // "Scotland Yard", "Baker Street" in "221B, Baker Street") counts only for the one entry that holds it, in a chapter
+  // both are in.
+  const sameThing = (a: number, b: number) => {
+    const key = (name: string) => thingKey(name, lexicon.connectives);
+    const [mine, theirs] = [key(entities[a].name), key(entities[b].name)];
+    if (!mine || !theirs) return false;
+    const called = (id: number, own: string, other: string) =>
+      other.split(' ').some((word) => !own.split(' ').includes(word)) && entities[id].names.some((name) => key(name.text) === other);
+    return mine === theirs || called(a, mine, theirs) || called(b, theirs, mine) || holderOf(a) === b || holderOf(b) === a;
+  };
+  // What shows two entries of a group to be one: for people a shared name, for anything else the same name, and for
+  // both the text saying so in words. Appearing together shows nothing.
+  const evidence = new Map<string, boolean>();
+  // The lines an alias cue can be in. Only where names are not matched canonically: there the cue is all that stands between two names.
+  let cueLines: string[] | undefined;
+  const cued = () => (cueLines ??= text.passages.flatMap((passage) => passage.text.split('\n')).filter((line) => lexicon.aliasCue.test(line)));
+  const nameLinked = (a: number, b: number, revealed: boolean): boolean => {
+    if (kind(a) !== kind(b)) return false;
+    const key = `${Math.min(a, b)} ${Math.max(a, b)} ${revealed}`;
+    let linked = evidence.get(key);
+    if (linked === undefined) {
+      const later = order.get(entities[a].first)! > order.get(entities[b].first)! ? a : b;
+      linked =
+        (kind(a) === 'character' ? shareName(wordsOf(a), wordsOf(b)) : sameThing(a, b)) ||
+        (canonical || revealed ? !!revealQuote(entities, a, [b], text, firstChapter(later), lexicon) : aliasCue(entities, a, b, cued(), lexicon));
+      evidence.set(key, linked);
+    }
+    return linked;
+  };
+  // The sets of two or more entries that a group's names link. A group is only what the review listed together.
+  const linkedSets = (ids: readonly number[], modelFrom: number | null): number[][] => {
+    const latest = (id: number) => Math.max(...ids.filter((other) => kind(other) === kind(id)).map(firstChapter));
+    const sets = unionFind(entities.length);
+    for (const [index, a] of ids.entries()) {
+      for (const b of ids.slice(index + 1)) if (nameLinked(a, b, modelFrom !== null && modelFrom > latest(a))) sets.union(a, b);
+    }
+    const found = new Map<number, number[]>();
+    for (const id of ids) found.set(sets.find(id), [...(found.get(sets.find(id)) ?? []), id]);
+    return [...found.values()].filter((set) => set.length >= 2);
+  };
+
   const groupOf = new Map<number, number>();
-  groups.forEach((group, index) => group.ids.forEach((id) => groupOf.has(id) || groupOf.set(id, index)));
+  let persons = 0;
+  for (const group of groups) {
+    for (const set of linkedSets(
+      group.ids.filter((id) => !groupOf.has(id)),
+      group.modelFrom,
+    )) {
+      set.forEach((id) => groupOf.set(id, persons));
+      persons++;
+    }
+  }
   const pairs = lexicon.givenNameFirst ? namePairs() : [];
   for (const [index, pair] of pairs.entries()) {
-    const known = pair.ids.map((id) => groupOf.get(id)).find((group) => group !== undefined) ?? groups.length + index;
+    const known = pair.ids.map((id) => groupOf.get(id)).find((group) => group !== undefined) ?? persons + index;
     pair.ids.forEach((id) => groupOf.has(id) || groupOf.set(id, known));
   }
   // The elder and the younger of a group are two people.
@@ -399,12 +482,6 @@ export function applyReview(
       wordPeople.set(word, people);
     }
   }
-  const allWords = new Map<number, Set<string>>();
-  const wordsOf = (id: number) => {
-    let words = allWords.get(id);
-    if (!words) allWords.set(id, (words = new Set(entities[id].names.flatMap((name) => ownOf(name.text)))));
-    return words;
-  };
   // Not a reveal: the chapters, not a later reveal, are where the review says the names are one.
   const strictClash = (id: number, other: number) => {
     const mine = fullName(id);
@@ -493,10 +570,8 @@ export function applyReview(
       return true;
     }
 
-    if (!revealed && mainKind === 'character') {
-      const linked = kept.filter((id) =>
-        kept.some((other) => other !== id && (shareName(wordsOf(id), wordsOf(other)) || aliasCue(entities, id, other, text, lexicon))),
-      );
+    if (!revealed) {
+      const linked = kept.filter((id) => kept.some((other) => other !== id && nameLinked(id, other, false)));
       kept.filter((id) => !linked.includes(id)).forEach((id) => block(id, 'no-name-link'));
       kept = linked;
       if (kept.length < 2) return true;
@@ -540,24 +615,31 @@ export function applyReview(
     return [...parts.values()];
   };
 
+  const claimed = new Set<number>();
   for (const group of [...groups, ...pairs]) {
     group.ids.filter(honorific).forEach((id) => block(id, 'honorific'));
     const ids = group.ids.filter((id) => !honorific(id));
     if (ids.length < 2) continue;
     const mainKind = mostCommon(ids.map(kind));
     ids.filter(shared).forEach((id) => block(id, 'shared-surname'));
-    const candidates = ids.filter((id) => kind(id) === mainKind && !shared(id));
+    const open = ids.filter((id) => !shared(id) && ('at' in group || !claimed.has(id)));
+    const sets = linkedSets(open, group.modelFrom);
+    if (!('at' in group)) sets.flat().forEach((id) => claimed.add(id));
     let joined = false;
-    const parts = candidates.length < 2 ? [] : byGeneration(candidates);
-    const latest = Math.max(...candidates.map(firstChapter));
-    for (const part of parts) {
-      // A part of a group that is no reveal is none either, whenever its own members first appear.
-      const from =
-        group.modelFrom === null || group.modelFrom > latest ? group.modelFrom : Math.min(group.modelFrom, Math.max(...part.map(firstChapter)));
-      if (part.length < 2) block(part[0], 'another-person');
-      else if (join(part, from, 'at' in group ? group.at : undefined)) joined = true;
+    for (const set of sets) {
+      const latest = Math.max(...open.filter((id) => kind(id) === kind(set[0])).map(firstChapter));
+      for (const part of byGeneration(set)) {
+        // A part of a group that is no reveal is none either, whenever its own members first appear.
+        const from =
+          group.modelFrom === null || group.modelFrom > latest ? group.modelFrom : Math.min(group.modelFrom, Math.max(...part.map(firstChapter)));
+        if (part.length < 2) block(part[0], 'another-person');
+        else if (join(part, from, 'at' in group ? group.at : undefined)) joined = true;
+      }
     }
-    if (joined) ids.filter((id) => kind(id) !== mainKind).forEach((id) => block(id, 'other-kind'));
+    const loose = open.filter((id) => !sets.some((set) => set.includes(id)));
+    if (open.filter((id) => kind(id) === mainKind).length >= 2)
+      loose.filter((id) => kind(id) === mainKind).forEach((id) => block(id, 'no-name-link'));
+    if (joined) loose.filter((id) => kind(id) !== mainKind).forEach((id) => block(id, 'other-kind'));
   }
 
   /**
@@ -596,6 +678,26 @@ export function applyReview(
       const sorted = [...ids].sort((a, b) => order.get(entities[a].first)! - order.get(entities[b].first)! || a - b);
       sorted.slice(1).forEach((id) => pair(sorted[0], id));
     }
+    // A full name with and without its middle names: "Enoch J. Drebber" and "Enoch Drebber". Middle names that differ
+    // ("John A. Smith", "John B. Smith") leave all who share the first name and surname apart.
+    const byEnds = new Map<string, number[]>();
+    for (const own of byOwn.keys()) {
+      const words = own.split(' ');
+      if (words.length >= 2)
+        list(
+          byEnds,
+          `${words[0]} ${words.at(-1)}`,
+          byOwn.get(own)!.reduce((first, id) => (later(first, id) === first ? id : first)),
+        );
+    }
+    for (const ids of byEnds.values()) {
+      const middles = ids.map((id) => bareWords(id).slice(1, -1));
+      const fits = (a: readonly string[], b: readonly string[]) =>
+        a.every((word) => b.some((other) => (word.length === 1 ? other.startsWith(word) : other === word || other === word[0])));
+      if (ids.length < 2 || !middles.every((a) => middles.every((b) => fits(a, b) || fits(b, a))) || !onePerson(ids)) continue;
+      const sorted = [...ids].sort((a, b) => order.get(entities[a].first)! - order.get(entities[b].first)! || a - b);
+      sorted.slice(1).forEach((id) => pair(sorted[0], id));
+    }
     // A bare first name or surname that one person in the whole cast has: "Jefferson" and "Jefferson Hope".
     for (const id of people) {
       const words = nameKey(entities[id].name).split(' ').map(comparison).map(nameFold);
@@ -610,19 +712,10 @@ export function applyReview(
     }
     // An entry named by what the chapters gave exactly one other entry as a name, in a chapter both are in:
     // "Prophet" beside "Young", also called "Prophet".
-    const holders = new Map<string, Set<number>>();
     for (const entity of entities) {
-      for (const name of entity.names) {
-        if (name.key !== nameKey(entity.name)) holders.set(name.key, (holders.get(name.key) ?? new Set()).add(entity.id));
-      }
-    }
-    for (const entity of entities) {
-      const key = nameKey(entity.name);
-      const [holder, ...more] = [...(holders.get(key) ?? [])].filter((id) => id !== entity.id);
-      if (holder === undefined || more.length > 0 || kind(holder) !== kind(entity.id)) continue;
-      const chapters = new Set(entities[holder].passages.map((passage) => chapterOf.get(passage)));
-      if (!entity.passages.some((passage) => chapters.has(chapterOf.get(passage)))) continue;
-      const given = entities[holder].names.find((name) => name.key === key)!.at;
+      const holder = holderOf(entity.id);
+      if (holder === null) continue;
+      const given = entities[holder].names.find((name) => name.key === nameKey(entity.name))!.at;
       const mine = firstSighting(entity, order);
       const after = order.get(given.passage)! > order.get(mine.passage)! || (given.passage === mine.passage && given.offset > mine.offset);
       pair(entity.id, holder, after ? given : mine);
@@ -735,28 +828,20 @@ function revealQuote(
   return null;
 }
 
-/** Whether a line of the text names both entities within a quote's length and says in words that they are one. */
-function aliasCue(
-  entities: readonly StoryMergedEntity[],
-  a: number,
-  b: number,
-  text: Pick<TextStepResult, 'passages'>,
-  lexicon: StoryLexicon,
-): boolean {
+/** Whether one of the lines, those of the text that hold an alias cue, names both entities within a quote's length with the cue between. */
+function aliasCue(entities: readonly StoryMergedEntity[], a: number, b: number, lines: readonly string[], lexicon: StoryLexicon): boolean {
   const mine = entities[a].names.map((name) => name.text);
   const theirs = entities[b].names.map((name) => name.text);
-  for (const passage of text.passages) {
-    for (const line of passage.text.split('\n')) {
-      const search = nameSearchText(line, false);
-      const own = occurrences(search, mine, lexicon);
-      if (own.length === 0) continue;
-      const other = occurrences(search, theirs, lexicon);
-      for (const x of own) {
-        for (const y of other) {
-          if (x.start < y.end && y.start < x.end) continue;
-          const between = line.slice(Math.min(x.start, y.start), Math.max(x.end, y.end));
-          if (splitWords(between).length <= QUOTE_WORDS && lexicon.aliasCue.test(between)) return true;
-        }
+  for (const line of lines) {
+    const search = nameSearchText(line, false);
+    const own = occurrences(search, mine, lexicon);
+    if (own.length === 0) continue;
+    const other = occurrences(search, theirs, lexicon);
+    for (const x of own) {
+      for (const y of other) {
+        if (x.start < y.end && y.start < x.end) continue;
+        const between = line.slice(Math.min(x.start, y.start), Math.max(x.end, y.end));
+        if (splitWords(between).length <= QUOTE_WORDS && lexicon.aliasCue.test(between)) return true;
       }
     }
   }
@@ -848,7 +933,7 @@ export function reviewAiStep(): AiStep<StoryGuideSubject> {
   const logger = new Logger('StoryGuidePipeline');
   return {
     id: 'review',
-    version: 5,
+    version: 6,
     slot: 'careful',
     dependsOn: ['text', 'merge'],
     units: () => [{ id: 'cast' }],

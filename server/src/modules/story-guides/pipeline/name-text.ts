@@ -215,6 +215,20 @@ export function ownWords(
   return lexicon.nameFold ? words.map(lexicon.nameFold) : words;
 }
 
+/**
+ * A name of a place, group or thing as two entries of one are compared: without the given words (articles), punctuation,
+ * case, spelling marks and a plural ending.
+ */
+export function thingKey(name: string, skip: ReadonlySet<string>): string {
+  return nameKey(name)
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((word) => word.length > 0 && !skip.has(word))
+    .map((word) => (word.length > 3 && word.endsWith('s') && !word.endsWith('ss') ? word.slice(0, -1) : word))
+    .join(' ');
+}
+
 /** The generation a name marks its bearer as ("Elder Drebber", "Drebber Junior"), or null for none. */
 export function generationOf(name: string, words: StoryLexicon['generationWords']): 'elder' | 'younger' | null {
   const all = nameKey(name).split(' ');

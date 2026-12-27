@@ -534,6 +534,172 @@ describe('applyReview evidence for a group that is not a reveal', () => {
   });
 });
 
+describe('applyReview on a review that grouped what appears together', () => {
+  // Groups of the review a real build of A Study in Scarlet got back, by name; two of the non-character ones are from an earlier build.
+  const named = (result: ReturnType<ReturnType<typeof book>['review']>, merge: ReturnType<typeof book>['merge']) =>
+    result.joins.map((join) => `${merge.entities[join.member].name} > ${merge.entities[join.into].name}`);
+  const grouped = (id: (name: string) => number, lists: string[][]) => lists.map((names) => ({ ids: names.map(id) }));
+
+  it('joins places and groups only by name, never for standing in one group', () => {
+    const place = (name: string, aliases: string[] = []): SyntheticEntry => [name, aliases, 'place'];
+    const group = (name: string, aliases: string[] = []): SyntheticEntry => [name, aliases, 'group'];
+    const { id, review, merge } = book(
+      [
+        ['Watson came from Afghanistan by Netley, Peshawar and Portsmouth to England and London, to the Strand and the City.'],
+        ['Baker Street, Brixton Road and Camberwell. The Daily Telegraph, The Standard and The Daily News. The street Arabs ran.'],
+        ['They took 221B, Baker Street.', 'Back at 221B, Baker Street, which is to say Baker Street.'],
+        ['The Mormons reached Utah and built Salt Lake City. The Latter Day Saints of the City of the Elect, as the City was called.'],
+        ['Salt Lake City again. From the Nevada Mountains to Nevada, by the Eagle Ravine and the Eagle Cañon.'],
+        ['The Church, the Danite Band, the Sacred Council of Four, the Council of Four and the Council. The Saints, the Chosen People.'],
+        ['The Gentiles, the New Yorkers and the Londoners of the Metropolis. A Street Arab came.'],
+      ],
+      {
+        c1p1: [['Watson'], ...['Afghanistan', 'Netley', 'Peshawar', 'Portsmouth', 'England', 'London', 'Strand', 'City'].map((name) => place(name))],
+        c2p1: [
+          ...['Baker Street', 'Brixton Road', 'Camberwell'].map((name) => place(name)),
+          ...['The Daily Telegraph', 'The Standard', 'The Daily News', 'street Arabs'].map((name) => group(name)),
+        ],
+        c3p1: [place('221B, Baker Street')],
+        c3p2: [place('221B, Baker Street', ['Baker Street'])],
+        c4p1: [
+          group('Mormons'),
+          place('Utah'),
+          place('Salt Lake City'),
+          group('Latter Day Saints'),
+          place('City of the Elect', ['City', 'Salt Lake City']),
+        ],
+        c5p1: [place('Salt Lake City'), ...['Nevada Mountains', 'Nevada', 'Eagle Ravine', 'Eagle Cañon'].map((name) => place(name))],
+        c6p1: ['Church', 'Danite Band', 'Sacred Council of Four', 'Council of Four', 'Council', 'Saints', 'Chosen People'].map((name) => group(name)),
+        c7p1: [group('Gentiles'), group('New Yorkers'), group('Londoners'), place('Metropolis'), group('Street Arab')],
+      },
+    );
+    const result = review(
+      grouped(id, [
+        ['Watson', 'Netley', 'Peshawar', 'England', 'Portsmouth', 'Afghanistan'],
+        ['London', 'Strand', 'Baker Street', 'City', 'Brixton Road', '221B, Baker Street', 'Camberwell', 'Metropolis'],
+        ['Mormons', 'Utah', 'Salt Lake City', 'Latter Day Saints', 'City of the Elect', 'Nevada'],
+        ['Utah', 'Salt Lake City'],
+        ['Salt Lake City', 'City of the Elect'],
+        ['Nevada Mountains', 'Nevada'],
+        ['Church', 'Danite Band', 'Sacred Council of Four', 'Council of Four', 'Council'],
+        ['Eagle Ravine', 'Eagle Cañon'],
+        ['Saints', 'Chosen People', 'Gentiles'],
+        ['New Yorkers', 'Londoners', 'Metropolis'],
+        ['The Daily Telegraph', 'The Standard', 'The Daily News'],
+        ['street Arabs', 'Street Arab'],
+      ]),
+    );
+    expect(named(result, merge)).toEqual(['City of the Elect > Salt Lake City', 'Street Arab > street Arabs']);
+    expect(new Set(result.blocked.map((item) => item.reason))).toEqual(new Set(['no-name-link', 'other-kind']));
+  });
+
+  it('joins a place with the entry the chapters gave as its other name, and not with a part of its own name', () => {
+    const { id, review, merge } = book(
+      [
+        ['London, and the City.'],
+        ['Salt Lake City, the City of the Elect.', 'Salt Lake City grew. In the City of the Elect, or Salt Lake City, the City slept.'],
+      ],
+      {
+        c1p1: [
+          ['London', [], 'place'],
+          ['City', [], 'place'],
+        ],
+        c2p1: [
+          ['Salt Lake City', [], 'place'],
+          ['City of the Elect', [], 'place'],
+        ],
+        c2p2: [
+          ['Salt Lake City', [], 'place'],
+          ['City of the Elect', ['City', 'Salt Lake City'], 'place'],
+        ],
+      },
+    );
+    const result = review(grouped(id, [['London', 'City', 'City of the Elect', 'Salt Lake City']]));
+    expect(named(result, merge)).toEqual(['City of the Elect > Salt Lake City']);
+  });
+
+  it('joins a short name with the one entry the chapters also call by it, in a chapter both are in', () => {
+    const yard = (later: string) =>
+      book([['Scotland Yard sent a man.', 'The Yard was slow.'], [later]], {
+        c1p1: [['Scotland Yard', [], 'group']],
+        c1p2: [['Yard', [], 'group']],
+        c2p1: [['Scotland Yard', later.includes('the Yard') ? ['Yard'] : [], 'group']],
+      });
+    const called = yard('Scotland Yard, the Yard to its men, again.');
+    expect(named(called.review([]), called.merge)).toEqual(['Yard > Scotland Yard']);
+    expect(named(called.review(grouped(called.id, [['Scotland Yard', 'Yard']])), called.merge)).toEqual(['Yard > Scotland Yard']);
+    const uncalled = yard('Scotland Yard again.');
+    expect(uncalled.review(grouped(uncalled.id, [['Scotland Yard', 'Yard']])).joins).toEqual([]);
+  });
+
+  it('reads a group over several people as the sets its names link', () => {
+    const { id, review, merge } = book(
+      [
+        ['Sherlock Holmes read the card of Enoch J. Drebber. Joseph Stangerson, or Stangerson, was on the letters. Tobias Gregson came.'],
+        ['Mr. Joseph Stangerson, whom they called Stangerson, was sought. Enoch Drebber was dead, said Sherlock Holmes.'],
+        ['Elder Stangerson, or Stangerson, had a son. Brother Stangerson spoke.', 'Jefferson Hope loved Lucy Ferrier.'],
+        ['Stangerson, the Secretary, was stabbed.'],
+      ],
+      {
+        c1p1: [['Sherlock Holmes'], ['Enoch J. Drebber'], ['Joseph Stangerson', ['Stangerson']], ['Tobias Gregson']],
+        c2p1: [['Mr. Joseph Stangerson', ['Stangerson']], ['Enoch Drebber'], ['Sherlock Holmes']],
+        c3p1: [['Elder Stangerson', ['Stangerson']], ['Brother Stangerson']],
+        c3p2: [['Jefferson Hope'], ['Lucy Ferrier']],
+        c4p1: [['Stangerson', ['Secretary']]],
+      },
+    );
+    const result = review([
+      { ids: ['Sherlock Holmes', 'Mr. Joseph Stangerson', 'Elder Stangerson', 'Stangerson'].map(id), from: 2 },
+      { ids: ['Sherlock Holmes', 'Enoch J. Drebber', 'Enoch Drebber'].map(id), from: 2 },
+      ...grouped(id, [
+        ['Tobias Gregson', 'Joseph Stangerson'],
+        ['Enoch J. Drebber', 'Joseph Stangerson'],
+        ['Sherlock Holmes', 'Jefferson Hope'],
+        ['Brother Stangerson', 'Elder Stangerson', 'Stangerson'],
+      ]),
+    ]);
+    // The bare surname is in two groups: it joins by the first that links it, and is no bridge from the son to "Brother Stangerson".
+    expect(named(result, merge)).toEqual([
+      'Mr. Joseph Stangerson > Joseph Stangerson',
+      'Enoch Drebber > Enoch J. Drebber',
+      'Stangerson > Joseph Stangerson',
+    ]);
+    expect(result.cast.find((entity) => entity.id === id('Brother Stangerson'))!.members).toEqual([id('Brother Stangerson')]);
+    expect(result.blocked.filter((item) => item.id === id('Sherlock Holmes'))).toEqual([{ id: id('Sherlock Holmes'), reason: 'no-name-link' }]);
+    expect(
+      result.blocked.filter((item) => [id('Enoch J. Drebber'), id('Enoch Drebber')].includes(item.id) && item.reason === 'another-person'),
+    ).toEqual([]);
+  });
+
+  it('joins a full name with and without its middle name whatever the review answered', () => {
+    const drebber = book([['Enoch J. Drebber lay dead.'], ['Enoch Drebber was the man, said Holmes.']], {
+      c1p1: [['Enoch J. Drebber']],
+      c2p1: [['Enoch Drebber'], ['Holmes']],
+    });
+    expect(drebber.review([]).joins).toEqual([
+      { member: 1, into: 0, chapter: 2, at: { passage: 'c2p1', offset: 0, text: 'Enoch Drebber' }, reveal: false },
+    ]);
+    const answered = drebber.review([{ ids: [drebber.id('Holmes'), 0, 1], from: 2 }]);
+    expect(named(answered, drebber.merge)).toEqual(['Enoch Drebber > Enoch J. Drebber']);
+
+    const initial = book([['Mary Ann Lee sang.'], ['Mary A. Lee wrote.']], { c1p1: [['Mary Ann Lee']], c2p1: [['Mary A. Lee']] });
+    expect(initial.review([]).joins).toHaveLength(1);
+    const others = book([['John A. Smith came.'], ['John B. Smith went.'], ['John Smith stayed.']], {
+      c1p1: [['John A. Smith']],
+      c2p1: [['John B. Smith']],
+      c3p1: [['John Smith']],
+    });
+    expect(others.review([]).joins).toEqual([]);
+    const listed = book([['Enoch J. Drebber met Enoch Drebber.']], { c1p1: [['Enoch J. Drebber'], ['Enoch Drebber']] });
+    expect(listed.review([]).joins).toEqual([]);
+    const pair = book([['Mr. Enoch Drebber came.'], ['Mrs. Enoch J. Drebber wept.']], {
+      c1p1: [['Mr. Enoch Drebber']],
+      c2p1: [['Mrs. Enoch J. Drebber']],
+    });
+    expect(pair.review([]).joins).toEqual([]);
+  });
+});
+
 describe('reviewAiStep', () => {
   function threeBatches(reply: Parameters<typeof fakeStepContext>[1]) {
     const names = ['Jeff', 'Jefferson Hope', 'Pat', 'Patrick Burns', 'Liz', 'Liza Stone'];
@@ -551,7 +717,7 @@ describe('reviewAiStep', () => {
       JSON.stringify({ groups: [{ ids: [id('Jeff'), id('Jefferson Hope')], from: 2 }] }),
     );
     const step = reviewAiStep();
-    expect(step).toMatchObject({ id: 'review', version: 5, slot: 'careful', dependsOn: ['text', 'merge'] });
+    expect(step).toMatchObject({ id: 'review', version: 6, slot: 'careful', dependsOn: ['text', 'merge'] });
     expect(step.units(ctx)).toEqual([{ id: 'cast' }]);
     expect(step.fingerprint(ctx, { id: 'cast' })).toMatch(/^[0-9a-f]{64}$/);
     const result = await step.run(ctx, { id: 'cast' });
@@ -624,12 +790,15 @@ describe('the saved public-domain review', () => {
     const name = (id: number) => merge.entities[id].name;
     expect([186, 203, 204, 227, 228].map(name)).toEqual(['Brother Stangerson', 'Elder Stangerson', 'Kemball', 'Stangerson', 'Heber C. Kemball']);
     const expected = labFinal.map((entity) => entity.ids).filter((ids) => ![186, 203, 204, 227, 228].some((id) => ids.includes(id)));
-    expect(review.cast).toHaveLength(250);
-    expect(sets(review.cast.map((entity) => entity.members))).toEqual(sets([...expected, [186, 203], [204, 228], [227]]));
+    // The lab also joined the groups "Sacred Council" and "Council of Four", which are one body and share no whole name.
+    expect([226, 233].map(name)).toEqual(['Sacred Council', 'Council of Four']);
+    const kept = expected.filter((ids) => !ids.includes(226));
+    expect(review.cast).toHaveLength(251);
+    expect(sets(review.cast.map((entity) => entity.members))).toEqual(sets([...kept, [186, 203], [204, 228], [227], [226], [233]]));
     expect(review.groups.map((group) => [group.ids, group.from])).toEqual(replay.lab.review.groups.map((group) => [group.ids, group.from]));
 
     const order = passageOrder(text);
-    expect(review.joins).toHaveLength(13);
+    expect(review.joins).toHaveLength(12);
     // Watson is one entry from the passage that first says "Dr. Watson", not from chapter VI.
     expect(review.joins.find((join) => name(join.member) === 'Watson')).toMatchObject({
       into: 28,
@@ -649,6 +818,8 @@ describe('the saved public-domain review', () => {
       { id: 202, reason: 'honorific' },
       { id: 203, reason: 'another-person' },
       { id: 227, reason: 'another-person' },
+      { id: 226, reason: 'no-name-link' },
+      { id: 233, reason: 'no-name-link' },
     ]);
   });
 });

@@ -114,7 +114,9 @@ describe('story lexicon', () => {
       const spanish = applyReview(groups, merge, text, es);
       expect(spanish.blocked).toEqual([]);
       expect(spanish.cast).toHaveLength(1);
-      expect(applyReview(groups, merge, text).blocked.map((item) => item.reason)).toEqual(['another-person']);
+      const english = applyReview(groups, merge, text);
+      expect(english.blocked.map((item) => item.reason)).toEqual(['no-name-link', 'no-name-link']);
+      expect(english.cast).toHaveLength(2);
     });
 
     it('keeps a title and surname alias only for the person with that surname', () => {
@@ -325,9 +327,16 @@ describe('story lexicon', () => {
           ['Thomas Beresford', 'Beresford'],
         ]),
       ).toEqual([]);
-      expect(review(chapters, names, hu, ['Nemes Albert', 'Thomas Beresford', 'Albert', 'Beresford'])).toContainEqual([
-        'Thomas Beresford',
-        'another-person',
+      // One group over both people is read as the two its names link.
+      expect(review(chapters, names, hu, ['Nemes Albert', 'Thomas Beresford', 'Albert', 'Beresford'])).toEqual([]);
+      const text = syntheticText(chapters.map((chapter) => [chapter]));
+      const merge = mergeNames(text.passages, syntheticNames(text, names), hu);
+      const ids = (list: string[]) => list.map((name) => merge.entities.find((entity) => entity.name === name)!.id);
+      const groups = reviewGroups([{ ids: ids(['Nemes Albert', 'Thomas Beresford', 'Albert', 'Beresford']) }], merge, text);
+      expect(applyReview(groups, merge, text, hu).cast.map((entity) => entity.members)).toEqual([
+        ids(['Nemes Albert', 'Albert']),
+        ids(['Thomas Beresford', 'Beresford']),
+        ids(['Nemes']),
       ]);
     });
 
