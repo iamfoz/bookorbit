@@ -196,6 +196,34 @@ describe('AnthropicMessagesAdapter', () => {
       }
     });
 
+    it('reads a 429 that names no limit and no reset as a pace to slow to, with or without retry-after: 0', () => {
+      const body = { type: 'error', error: { type: 'rate_limit_error', message: 'Too many requests' } };
+      for (const headers of [{}, { 'retry-after': '0' }]) {
+        const error = adapter.parseError(answer(429, body, headers));
+        expect(error).toMatchObject({ kind: 'rate-limited', status: 429 });
+        expect(error.resetAfterSeconds).toBeUndefined();
+        expect(error.quota).toBeUndefined();
+      }
+      expect(adapter.parseError({ status: 429, headers: new Headers(), text: '', durationMs: 1 }).kind).toBe('rate-limited');
+    });
+
+    it('keeps a 429 that names a usage limit and no reset one for the admin', () => {
+      const message = 'You have reached your specified API usage limits.';
+      expect(adapter.parseError(answer(429, { type: 'error', error: { type: 'rate_limit_error', message } })).kind).toBe('spend-limit');
+    });
+
+    it.each([502, 504, 408])("reads a gateway's HTML error page on a %i as a server error that passes", (status) => {
+      const page = { status, headers: new Headers({ 'content-type': 'text/html' }), text: '<html><body>Bad Gateway</body></html>', durationMs: 1 };
+      expect(adapter.parseError(page)).toMatchObject({ kind: 'server', status });
+      expect(adapter.parseError({ ...page, status: 403 }).kind).toBe('not-api');
+    });
+
+    it.each(['MAX_TOKENS', 'Max_Tokens', 'length'])('reads the stop reason %s as a cut reply', (reason) => {
+      const body = JSON.parse(fixture('length').text) as { stop_reason: string };
+      body.stop_reason = reason;
+      expect(adapter.parseResponse({ ...fixture('length'), text: JSON.stringify(body) })?.finish).toBe('length');
+    });
+
     it('keeps a spend limit with no date one for the admin', () => {
       const message = 'You have reached your specified API usage limits.';
       expect(adapter.parseError(answer(400, { type: 'error', error: { type: 'invalid_request_error', message } })).kind).toBe('spend-limit');

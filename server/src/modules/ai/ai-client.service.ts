@@ -3,7 +3,7 @@ import type { AiFailureCode, AiJsonSupport, AiModelPrices, AiSlot, AiUsageOutcom
 
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import type { AiAdapter, AiAdapterResult, AiAdapterTarget, AiAdapterUsage, AiMessage, AiProviderError } from './adapters/ai-adapter.interface';
-import { EFFORT_PARAMETERS, isWebPage } from './adapters/ai-adapter-common';
+import { EFFORT_PARAMETERS, isRecord, isWebPage, parseJson } from './adapters/ai-adapter-common';
 import { AI_ADAPTERS } from './adapters';
 import { AiBudgetService, toMicros } from './ai-budget.service';
 import { AiError, type AiErrorDetails, type AiRequest, type AiResult, type AiSlotChoice, type AiUsage } from './ai-client.types';
@@ -14,17 +14,38 @@ import { extractJson, repairMessage, validateJson } from './ai-json';
 import { AiLedgerRepository } from './ai-ledger.repository';
 import { AiLimiterAbortedError, AiLimiterService } from './ai-limiter';
 import { aiMonthKey } from './ai-month';
-import { AI_MAX_RESPONSE_BYTES, AiHttpService, AiNetworkError, classifyAiNetworkError, type AiHttpResponse } from './ai-network';
+import {
+  AI_MAX_RESPONSE_BYTES,
+  AiHttpService,
+  AiNetworkError,
+  classifyAiNetworkError,
+  type AiHttpOptions,
+  type AiHttpRequest,
+  type AiHttpResponse,
+} from './ai-network';
 import { aiProviderTarget } from './ai-provider-target';
 import { AiQuotaService, isQuotaWait } from './ai-quota.service';
 import { scrubSecrets } from './ai-scrub';
 import { AiSettingsService, type AiSettingsSnapshot } from './ai-settings.service';
 import { readSseEvents } from './ai-sse';
 
-/** Waits before the second to fifth try after a network error, a timeout, a 5xx or a 429 without `retry-after`. */
+/** Waits before the second to fifth try after a network error, a timeout, a 5xx or a 429 without `retry-after`, before jitter. */
 export const AI_RETRY_DELAYS_MS = [5_000, 20_000, 60_000, 120_000];
 /** Tries per request for errors that may pass by themselves. */
 export const AI_MAX_TRIES = AI_RETRY_DELAYS_MS.length + 1;
+/** Each wait is moved by up to this share either way, so requests throttled together do not return together. */
+export const AI_RETRY_JITTER = 0.25;
+/** The longest a 5xx or 408 answer's `retry-after` is waited for; a proxy restarting fits. */
+export const AI_SERVER_RETRY_AFTER_MAX_SECONDS = 300;
+/**
+ * Requests that must give up on a connection, with no answer between, before it is marked failing.
+ * The window runs from one giving up to the next one starting, since a request that times out on
+ * every try takes longer than the window to give up.
+ */
+export const AI_GIVE_UPS_TO_FAIL = 2;
+export const AI_GIVE_UP_WINDOW_MS = 10 * 60_000;
+/** Failing marks that pass by themselves, which an answered request lifts; a rejected key or a spend limit stays for the admin. */
+const LIFTED_BY_AN_ANSWER: ReadonlySet<AiFailureCode> = new Set(['unreachable', 'timeout', 'provider-error', 'rate-limited']);
 /** Enough of a provider's error to tell throttling from a refused parameter. */
 const PROVIDER_MESSAGE_LOG_LENGTH = 300;
 /** Outcomes that mean the provider took the request, so any quota wait on the model is over. */
@@ -41,6 +62,15 @@ const AI_STREAM_TRIES = AI_STREAM_RETRY_DELAYS_MS.length + 1;
 /** The most one streamed event or the provider's silence between chunks may be. */
 const STREAM_MAX_EVENT_BYTES = 256 * 1024;
 const STREAM_IDLE_MS = 30_000;
+/**
+ * A job's streamed reply on the wire: each piece of text comes wrapped in its own event, and one
+ * event may repeat the whole reply, so the stream is allowed several times what its text may be.
+ */
+const JOB_STREAM_MAX_BYTES = 8 * AI_MAX_RESPONSE_BYTES;
+/** How a refusal names streaming or its usage option; not `upstream`. */
+const STREAM_WORDS = /\bstream(?:ing|ed|_options)?\b/i;
+/** A body that is server-sent events, whatever content type it was sent with. */
+const SSE_START = /^\uFEFF?\s*(?:data|event|id|retry)?:/;
 
 export interface AiCompleteOptions {
   /** For the admin's Try it, which runs before a feature is on. */
@@ -58,7 +88,13 @@ export interface AiStreamOptions {
   stopWhen?: (text: string) => boolean;
 }
 
-type Step = { done: AiResult } | { retry: true; delayMs?: number; transient?: AiFailureCode };
+/** Why a request is sent again when nothing transient failed. */
+type RetryCause = 'parameter' | 'length' | 'repair';
+
+/** What a streamed reply came to: the reply, or the failure the provider reported inside the stream. */
+type StreamedReply = AiAdapterResult | { error: AiProviderError };
+
+type Step = { done: AiResult } | { retry: true; delayMs?: number; transient?: AiFailureCode; cause?: RetryCause };
 
 interface Attempt {
   number: number;
@@ -79,10 +115,18 @@ interface Run {
   /** Every attempt the provider billed for, so retries count toward the job as well as the ledger. */
   spent: { usage: AiAdapterUsage; cost: number | null };
   lengthRetried: boolean;
+  /** Whether the newest request carried an effort level. */
+  effortSent: boolean;
+  effortDropped: boolean;
   repaired: boolean;
   transientFailures: number;
   /** `quota`: the provider named a used-up quota without saying when it resets. */
   lastTransient: { failure: AiFailureCode; message: string; quota?: boolean } | null;
+  /** Set while the newest retry was not for a transient error, so giving up there names that cause. */
+  lastCause: RetryCause | null;
+  /** This client's health counter when the connection was read, to tell a stale failing mark from a new one. */
+  preparedTick: number;
+  startedAt: number;
   /** A quota wait stood on this connection and model when the request began; any answer ends it. */
   quotaWait: boolean;
   secrets: string[];
@@ -92,6 +136,18 @@ interface Run {
   delays: readonly number[];
   /** Someone is waiting on screen: ahead of builds in the queue, and a connection is not marked failing over it. */
   interactive: boolean;
+  /**
+   * The reply is asked for as a stream, so the connection's timeout bounds the provider's silence
+   * and not the whole reply. Builds only; turned off for the rest of a request that could not be streamed.
+   */
+  streaming: boolean;
+  /**
+   * The provider refused the streamed request or streamed nothing this client reads; once the
+   * unstreamed one is answered, the connection and model stay unstreamed.
+   */
+  streamRefused: boolean;
+  /** What a stream that broke had used by then, for the ledger row of that attempt. */
+  cut?: AiAdapterUsage;
 }
 
 /**
@@ -109,9 +165,24 @@ export class AiClient {
   private readonly logger = new Logger(AiClient.name);
   /** Optional parameters a connection and model rejected, left out until the server restarts. */
   private readonly rejectedParameters = new Map<string, Set<string>>();
+  /** Connections and models whose replies came back empty until a feature's effort level was left out. */
+  private readonly effortless = new Set<string>();
+  /** Where a streamed answer came back empty at the limit: the next request there tries without the effort level, once. */
+  private readonly effortSuspect = new Set<string>();
+  /**
+   * Where builds are sent unstreamed until the server restarts, by connection, address and model:
+   * the provider does not stream replies there, or counts no tokens in a stream.
+   */
+  private readonly unstreamed = new Map<string, 'refused' | 'no-usage'>();
+  /** Where an unstreamed reply counts no tokens either, so a stream loses nothing. */
+  private readonly uncounted = new Set<string>();
   /** Overridden in tests. */
   retryDelaysMs: readonly number[] = AI_RETRY_DELAYS_MS;
   streamRetryDelaysMs: readonly number[] = AI_STREAM_RETRY_DELAYS_MS;
+  random: () => number = Math.random;
+  /** Per connection: requests that gave up lately, and when this client last marked it failing or healthy. */
+  private readonly health = new Map<number, { gaveUp: number[]; failingTick: number; healthyTick: number }>();
+  private tick = 0;
 
   constructor(
     private readonly connections: AiConnectionService,
@@ -185,6 +256,7 @@ export class AiClient {
       request.use ??
       (request.jobId ? await this.bridge.jobSlotChoice(request.jobId, request.slot) : null) ??
       (await this.resolveSlot(request.slot, settings));
+    const preparedTick = ++this.tick;
     const connection = (await this.connections.resolve(choice.connectionId)) as ResolvedAiConnection & { id: number };
     const target = aiProviderTarget(connection);
     const quotaWait = (await this.quota.find(connection.id, choice.model)) !== null;
@@ -197,23 +269,31 @@ export class AiClient {
       settings,
       json: !request.schema ? 'none' : choice.jsonMode === 'auto' ? (connection.jsonSupport ?? 'schema') : choice.jsonMode,
       messages: [{ role: 'user', content: userContent(request) }],
-      maxOutputTokens: request.maxOutputTokens,
+      maxOutputTokens: choice.maxOutputTokens ? Math.min(request.maxOutputTokens, choice.maxOutputTokens) : request.maxOutputTokens,
       spent: { usage: { input: 0, output: 0, reasoning: 0, cached: 0 }, cost: null },
       lengthRetried: false,
+      effortSent: false,
+      effortDropped: !choice.effort && this.effortSuspect.delete(streamKey(connection, choice.model)),
       repaired: false,
       transientFailures: 0,
       lastTransient: null,
+      lastCause: null,
+      preparedTick,
+      startedAt: Date.now(),
       quotaWait,
       secrets: AiConnectionService.secretsOf(target),
       host: hostOf(connection.baseUrl),
       transientLimit: interactive ? AI_STREAM_TRIES : AI_MAX_TRIES,
       delays: interactive ? this.streamRetryDelaysMs : this.retryDelaysMs,
       interactive,
+      streaming: request.jobId !== undefined && !this.unstreamed.has(streamKey(connection, choice.model)),
+      streamRefused: false,
     };
   }
 
   /** Counts a failed attempt and waits before the next one; false once the request should give up. */
   private async beforeRetry(run: Run, step: Exclude<Step, { done: AiResult }>): Promise<boolean> {
+    run.lastCause = step.transient ? null : (step.cause ?? null);
     if (step.transient) {
       run.transientFailures++;
       if (run.transientFailures >= run.transientLimit) return false;
@@ -238,6 +318,7 @@ export class AiClient {
       omit: this.omitFor(run),
       stream: true,
     });
+    run.effortSent = carriesEffort(httpRequest.body);
 
     const release = await this.acquire(run);
     const attempt: Attempt = { number, startedAt: new Date() };
@@ -353,6 +434,11 @@ export class AiClient {
     const outcome: AiUsageOutcome = reply.finish === 'stop' ? 'ok' : reply.finish;
     await this.record(run, attempt, outcome, usage, cost, durationMs);
     if (reply.finish === 'stop' || reply.finish === 'length') await this.clearSlotHealth(run);
+    // A reader's answer is not asked for twice, so an empty one at the limit only makes the next request try without the effort level.
+    if (reply.finish === 'length' && reply.text.trim() === '' && run.effortSent && !run.choice.effort) {
+      this.effortSuspect.add(streamKey(run.connection, run.choice.model));
+    }
+    if (reply.finish === 'stop' && reply.text.trim() !== '' && run.effortDropped) this.keepEffortless(run);
     const refused = reply.finish === 'refused' || reply.finish === 'filtered';
     return { text: refused ? '' : reply.text, usage: spentUsage(run), finish: reply.finish, model: reply.model || run.choice.model };
   }
@@ -393,6 +479,8 @@ export class AiClient {
     const { request, choice, connection, adapter } = run;
     await this.budget.checkRequest({ feature: request.feature, jobId: request.jobId, worstCaseMicros: this.worstCase(run) });
 
+    // Without the usage a stream is asked to end with, the unstreamed reply is the one that counts tokens.
+    const streaming = run.streaming && !this.omitted(connection.id, choice.model).has('stream_options');
     const httpRequest = adapter.buildRequest(run.target, {
       model: choice.model,
       system: request.system,
@@ -403,18 +491,19 @@ export class AiClient {
       effort: choice.effort ?? request.effort,
       effortChosen: choice.effort !== undefined,
       omit: this.omitFor(run),
+      ...(streaming ? { stream: true } : {}),
     });
+    run.effortSent = carriesEffort(httpRequest.body);
 
     const release = await this.acquire(run);
     const attempt: Attempt = { number, startedAt: new Date() };
+    const options = { networkProfile: connection.networkProfile, timeoutMs: connection.timeoutMs, signal: request.signal };
     let response: AiHttpResponse;
+    let streamed: StreamedReply | undefined;
     try {
       await request.beforeSend?.();
-      response = await this.http.send(httpRequest, {
-        networkProfile: connection.networkProfile,
-        timeoutMs: connection.timeoutMs,
-        signal: request.signal,
-      });
+      if (streaming) ({ response, streamed } = await this.sendStreamed(run, attempt, httpRequest, options));
+      else response = await this.http.send(httpRequest, options);
     } catch (err) {
       release();
       if (!(err instanceof AiNetworkError)) throw err;
@@ -422,15 +511,170 @@ export class AiClient {
     }
     release();
 
+    if (streamed) {
+      return 'error' in streamed ? this.onProviderError(run, attempt, streamed.error, response) : this.onReply(run, attempt, streamed, response);
+    }
     if (response.status >= 200 && response.status < 300) {
       const parsed = adapter.parseResponse(response);
-      if (parsed) return this.onReply(run, attempt, parsed, response);
+      if (parsed) {
+        // Answered in one piece: to a streamed request, or to the unstreamed one sent after a refusal.
+        if (streaming || run.streamRefused) this.keepUnstreamed(run, 'refused');
+        else if (!parsed.usageReported) this.streamUncounted(run);
+        return this.onReply(run, attempt, parsed, response);
+      }
       const error: AiProviderError = isWebPage(response)
         ? { kind: 'not-api', status: response.status, message: 'This URL answered with a web page, not an API' }
         : { kind: 'server', status: response.status, message: 'The provider sent a reply that could not be read' };
+      run.streaming = false;
       return this.onProviderError(run, attempt, error, response);
     }
-    return this.onProviderError(run, attempt, adapter.parseError(response), response);
+    const error = adapter.parseError(response);
+    if (streaming && refusesStreaming(error)) {
+      run.streaming = false;
+      run.streamRefused = true;
+      const usage = { input: 0, output: 0, reasoning: 0, cached: 0 };
+      const outcome: AiUsageOutcome = error.status >= 500 ? 'error:provider-down' : 'error:bad-request';
+      await this.record(run, attempt, outcome, usage, null, response.durationMs, error.status, scrubSecrets(error.message, run.secrets));
+      return { retry: true, cause: 'parameter' };
+    }
+    // Refused unstreamed as well, so the refusal was not about streaming.
+    if (!streaming) run.streamRefused = false;
+    return this.onProviderError(run, attempt, error, response);
+  }
+
+  /**
+   * One request for a streamed reply, read to its end. A provider or proxy that answers in one
+   * piece instead is handed back as it answered, unless that piece is the stream under another
+   * content type.
+   */
+  private async sendStreamed(
+    run: Run,
+    attempt: Attempt,
+    httpRequest: AiHttpRequest,
+    options: AiHttpOptions,
+  ): Promise<{ response: AiHttpResponse; streamed?: StreamedReply }> {
+    const opened = await this.http.open(httpRequest, options);
+    if (opened.kind === 'stream') {
+      const streamed = await this.readStream(run, opened.body);
+      return { response: { status: opened.status, headers: opened.headers, text: '', durationMs: elapsed(attempt) }, streamed };
+    }
+    if (opened.status >= 200 && opened.status < 300 && SSE_START.test(opened.text)) {
+      const text = new TextEncoder().encode(opened.text);
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(text);
+          controller.close();
+        },
+      });
+      return { response: opened, streamed: await this.readStream(run, body) };
+    }
+    return { response: opened };
+  }
+
+  /**
+   * Folds a streamed reply into the reply an unstreamed request returns. A stream that breaks, goes
+   * quiet for the connection's timeout or ends before the provider said the reply was finished is a
+   * network failure, to be asked for again whole: a partial reply is never returned.
+   */
+  private async readStream(run: Run, body: ReadableStream<Uint8Array>): Promise<StreamedReply> {
+    const reply: AiAdapterResult = {
+      text: '',
+      finish: 'stop',
+      usage: { input: 0, output: 0, reasoning: 0, cached: 0 },
+      usageReported: false,
+      model: '',
+    };
+    let finished = false;
+    let ended = false;
+    let understood = false;
+    let unread = false;
+    let whole = '';
+    // A stream with nothing in it this client reads may be another dialect: the next try is unstreamed.
+    const broken = (message: string): AiNetworkError => {
+      if (!understood) run.streaming = false;
+      if (!understood && unread) run.streamRefused = true;
+      return new AiNetworkError('provider-error', message);
+    };
+    // The provider bills what it wrote before the stream broke.
+    const cut = (failure: AiNetworkError): AiNetworkError => {
+      if (reply.text === '' && !reply.usageReported) return failure;
+      const estimate = this.estimatedUsage(run, reply.text);
+      run.cut = reply.usageReported ? { ...reply.usage, output: Math.max(reply.usage.output, estimate.output) } : estimate;
+      return failure;
+    };
+    try {
+      for await (const event of readSseEvents(body, {
+        maxEventBytes: AI_MAX_RESPONSE_BYTES,
+        maxTotalBytes: JOB_STREAM_MAX_BYTES,
+        idleMs: run.connection.timeoutMs,
+      })) {
+        const piece = run.adapter.parseStreamEvent(event);
+        if (!piece) {
+          const data = event.data.trim();
+          unread ||= data !== '';
+          if (data !== '' && data !== '[DONE]' && parseJson(data) === undefined)
+            throw broken('The provider streamed an event that could not be read');
+          continue;
+        }
+        understood = true;
+        if (piece.error) return { error: piece.error };
+        if (piece.model) reply.model = piece.model;
+        if (piece.usage) {
+          reply.usageReported = true;
+          reply.usage = largest(reply.usage, piece.usage);
+        }
+        if (piece.finish) {
+          finished = true;
+          if (reply.finish !== 'refused') reply.finish = piece.finish;
+        }
+        if (piece.delta) {
+          reply.text += piece.delta;
+          if (reply.text.length > AI_MAX_RESPONSE_BYTES) throw new AiNetworkError('provider-error', 'The provider sent more than 8 MB');
+        }
+        if (piece.text) whole = piece.text;
+        if (piece.end) {
+          ended = true;
+          // An end marker and no finish reason, from a server that names none or a gateway that lost
+          // the rest: only JSON that is whole cannot have been cut.
+          if (!finished && run.request.schema && extractJson(reply.text).ok) finished = true;
+          break;
+        }
+      }
+    } catch (err) {
+      const failure = classifyAiNetworkError(err, run.request.signal);
+      // The finish arrived, so only what follows it (the usage, the end marker) was lost.
+      if (!finished || failure.extra.aborted || run.request.signal?.aborted) throw cut(failure);
+    }
+    if (!finished) {
+      // Ended tidily with no finish: asked for again unstreamed, where a reply always names one.
+      if (ended) run.streaming = false;
+      throw cut(broken('The provider ended the answer before it was finished'));
+    }
+    if (whole && reply.finish !== 'refused') reply.text = whole;
+    if (!reply.usageReported) {
+      reply.usage = this.estimatedUsage(run, reply.text);
+      if (!this.uncounted.has(streamKey(run.connection, run.choice.model))) this.keepUnstreamed(run, 'no-usage');
+    }
+    return reply;
+  }
+
+  private keepUnstreamed(run: Run, why: 'refused' | 'no-usage'): void {
+    run.streaming = false;
+    const key = streamKey(run.connection, run.choice.model);
+    if (this.unstreamed.has(key)) return;
+    this.unstreamed.set(key, why);
+    const reason = why === 'refused' ? 'The provider does not stream replies' : 'The provider counts no tokens in a streamed reply';
+    this.logger.log(
+      `[ai-client] [stream] host=${sanitizeLogValue(run.host)} connection=${run.connection.id} model=${sanitizeLogValue(run.choice.model)} - ${reason}, so requests are sent unstreamed`,
+    );
+  }
+
+  /** An unstreamed reply without token counts: where streaming was given up for the counts, it is taken up again. */
+  private streamUncounted(run: Run): void {
+    const key = streamKey(run.connection, run.choice.model);
+    if (this.unstreamed.get(key) !== 'no-usage') return;
+    this.unstreamed.delete(key);
+    this.uncounted.add(key);
   }
 
   private async onReply(run: Run, attempt: Attempt, reply: AiAdapterResult, response: AiHttpResponse): Promise<Step> {
@@ -451,13 +695,18 @@ export class AiClient {
 
     if (reply.finish === 'length') {
       await this.record(run, attempt, 'length', reply.usage, cost, response.durationMs);
+      // An empty reply at the limit means the allowance went on thinking, so a feature's effort level is left out before a larger allowance is paid for.
+      if (reply.text.trim() === '' && run.effortSent && !choice.effort && !run.effortDropped) {
+        run.effortDropped = true;
+        return { retry: true, cause: 'length' };
+      }
       const next = Math.min(run.maxOutputTokens * 2, choice.maxOutputTokens ?? Number.POSITIVE_INFINITY);
       if (run.lengthRetried || next <= run.maxOutputTokens) {
         throw new AiError('too-long', 'The reply was cut short even with twice the output allowance', { connectionId: run.connection.id });
       }
       run.lengthRetried = true;
       run.maxOutputTokens = next;
-      return { retry: true };
+      return { retry: true, cause: 'length' };
     }
 
     let json: unknown;
@@ -473,13 +722,17 @@ export class AiClient {
           });
         }
         run.repaired = true;
-        run.messages = [...run.messages, { role: 'assistant', content: reply.text }, { role: 'user', content: repairMessage(problem) }];
-        return { retry: true };
+        // Providers refuse an empty assistant turn, so an empty reply is asked for again as it was.
+        if (reply.text.trim() !== '') {
+          run.messages = [...run.messages, { role: 'assistant', content: reply.text }, { role: 'user', content: repairMessage(problem) }];
+        }
+        return { retry: true, cause: 'repair' };
       }
       json = extracted.ok ? extracted.value : undefined;
     }
 
     await this.record(run, attempt, 'ok', reply.usage, cost, response.durationMs);
+    if (run.effortDropped) this.keepEffortless(run);
     await this.clearSlotHealth(run);
     return { done: result(reply.text, json) };
   }
@@ -505,7 +758,7 @@ export class AiClient {
           this.logger.log(
             `[ai-client] [parameter] host=${sanitizeLogValue(run.host)} model=${sanitizeLogValue(run.choice.model)} parameter=${sanitizeLogValue(error.parameter)} - Retrying without a rejected parameter`,
           );
-          return { retry: true };
+          return { retry: true, cause: 'parameter' };
         }
         throw new AiError('bad-request', `The provider refused the request: ${message}`, details);
       }
@@ -520,15 +773,21 @@ export class AiClient {
             error.status === 429 ? 'The provider kept answering 429 Too Many Requests' : `The provider kept answering ${error.status}: ${message}`,
           ...(error.quota ? { quota: true } : {}),
         };
-        if (wait === undefined) return { retry: true, transient: 'rate-limited', delayMs: this.backoff(run) };
+        const floor = this.backoff(run);
+        if (wait === undefined) return { retry: true, transient: 'rate-limited', delayMs: floor };
         // The whole connection waits, not only this request; the next acquire waits with it.
         this.limiters.for(run.connection.id).hold(wait * 1000);
-        return { retry: true, transient: 'rate-limited' };
+        // A stated wait shorter than the usual one, `retry-after: 0` included, would spend every try at once.
+        return { retry: true, transient: 'rate-limited', ...(wait * 1000 < floor ? { delayMs: floor } : {}) };
       }
-      case 'server':
+      case 'server': {
         await record('error:provider-down');
         run.lastTransient = { failure: 'provider-error', message: `The provider answered ${error.status}: ${message}` };
-        return { retry: true, transient: 'provider-error', delayMs: this.backoff(run) };
+        // Someone waiting on screen gets the one quick retry, not minutes of silence.
+        const waitMs = run.interactive ? 0 : Math.min(error.retryAfterSeconds ?? 0, AI_SERVER_RETRY_AFTER_MAX_SECONDS) * 1000;
+        if (waitMs > 0) this.limiters.for(run.connection.id).hold(waitMs);
+        return { retry: true, transient: 'provider-error', delayMs: Math.max(this.backoff(run), waitMs) };
+      }
       case 'auth':
       case 'credit':
       case 'spend-limit': {
@@ -567,37 +826,84 @@ export class AiClient {
 
   private async onNetworkError(run: Run, attempt: Attempt, error: AiNetworkError): Promise<Step> {
     const durationMs = Date.now() - attempt.startedAt.getTime();
-    const usage = { input: 0, output: 0, reasoning: 0, cached: 0 };
+    const usage = run.cut ?? { input: 0, output: 0, reasoning: 0, cached: 0 };
+    const cost = run.cut ? costOf(usage, run.choice.prices) : null;
+    run.cut = undefined;
     if (error.extra.aborted || run.request.signal?.aborted) {
-      await this.record(run, attempt, 'error:cancelled', usage, null, durationMs);
+      await this.record(run, attempt, 'error:cancelled', usage, cost, durationMs);
       throw cancelled();
     }
     const message = scrubSecrets(error.message, run.secrets);
-    // The provider just answered at the smaller allowance, so the doubled one not finishing in time is
-    // the reply's length, not an outage: retrying the same request would time out again.
-    if (error.failure === 'timeout' && run.lengthRetried) {
-      await this.record(run, attempt, 'timeout', usage, null, durationMs);
-      throw new AiError('too-long', 'The reply was cut short, and the retry with twice the output allowance did not finish in time', {
-        connectionId: run.connection.id,
-      });
-    }
     if (error.failure === 'timeout' || error.failure === 'unreachable' || error.failure === 'provider-error') {
-      await this.record(run, attempt, error.failure === 'timeout' ? 'timeout' : 'error:provider-down', usage, null, durationMs);
+      await this.record(run, attempt, error.failure === 'timeout' ? 'timeout' : 'error:provider-down', usage, cost, durationMs);
       run.lastTransient = { failure: error.failure, message };
       return { retry: true, transient: error.failure, delayMs: this.backoff(run) };
     }
     // A redirect, a certificate, a blocked address or a bad URL: none passes by itself.
-    await this.record(run, attempt, 'error:provider-down', usage, null, durationMs);
+    await this.record(run, attempt, 'error:provider-down', usage, cost, durationMs);
     await this.markFailing(run, error.failure, message);
     throw new AiError('provider-down', message, { connectionId: run.connection.id, failure: error.failure });
   }
 
   private async giveUp(run: Run): Promise<never> {
+    // The attempt backstop ran out on retries the provider answered, which says nothing about reaching it.
+    if (run.lastCause === 'parameter') {
+      throw new AiError('bad-request', 'The provider kept refusing parameters of the request', { connectionId: run.connection.id });
+    }
+    if (run.lastCause === 'length') {
+      throw new AiError('too-long', 'The reply was cut short, and no attempts were left to ask again', { connectionId: run.connection.id });
+    }
+    if (run.lastCause === 'repair') {
+      throw new AiError('invalid-json', 'The reply was not the expected JSON, and no attempts were left to ask again', {
+        connectionId: run.connection.id,
+      });
+    }
     const last = run.lastTransient ?? { failure: 'unreachable' as const, message: 'The provider could not be reached' };
     if (last.quota) return await this.quotaRefused(run, null, last.message, { connectionId: run.connection.id });
-    // Two quick tries for one reader say little about the connection; builds keep that judgement.
-    if (!run.interactive) await this.markFailing(run, last.failure, last.message);
+    // Two quick tries for one reader say little about the connection; builds keep that judgement, and
+    // one request of theirs giving up may be that request's own size or bad luck.
+    if (!run.interactive && this.gaveUpEnough(run)) await this.markFailing(run, last.failure, last.message);
     throw new AiError('provider-down', last.message, { connectionId: run.connection.id, failure: last.failure });
+  }
+
+  private healthOf(connectionId: number): { gaveUp: number[]; failingTick: number; healthyTick: number } {
+    let state = this.health.get(connectionId);
+    if (!state) {
+      state = { gaveUp: [], failingTick: 0, healthyTick: 0 };
+      this.health.set(connectionId, state);
+    }
+    return state;
+  }
+
+  /** Counts a request that gave up; true once enough did within the window with no answer between. */
+  private gaveUpEnough(run: Run): boolean {
+    const state = this.healthOf(run.connection.id);
+    const since = run.startedAt - AI_GIVE_UP_WINDOW_MS;
+    state.gaveUp = [...state.gaveUp.filter((at) => at > since), Date.now()].slice(-AI_GIVE_UPS_TO_FAIL);
+    return state.gaveUp.length >= AI_GIVE_UPS_TO_FAIL;
+  }
+
+  /** The provider answered a request: earlier give-ups no longer count, and a failing mark is lifted. */
+  private async connectionAnswered(run: Run): Promise<void> {
+    const id = run.connection.id;
+    const state = this.healthOf(id);
+    state.gaveUp = [];
+    const markedHere = state.failingTick > state.healthyTick;
+    const markedBefore =
+      run.connection.failing !== undefined && LIFTED_BY_AN_ANSWER.has(run.connection.failing) && run.preparedTick > state.healthyTick;
+    if (!markedHere && !markedBefore) return;
+    state.healthyTick = ++this.tick;
+    try {
+      await this.connections.markHealthy(id);
+      this.logger.log(
+        `[ai-client] [connection] host=${sanitizeLogValue(run.host)} connection=${id} - The provider answered, so the connection is working again`,
+      );
+    } catch (err) {
+      state.failingTick = ++this.tick;
+      this.logger.error(
+        `[ai-client] [connection] host=${sanitizeLogValue(run.host)} connection=${id} errorClass=${err instanceof Error ? err.name : 'Error'} - Could not clear the failing mark`,
+      );
+    }
   }
 
   /**
@@ -626,7 +932,8 @@ export class AiClient {
   /** The delay before the next try after this many transient failures (counting the one just had). */
   private backoff(run: Run): number {
     const delays = run.delays;
-    return delays[Math.min(run.transientFailures, delays.length - 1)] ?? 0;
+    const base = delays[Math.min(run.transientFailures, delays.length - 1)] ?? 0;
+    return Math.round(base * (1 - AI_RETRY_JITTER + 2 * AI_RETRY_JITTER * this.random()));
   }
 
   /**
@@ -635,8 +942,21 @@ export class AiClient {
    */
   private omitFor(run: Run): ReadonlySet<string> {
     const omitted = this.omitted(run.connection.id, run.choice.model);
-    if (!run.choice.effort) return omitted;
+    if (!run.choice.effort) {
+      const effortless = run.effortDropped || this.effortless.has(streamKey(run.connection, run.choice.model));
+      return effortless ? new Set([...omitted, ...EFFORT_PARAMETERS]) : omitted;
+    }
     return new Set([...omitted].filter((parameter) => !EFFORT_PARAMETERS.has(parameter)));
+  }
+
+  /** Once a request answered without the effort level that had left it empty, the connection and model go without it until the server restarts. */
+  private keepEffortless(run: Run): void {
+    const key = streamKey(run.connection, run.choice.model);
+    if (this.effortless.has(key)) return;
+    this.effortless.add(key);
+    this.logger.log(
+      `[ai-client] [effort] host=${sanitizeLogValue(run.host)} connection=${run.connection.id} model=${sanitizeLogValue(run.choice.model)} effort=${sanitizeLogValue(run.request.effort ?? '')} - An empty reply used the whole output allowance, so requests are sent without an effort level`,
+    );
   }
 
   private omitted(connectionId: number, model: string): Set<string> {
@@ -720,6 +1040,7 @@ export class AiClient {
           ),
         );
     }
+    if (ANSWERED.has(outcome)) await this.connectionAnswered(run);
     const error = providerMessage ? ` error="${sanitizeLogValue(providerMessage, PROVIDER_MESSAGE_LOG_LENGTH)}"` : '';
     const line = `[ai-client] [attempt] host=${sanitizeLogValue(run.host)} model=${sanitizeLogValue(choice.model)} attempt=${attempt.number} outcome=${outcome}${status ? ` status=${status}` : ''} input=${usage.input} output=${usage.output} durationMs=${Math.round(durationMs)}${error} - Request finished`;
     if (outcome === 'ok') this.logger.debug(line);
@@ -730,6 +1051,7 @@ export class AiClient {
     this.logger.warn(
       `[ai-client] [connection] host=${sanitizeLogValue(run.host)} connection=${run.connection.id} code=${failure} - ${sanitizeLogValue(reason)}`,
     );
+    this.healthOf(run.connection.id).failingTick = LIFTED_BY_AN_ANSWER.has(failure) ? ++this.tick : 0;
     await this.connections.markFailing(run.connection.id, failure, reason);
   }
 
@@ -807,6 +1129,31 @@ function largest(current: AiAdapterUsage, next: AiAdapterUsage): AiAdapterUsage 
   const cost = next.cost ?? current.cost;
   if (cost !== undefined) merged.cost = cost;
   return merged;
+}
+
+/** True when a provider refused a request over streaming itself or the usage option sent with it. */
+function refusesStreaming(error: AiProviderError): boolean {
+  // Not Implemented: if it meant the whole route, the unstreamed request is told so too.
+  if (error.status === 501) return true;
+  if (error.kind !== 'bad-request' && error.kind !== 'bad-parameter') return false;
+  return error.status >= 400 && error.status < 500 && (error.parameter === 'stream_options' || STREAM_WORDS.test(error.message));
+}
+
+/** A repointed connection is another server, and one model may stream where another does not. */
+/** Whether a built request names an effort level, under any of the three API types' names for it. */
+function carriesEffort(body: unknown): boolean {
+  if (typeof body !== 'string') return false;
+  const sent = parseJson(body);
+  if (!isRecord(sent)) return false;
+  const nested = (key: string) => {
+    const value = sent[key];
+    return isRecord(value) ? value.effort : undefined;
+  };
+  return sent.reasoning_effort !== undefined || nested('reasoning') !== undefined || nested('output_config') !== undefined;
+}
+
+function streamKey(connection: ResolvedAiConnection & { id: number }, model: string): string {
+  return [connection.id, connection.apiType, connection.baseUrl, model].join('\u0000');
 }
 
 function elapsed(attempt: Attempt): number {

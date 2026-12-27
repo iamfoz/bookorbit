@@ -16,6 +16,8 @@ import type {
 import { AiProviderFailure } from './ai-adapter.interface';
 import {
   bearerHeaders,
+  finishReason,
+  isLengthFinish,
   isRecord,
   isStrictCompatible,
   isWebPage,
@@ -114,10 +116,11 @@ export class OpenAiChatAdapter implements AiAdapter {
   }
 
   parseStreamEvent(event: AiSseEvent): AiStreamPiece | null {
-    if (event.data === '[DONE]') return { end: true };
+    if (event.data.trim() === '[DONE]') return { end: true };
     const body = parseJson(event.data);
     if (!isRecord(body)) return null;
-    if (isRecord(body.error)) return { error: streamedError(body.error) };
+    const failed = (raw: unknown): AiStreamPiece => ({ error: streamedError(raw, (response) => this.parseError(response)) });
+    if (isRecord(body.error)) return failed(body.error);
 
     const piece: AiStreamPiece = {};
     if (typeof body.model === 'string' && body.model) piece.model = body.model;
@@ -128,8 +131,11 @@ export class OpenAiChatAdapter implements AiAdapter {
       const delta = isRecord(choice.delta) ? choice.delta : {};
       if (typeof delta.refusal === 'string' && delta.refusal.length > 0) piece.finish = 'refused';
       else if (typeof delta.content === 'string' && delta.content.length > 0) piece.delta = delta.content;
-      if (piece.finish === undefined && choice.finish_reason !== null && choice.finish_reason !== undefined)
-        piece.finish = finishOf(choice.finish_reason);
+      else if (Array.isArray(delta.content) && contentText(delta.content)) piece.delta = contentText(delta.content);
+      // OpenRouter and Mistral end a reply that failed upstream this way, with or without an error beside it.
+      if (finishReason(choice.finish_reason) === 'error') return failed({});
+      // Some servers send an empty reason on every chunk before the last, which is no finish.
+      if (piece.finish === undefined && finishReason(choice.finish_reason) !== '') piece.finish = finishOf(choice.finish_reason);
     }
     return piece;
   }
@@ -166,10 +172,8 @@ function contentText(parts: unknown[]): string {
 }
 
 function finishOf(reason: unknown): AiFinish {
-  switch (reason) {
-    case 'length':
-    case 'max_tokens':
-      return 'length';
+  if (isLengthFinish(reason)) return 'length';
+  switch (finishReason(reason)) {
     case 'content_filter':
     case 'safety':
       return 'filtered';

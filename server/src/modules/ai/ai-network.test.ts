@@ -160,6 +160,73 @@ describe('aiHttp', () => {
     expect(await failure(`${base}/v1/models`, { timeoutMs: 150 })).toMatchObject({ failure: 'timeout' });
   });
 
+  describe('a streamed reply', () => {
+    const request = () => ({ method: 'POST' as const, url: `${base}/v1/chat/completions`, headers: {}, body: '{}' });
+    const read = async (body: ReadableStream<Uint8Array>): Promise<string> => {
+      let text = '';
+      const decoder = new TextDecoder();
+      for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) text += decoder.decode(chunk, { stream: true });
+      return text;
+    };
+
+    it('is not cut off at the timeout while chunks keep arriving', async () => {
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        let sent = 0;
+        const timer = setInterval(() => {
+          res.write(`data: ${++sent}\n\n`);
+          if (sent === 8) {
+            clearInterval(timer);
+            res.end();
+          }
+        }, 80);
+      };
+      const opened = await aiHttpOpen(request(), { ...options, timeoutMs: 300 });
+      if (opened.kind !== 'stream') throw new Error('expected a stream');
+      expect(await read(opened.body)).toBe([1, 2, 3, 4, 5, 6, 7, 8].map((n) => `data: ${n}\n\n`).join(''));
+    });
+
+    it('times out once the provider goes quiet for the timeout', async () => {
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: 1\n\n');
+      };
+      const opened = await aiHttpOpen(request(), { ...options, timeoutMs: 200 });
+      if (opened.kind !== 'stream') throw new Error('expected a stream');
+      const started = Date.now();
+      const error = await read(opened.body).catch((err: unknown) => err);
+      expect(classifyAiNetworkError(error)).toMatchObject({ failure: 'timeout', extra: {} });
+      expect(Date.now() - started).toBeLessThan(2_000);
+    });
+
+    it('still gives up at the timeout when no headers come, and keeps it a total deadline for a reply read whole', async () => {
+      handler = () => undefined;
+      const silent = await aiHttpOpen(request(), { ...options, timeoutMs: 150 }).catch((err: unknown) => err);
+      expect(silent).toMatchObject({ failure: 'timeout' });
+
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        const timer = setInterval(() => res.write(' '), 60);
+        res.on('close', () => clearInterval(timer));
+      };
+      const dripping = await aiHttpOpen(request(), { ...options, timeoutMs: 300 }).catch((err: unknown) => err);
+      expect(dripping).toMatchObject({ failure: 'timeout' });
+    });
+
+    it('stops reading when the job is cancelled mid-answer', async () => {
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: 1\n\n');
+      };
+      const controller = new AbortController();
+      const opened = await aiHttpOpen(request(), { ...options, signal: controller.signal });
+      if (opened.kind !== 'stream') throw new Error('expected a stream');
+      setTimeout(() => controller.abort(), 50);
+      const error = await read(opened.body).catch((err: unknown) => err);
+      expect(classifyAiNetworkError(error, controller.signal)).toMatchObject({ failure: 'timeout', extra: { aborted: true } });
+    });
+  });
+
   it('stops when the job is cancelled', async () => {
     handler = () => undefined;
     const controller = new AbortController();

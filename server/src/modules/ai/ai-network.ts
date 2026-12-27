@@ -66,7 +66,13 @@ export async function aiHttp(request: AiHttpRequest, options: AiHttpOptions): Pr
   return readWhole(response, options, started);
 }
 
-/** A reply still arriving as server-sent events. Reading `body` past the timeout or signal fails. */
+/** The longest a streamed reply may go on arriving, however steadily; far past any reply asked for here. */
+export const AI_STREAM_MAX_MS = 30 * 60_000;
+
+/**
+ * A reply still arriving as server-sent events. Reading `body` fails once the provider has sent
+ * nothing for the timeout, or the signal aborts.
+ */
 export interface AiHttpStream {
   kind: 'stream';
   status: number;
@@ -79,20 +85,78 @@ export interface AiHttpStream {
 /**
  * Like `aiHttp`, but a successful `text/event-stream` reply is handed back unread so its events can
  * be passed on as they come. Anything else (an error, or a proxy that answered in one piece) is
- * read whole, as `aiHttp` reads it. The timeout and signal keep applying while the body is read.
+ * read whole, as `aiHttp` reads it. The timeout covers the wait for the headers and a reply read
+ * whole; for a stream it starts again with each chunk, so a long answer that keeps arriving is not
+ * cut off. The signal keeps applying while the body is read.
  */
 export async function aiHttpOpen(request: AiHttpRequest, options: AiHttpOptions): Promise<AiHttpStream | ({ kind: 'whole' } & AiHttpResponse)> {
   const started = Date.now();
-  const response = await fetchProvider(request, options);
-  const type = response.headers.get('content-type') ?? '';
-  if (response.status >= 200 && response.status < 300 && response.body && /text\/event-stream/i.test(type)) {
-    return { kind: 'stream', status: response.status, headers: response.headers, body: response.body, durationMs: Date.now() - started };
+  const idle = idleDeadline(options.timeoutMs);
+  let streaming = false;
+  try {
+    const response = await fetchProvider(request, options, AbortSignal.any([idle.signal, AbortSignal.timeout(AI_STREAM_MAX_MS)]));
+    const type = response.headers.get('content-type') ?? '';
+    if (response.status >= 200 && response.status < 300 && response.body && /text\/event-stream/i.test(type)) {
+      streaming = true;
+      const body = watched(response.body, idle);
+      return { kind: 'stream', status: response.status, headers: response.headers, body, durationMs: Date.now() - started };
+    }
+    return { kind: 'whole', ...(await readWhole(response, options, started)) };
+  } finally {
+    if (!streaming) idle.clear();
   }
-  return { kind: 'whole', ...(await readWhole(response, options, started)) };
 }
 
-async function fetchProvider(request: AiHttpRequest, options: AiHttpOptions): Promise<Response> {
-  const timeout = AbortSignal.timeout(options.timeoutMs);
+interface IdleDeadline {
+  signal: AbortSignal;
+  restart(): void;
+  clear(): void;
+}
+
+/** A timeout that can start again: it aborts once `ms` pass with no `restart`. */
+function idleDeadline(ms: number): IdleDeadline {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const restart = (): void => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(new DOMException('The operation timed out', 'TimeoutError')), ms);
+    timer.unref?.();
+  };
+  restart();
+  return { signal: controller.signal, restart, clear: () => clearTimeout(timer) };
+}
+
+/** The same body, restarting the deadline with each chunk and dropping it when the body ends. */
+function watched(body: ReadableStream<Uint8Array>, idle: IdleDeadline): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          idle.clear();
+          controller.close();
+          return;
+        }
+        idle.restart();
+        controller.enqueue(value);
+      } catch (err) {
+        idle.clear();
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      idle.clear();
+      return reader.cancel(reason);
+    },
+  });
+}
+
+async function fetchProvider(
+  request: AiHttpRequest,
+  options: AiHttpOptions,
+  timeout: AbortSignal = AbortSignal.timeout(options.timeoutMs),
+): Promise<Response> {
   const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
 
   let response: Response;

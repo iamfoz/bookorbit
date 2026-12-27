@@ -158,6 +158,19 @@ describe('AiClient.stream', () => {
     expect(t.rows.map((row) => row.outcome)).toEqual(['error:provider-down', 'ok']);
   });
 
+  it('retries a 5xx at once for someone waiting, however long its retry-after says', async () => {
+    const t = setup();
+    t.reply(
+      () => ({ ...whole(503), headers: new Headers({ 'content-type': 'application/json', 'retry-after': '30' }) }),
+      () => sse([chunk('Mr Darcy is proud.'), finish(), DONE]),
+    );
+    const started = Date.now();
+    const { done } = await run(t.client);
+    expect(done).toMatchObject({ text: 'Mr Darcy is proud.' });
+    expect(t.http.open).toHaveBeenCalledTimes(2);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
   it('gives up after the one retry, without marking the connection failing', async () => {
     const t = setup();
     t.reply(() => whole(503));
@@ -248,6 +261,41 @@ describe('AiClient.stream', () => {
     const { deltas, done } = await run(t.client);
     expect(deltas).toEqual(['Jane.']);
     expect(done?.text).toBe('Jane.');
+  });
+
+  describe('an empty answer that used the whole output allowance', () => {
+    const empty = () => sse([finish('length'), usage(900, 2000), DONE]);
+    const answer = () => sse([chunk('Mr Darcy is proud.'), finish(), usage(900, 12), DONE]);
+    const efforts = (sent: AiHttpRequest[]) =>
+      sent.map((entry) => (JSON.parse(entry.body ?? '{}') as { reasoning_effort?: string }).reasoning_effort);
+
+    it('is returned as it is, and the next asks go without the effort level once one of them answers', async () => {
+      const t = setup();
+      t.reply(empty, answer, answer);
+      await expect(run(t.client)).resolves.toMatchObject({ done: { text: '', finish: 'length' } });
+      await run(t.client);
+      await run(t.client);
+      expect(t.sent).toHaveLength(3);
+      expect(efforts(t.sent)).toEqual(['low', undefined, undefined]);
+    });
+
+    it('sends the effort level again when leaving it out brought no answer either', async () => {
+      const t = setup();
+      t.reply(empty, empty, answer);
+      await run(t.client);
+      await run(t.client);
+      await run(t.client);
+      expect(efforts(t.sent)).toEqual(['low', undefined, 'low']);
+    });
+
+    it('keeps a level the slot chose', async () => {
+      const t = setup();
+      t.snapshot.slots.fast.effort = 'high';
+      t.reply(empty, answer);
+      await run(t.client);
+      await run(t.client);
+      expect(efforts(t.sent)).toEqual(['high', 'high']);
+    });
   });
 
   it('refuses a request for JSON or images, and a feature that is off', async () => {

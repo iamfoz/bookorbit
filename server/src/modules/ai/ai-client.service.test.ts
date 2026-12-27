@@ -60,6 +60,20 @@ function reply(content: string, finish = 'stop', usage = { prompt_tokens: 1000, 
   };
 }
 
+function messagesReply(text = VALID_JSON): AiHttpResponse {
+  return {
+    status: 200,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    text: JSON.stringify({
+      model: 'claude-test',
+      content: text === '' ? [] : [{ type: 'text', text }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 1000, output_tokens: 200 },
+    }),
+    durationMs: 50,
+  };
+}
+
 function status(code: number, headers: Record<string, string> = {}, body: unknown = { error: { message: 'Something went wrong' } }): AiHttpResponse {
   return { status: code, headers: new Headers({ 'content-type': 'application/json', ...headers }), text: JSON.stringify(body), durationMs: 5 };
 }
@@ -106,6 +120,7 @@ function setup(
   const connections = {
     resolve: vi.fn(() => Promise.resolve(conn)),
     markFailing: vi.fn(() => Promise.resolve()),
+    markHealthy: vi.fn(() => Promise.resolve()),
   };
   const rows: NewAiUsageRow[] = [];
   const ledger = { insert: vi.fn((row: NewAiUsageRow) => Promise.resolve(void rows.push(row))) };
@@ -126,6 +141,10 @@ function setup(
       }
     }),
   };
+  // A build's request is streamed; here the provider answers it in one piece, as a buffering proxy does.
+  Object.assign(http, {
+    open: (request: AiHttpRequest, options: AiHttpOptions) => http.send(request, options).then((response) => ({ kind: 'whole', ...response })),
+  });
   const bridge = new AiJobsBridge();
   const events = new AiEventsService();
   const limiters = new AiLimiterService();
@@ -270,6 +289,24 @@ describe('AiClient', () => {
       expect(rows).toHaveLength(2);
     });
 
+    it('asks again as before when the reply is empty, without sending an empty assistant turn back', async () => {
+      for (const apiType of ['openai-chat', 'anthropic-messages'] as const) {
+        const answer = (text: string) => (apiType === 'openai-chat' ? reply(text) : messagesReply(text));
+        const { client, respondInOrder, sent, rows } = setup({ conn: connection({ apiType }) });
+        respondInOrder(answer(''), answer(VALID_JSON));
+        const result = await client.complete(request());
+        expect(result.json).toEqual(JSON.parse(VALID_JSON));
+        expect(rows.map((row) => row.outcome)).toEqual(['invalid-json', 'ok']);
+        expect(bodyOf(sent[1]).messages).toEqual(bodyOf(sent[0]).messages);
+        expect(JSON.stringify(bodyOf(sent[1]).messages)).not.toContain('"assistant"');
+
+        const never = setup({ conn: connection({ apiType }) });
+        never.respond(() => answer('  '));
+        await expect(errorOf(never.client.complete(request()))).resolves.toMatchObject({ code: 'invalid-json' });
+        expect(never.sent).toHaveLength(2);
+      }
+    });
+
     it('returns plain text when no schema is asked', async () => {
       const { client, sent } = setup();
       const result = await client.complete(request({ schema: undefined }));
@@ -311,6 +348,64 @@ describe('AiClient', () => {
       expect(full.sent).toHaveLength(1);
     });
 
+    it("leaves a feature's effort out, for good, when an empty reply used the whole allowance", async () => {
+      const empty = () => reply('', 'length', { prompt_tokens: 1000, completion_tokens: 800 });
+      const { client, respondInOrder, sent, rows } = setup();
+      respondInOrder(empty(), reply(VALID_JSON), reply(VALID_JSON));
+      await expect(client.complete(request({ effort: 'medium' }))).resolves.toMatchObject({ finish: 'stop' });
+      expect(sent.map((entry) => bodyOf(entry).max_tokens)).toEqual([800, 800]);
+      expect(sent.map((entry) => bodyOf(entry).reasoning_effort)).toEqual(['medium', undefined]);
+      expect(rows.map((row) => row.outcome)).toEqual(['length', 'ok']);
+
+      await client.complete(request({ effort: 'medium' }));
+      expect(bodyOf(sent[2]).reasoning_effort).toBeUndefined();
+    });
+
+    it('doubles the allowance when an empty reply is cut short again without the effort level', async () => {
+      const empty = () => reply('', 'length', { prompt_tokens: 1000, completion_tokens: 800 });
+      const { client, respondInOrder, sent } = setup();
+      respondInOrder(empty(), empty(), reply(VALID_JSON));
+      await client.complete(request({ effort: 'medium' }));
+      expect(sent.map((entry) => bodyOf(entry).max_tokens)).toEqual([800, 800, 1600]);
+      expect(sent.map((entry) => bodyOf(entry).reasoning_effort)).toEqual(['medium', undefined, undefined]);
+    });
+
+    it('asks with the effort level again next time when leaving it out did not bring an answer', async () => {
+      const { client, respond, sent } = setup();
+      respond(() => reply('', 'length', { prompt_tokens: 1000, completion_tokens: 800 }));
+      await expect(errorOf(client.complete(request({ effort: 'medium' })))).resolves.toMatchObject({ code: 'too-long' });
+      expect(sent.map((entry) => bodyOf(entry).max_tokens)).toEqual([800, 800, 1600]);
+      await errorOf(client.complete(request({ effort: 'medium' })));
+      expect(bodyOf(sent[3]).reasoning_effort).toBe('medium');
+    });
+
+    it('doubles the allowance at once when the effort level was already left out of the request', async () => {
+      const { client, respondInOrder, sent } = setup();
+      respondInOrder(
+        loadFixture('openai-chat', 'rejected-effort'),
+        reply('', 'length', { prompt_tokens: 1000, completion_tokens: 800 }),
+        reply(VALID_JSON),
+      );
+      await client.complete(request({ effort: 'medium' }));
+      expect(sent.map((entry) => bodyOf(entry).max_tokens)).toEqual([800, 800, 1600]);
+      expect(sent.map((entry) => bodyOf(entry).reasoning_effort)).toEqual(['medium', undefined, undefined]);
+    });
+
+    it('doubles the allowance at once for an empty reply when no effort was asked or the slot chose it', async () => {
+      const empty = () => reply('', 'length', { prompt_tokens: 1000, completion_tokens: 800 });
+      const plain = setup();
+      plain.respondInOrder(empty(), reply(VALID_JSON));
+      await plain.client.complete(request());
+      expect(plain.sent.map((entry) => bodyOf(entry).max_tokens)).toEqual([800, 1600]);
+
+      const chosen = setup();
+      chosen.snapshot.slots.fast.effort = 'high';
+      chosen.respondInOrder(empty(), reply(VALID_JSON));
+      await chosen.client.complete(request({ effort: 'medium' }));
+      expect(chosen.sent.map((entry) => bodyOf(entry).max_tokens)).toEqual([800, 1600]);
+      expect(chosen.sent.map((entry) => bodyOf(entry).reasoning_effort)).toEqual(['high', 'high']);
+    });
+
     it('fails too-long when the doubled reply is cut short too', async () => {
       const { client, respond, rows } = setup();
       respond(() => reply('{', 'length'));
@@ -321,19 +416,50 @@ describe('AiClient', () => {
       expect(rows.map((row) => row.outcome)).toEqual(['length', 'length']);
     });
 
-    it('fails too-long when the doubled retry times out, without retrying it or marking the connection failing', async () => {
-      const { client, respond, rows, sent, connections } = setup();
+    it('keeps a timeout of the doubled retry a timeout: it is tried again, and reported as one when it never answers', async () => {
+      const passing = setup();
+      passing.respond((request, call) => {
+        if (bodyOf(request).max_tokens === 800) return reply('{"names":[', 'length');
+        if (call === 2) throw new AiNetworkError('timeout', 'The provider did not answer in time');
+        return reply(VALID_JSON);
+      });
+      await expect(passing.client.complete(request())).resolves.toMatchObject({ finish: 'stop' });
+      expect(passing.sent.map((entry) => bodyOf(entry).max_tokens)).toEqual([800, 1600, 1600]);
+      expect(passing.rows.map((row) => row.outcome)).toEqual(['length', 'timeout', 'ok']);
+
+      const { client, respond, rows, connections } = setup();
       respond((request) => {
         if (bodyOf(request).max_tokens > 800) throw new AiNetworkError('timeout', 'The provider did not answer in time');
         return reply('{"names":[', 'length');
       });
       await expect(errorOf(client.complete(request()))).resolves.toMatchObject({
-        code: 'too-long',
+        code: 'provider-down',
+        details: { failure: 'timeout' },
         spent: { input: 1000, output: 200, cost: 0.0018 },
       });
-      expect(sent.map((entry) => bodyOf(entry).max_tokens)).toEqual([800, 1600]);
-      expect(rows.map((row) => row.outcome)).toEqual(['length', 'timeout']);
+      expect(rows.map((row) => row.outcome)).toEqual(['length', 'timeout', 'timeout', 'timeout', 'timeout', 'timeout']);
       expect(connections.markFailing).not.toHaveBeenCalled();
+    });
+
+    it('reads a cut reply whatever the case or name of its finish reason', async () => {
+      for (const finish of ['MAX_TOKENS', 'Length', 'max_output_tokens']) {
+        const { client, respondInOrder, sent, rows } = setup();
+        respondInOrder(reply('{"names":[', finish), reply(VALID_JSON));
+        await client.complete(request());
+        expect(sent.map((entry) => bodyOf(entry).max_tokens)).toEqual([800, 1600]);
+        expect(rows.map((row) => row.outcome)).toEqual(['length', 'ok']);
+      }
+    });
+
+    it("never asks for more output than the slot's model allows, from the first request on", async () => {
+      const { client, sent, budget } = setup({ maxOutputTokens: 500 });
+      await client.complete(request({ maxOutputTokens: 800 }));
+      expect(bodyOf(sent[0]).max_tokens).toBe(500);
+      expect(budget.checkRequest).toHaveBeenCalledWith(expect.objectContaining({ worstCaseMicros: expect.any(Number) }));
+
+      const roomy = setup({ maxOutputTokens: 4000 });
+      await roomy.client.complete(request({ maxOutputTokens: 800 }));
+      expect(bodyOf(roomy.sent[0]).max_tokens).toBe(800);
     });
 
     it('maps a context-length error to too-long, which features split on', async () => {
@@ -458,14 +584,201 @@ describe('AiClient', () => {
       expect(rows.map((row) => row.outcome)).toEqual(['error:provider-down', 'timeout', 'ok']);
     });
 
-    it('stops after five tries, marks the connection failing and reports provider-down', async () => {
+    it('stops after five tries and reports provider-down; a second request giving up marks the connection failing', async () => {
       const { client, respond, rows, connections, http } = setup();
       respond(() => status(502));
       const error = await errorOf(client.complete(request()));
       expect(error).toMatchObject({ code: 'provider-down', details: { failure: 'provider-error', connectionId: 1 } });
       expect(http.send).toHaveBeenCalledTimes(5);
       expect(rows).toHaveLength(5);
-      expect(connections.markFailing).toHaveBeenCalledWith(1, 'provider-error', expect.stringContaining('502'));
+      expect(connections.markFailing).not.toHaveBeenCalled();
+
+      await expect(errorOf(client.complete(request()))).resolves.toMatchObject({ code: 'provider-down' });
+      expect(connections.markFailing).toHaveBeenCalledExactlyOnceWith(1, 'provider-error', expect.stringContaining('502'));
+    });
+
+    it('starts the count again once the provider answers, and forgets a request that gave up long ago', async () => {
+      const { client, respond, connections } = setup();
+      let down = true;
+      respond(() => (down ? status(502) : reply(VALID_JSON)));
+      await errorOf(client.complete(request()));
+      down = false;
+      await client.complete(request());
+      down = true;
+      await errorOf(client.complete(request()));
+      expect(connections.markFailing).not.toHaveBeenCalled();
+
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(Date.now() + 11 * 60_000);
+        await errorOf(client.complete(request()));
+        expect(connections.markFailing).not.toHaveBeenCalled();
+        await errorOf(client.complete(request()));
+        expect(connections.markFailing).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('lifts the failing mark it set as soon as a request is answered', async () => {
+      const { client, respond, connections } = setup();
+      let down = true;
+      respond(() => (down ? status(502) : reply(VALID_JSON)));
+      await errorOf(client.complete(request()));
+      await errorOf(client.complete(request()));
+      expect(connections.markFailing).toHaveBeenCalledOnce();
+      expect(connections.markHealthy).not.toHaveBeenCalled();
+
+      down = false;
+      await client.complete(request());
+      expect(connections.markHealthy).toHaveBeenCalledExactlyOnceWith(1);
+      await client.complete(request());
+      expect(connections.markHealthy).toHaveBeenCalledOnce();
+    });
+
+    it('lifts a failing mark saved before, once, however many requests were under way', async () => {
+      const { client, connections } = setup({ conn: connection({ failing: 'timeout' }) });
+      await Promise.all([client.complete(request()), client.complete(request()), client.complete(request())]);
+      expect(connections.markHealthy).toHaveBeenCalledExactlyOnceWith(1);
+
+      const healthy = setup();
+      await healthy.client.complete(request());
+      expect(healthy.connections.markHealthy).not.toHaveBeenCalled();
+    });
+
+    it('leaves a mark that needs the admin, such as a rejected key, however many requests are answered', async () => {
+      const saved = setup({ conn: connection({ failing: 'key-rejected' }) });
+      await saved.client.complete(request());
+      expect(saved.connections.markHealthy).not.toHaveBeenCalled();
+
+      const { client, respondInOrder, connections } = setup();
+      respondInOrder(status(401), reply(VALID_JSON));
+      await expect(errorOf(client.complete(request()))).resolves.toMatchObject({ code: 'provider-auth' });
+      expect(connections.markFailing).toHaveBeenCalledExactlyOnceWith(1, 'key-rejected', expect.any(String));
+      await client.complete(request());
+      expect(connections.markHealthy).not.toHaveBeenCalled();
+    });
+
+    it('counts a request that began soon after another gave up, however long its own tries took', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const { client, respond, connections } = setup();
+        let slowMs = 0;
+        respond(() => {
+          vi.setSystemTime(Date.now() + slowMs);
+          throw new AiNetworkError('timeout', 'The provider did not answer in time');
+        });
+        await errorOf(client.complete(request()));
+        expect(connections.markFailing).not.toHaveBeenCalled();
+
+        vi.setSystemTime(Date.now() + 60_000);
+        slowMs = 5 * 60_000;
+        await expect(errorOf(client.complete(request()))).resolves.toMatchObject({ code: 'provider-down', details: { failure: 'timeout' } });
+        expect(connections.markFailing).toHaveBeenCalledExactlyOnceWith(1, 'timeout', expect.any(String));
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('moves each wait by up to a quarter either way, so requests throttled together do not return together', async () => {
+      vi.useFakeTimers();
+      try {
+        for (const [random, wait] of [
+          [0, 750],
+          [1, 1250],
+        ]) {
+          const { client, respond, http } = setup();
+          client.retryDelaysMs = [1000, 1000, 1000, 1000];
+          client.random = () => random;
+          respond((_request, call) => (call === 1 ? status(503) : reply(VALID_JSON)));
+          const done = client.complete(request());
+          await vi.advanceTimersByTimeAsync(wait - 1);
+          expect(http.send).toHaveBeenCalledTimes(1);
+          await vi.advanceTimersByTimeAsync(1);
+          await done;
+          expect(http.send).toHaveBeenCalledTimes(2);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("waits as long as a 5xx or 408 answer's retry-after says, up to five minutes, and holds the connection meanwhile", async () => {
+      vi.useFakeTimers();
+      try {
+        for (const [code, header, wait] of [
+          [503, '30', 30_000],
+          [408, '20', 20_000],
+          [503, '86400', 300_000],
+        ] as const) {
+          const { client, respond, http } = setup();
+          respond((_request, call) => (call === 1 ? status(code, { 'retry-after': header }) : reply(VALID_JSON)));
+          const first = client.complete(request({ jobId: 'job-a' }));
+          await vi.advanceTimersByTimeAsync(0);
+          const second = client.complete(request({ jobId: 'job-b' }));
+          await vi.advanceTimersByTimeAsync(wait - 1000);
+          expect(http.send).toHaveBeenCalledTimes(1);
+          await vi.advanceTimersByTimeAsync(1001);
+          await Promise.all([first, second]);
+          expect(http.send).toHaveBeenCalledTimes(3);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('waits the usual time after a 429 that says retry-after: 0, instead of spending every try at once', async () => {
+      vi.useFakeTimers();
+      try {
+        const { client, respond, http, connections } = setup();
+        client.retryDelaysMs = [5000, 5000, 5000, 5000];
+        client.random = () => 0.5;
+        respond((_request, call) => (call <= 2 ? status(429, { 'retry-after': '0' }) : reply(VALID_JSON)));
+        const done = client.complete(request());
+        await vi.advanceTimersByTimeAsync(4999);
+        expect(http.send).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(http.send).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(5000);
+        await done;
+        expect(http.send).toHaveBeenCalledTimes(3);
+        expect(connections.markFailing).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("retries a gateway's HTML error page on a 5xx like any server error, without marking the connection", async () => {
+      const page = (code: number): AiHttpResponse => ({
+        status: code,
+        headers: new Headers({ 'content-type': 'text/html' }),
+        text: '<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>',
+        durationMs: 5,
+      });
+      for (const apiType of ['openai-chat', 'anthropic-messages'] as const) {
+        const { client, respond, rows, connections } = setup({ conn: connection({ apiType }) });
+        respond((_request, call) =>
+          call === 1 ? page(502) : call === 2 ? page(504) : apiType === 'openai-chat' ? reply(VALID_JSON) : messagesReply(),
+        );
+        await client.complete(request());
+        expect(rows.map((row) => row.outcome)).toEqual(['error:provider-down', 'error:provider-down', 'ok']);
+        expect(connections.markFailing).not.toHaveBeenCalled();
+      }
+    });
+
+    it('names the real cause when the attempts run out on refused parameters, and leaves the connection alone', async () => {
+      const { client, respond, http, connections } = setup();
+      const names = ['temperature', 'max_tokens', 'max_completion_tokens', 'max_output_tokens', 'response_format', 'top_p'];
+      const more = ['store', 'provider', 'usage', 'text', 'stream_options', 'output_config'];
+      respond((_request, call) =>
+        status(400, {}, { error: { message: 'Unsupported parameter', code: 'unsupported_parameter', param: [...names, ...more][call - 1] } }),
+      );
+      const error = await errorOf(client.complete(request({ jobId: 'job-backstop' })));
+      expect(http.send).toHaveBeenCalledTimes(12);
+      expect(error).toMatchObject({ code: 'bad-request' });
+      expect(error?.message).not.toMatch(/reached/);
+      expect(error?.details.failure).toBeUndefined();
+      expect(connections.markFailing).not.toHaveBeenCalled();
     });
 
     it('waits 5, 20, 60 and 120 seconds by default', () => {
@@ -544,6 +857,7 @@ describe('AiClient', () => {
     it("gives up on throttling answered with 400 in the provider's own words", async () => {
       const { client, respond, connections } = setup();
       respond(() => status(400, {}, { error: { message: 'Rate limit exceeded' } }));
+      await expect(errorOf(client.complete(request()))).resolves.toMatchObject({ code: 'provider-down', details: { failure: 'rate-limited' } });
       await expect(errorOf(client.complete(request()))).resolves.toMatchObject({ code: 'provider-down', details: { failure: 'rate-limited' } });
       expect(connections.markFailing).toHaveBeenCalledWith(1, 'rate-limited', 'The provider kept answering 400: Rate limit exceeded');
     });
@@ -742,6 +1056,7 @@ describe('AiClient', () => {
     it('still fails the connection for a plain throttle that never lets up', async () => {
       const { client, respond, connections, quotaRows } = setup();
       respond(() => status(429, {}, { error: { code: 'rate_limit_exceeded', message: 'Too many requests' } }));
+      await expect(errorOf(client.complete(request()))).resolves.toMatchObject({ code: 'provider-down', details: { failure: 'rate-limited' } });
       await expect(errorOf(client.complete(request()))).resolves.toMatchObject({ code: 'provider-down', details: { failure: 'rate-limited' } });
       expect(connections.markFailing).toHaveBeenCalledWith(1, 'rate-limited', expect.any(String));
       expect(quotaRows.rows.size).toBe(0);

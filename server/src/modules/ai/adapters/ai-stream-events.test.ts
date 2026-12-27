@@ -110,3 +110,120 @@ describe('OpenAI Responses streaming', () => {
     ).toMatchObject({ kind: 'context-length' });
   });
 });
+
+describe('a streamed request for JSON', () => {
+  const schema = { type: 'object', properties: { names: { type: 'array', items: { type: 'string' } } }, required: ['names'] };
+  const asked = request({ json: 'schema', schema, effort: 'high', maxOutputTokens: 6_000 });
+
+  it('carries the schema, the effort and the output cap beside the stream flag, in each API type', () => {
+    expect(bodyOf(new OpenAiChatAdapter().buildRequest(target, asked))).toMatchObject({
+      stream: true,
+      stream_options: { include_usage: true },
+      response_format: { type: 'json_schema', json_schema: { schema } },
+      reasoning_effort: 'high',
+      max_tokens: 6_000,
+    });
+    expect(bodyOf(new OpenAiResponsesAdapter().buildRequest(target, asked))).toMatchObject({
+      stream: true,
+      text: { format: { type: 'json_schema', schema } },
+      reasoning: { effort: 'high' },
+      max_output_tokens: 6_000,
+    });
+    expect(bodyOf(new AnthropicMessagesAdapter().buildRequest(target, asked))).toMatchObject({
+      stream: true,
+      output_config: { format: { type: 'json_schema' }, effort: 'high' },
+      max_tokens: 6_000,
+    });
+  });
+});
+
+describe('an error sent inside a stream', () => {
+  it.each([
+    ['overloaded_error', 'server', 529],
+    ['api_error', 'server', 500],
+    ['rate_limit_error', 'rate-limited', 429],
+    ['authentication_error', 'auth', 401],
+    ['permission_error', 'auth', 403],
+    ['invalid_request_error', 'bad-request', 400],
+  ])('reads Anthropic %s as its HTTP status would be read', (type, kind, status) => {
+    const event = data({ type: 'error', error: { type, message: 'The request could not be completed' } });
+    expect(new AnthropicMessagesAdapter().parseStreamEvent(event)?.error).toMatchObject({ kind, status });
+  });
+
+  it.each([
+    ['insufficient_quota', 'credit'],
+    ['rate_limit_exceeded', 'rate-limited'],
+    ['context_length_exceeded', 'context-length'],
+    ['model_not_found', 'model-missing'],
+    ['invalid_api_key', 'auth'],
+    ['server_error', 'server'],
+    ['something_new', 'server'],
+  ])('reads the OpenAI code %s as its HTTP answer would be read', (code, kind) => {
+    const error = { code, message: 'The request could not be completed' };
+    expect(new OpenAiChatAdapter().parseStreamEvent(data({ error }))?.error?.kind).toBe(kind);
+    const responses = new OpenAiResponsesAdapter();
+    expect(responses.parseStreamEvent(data({ type: 'response.failed', response: { error } }))?.error?.kind).toBe(kind);
+    expect(responses.parseStreamEvent(data({ type: 'error', ...error }))?.error?.kind).toBe(kind);
+  });
+
+  it('reads an error object in any event, and a reply that finished in error', () => {
+    const error = { message: 'Upstream failed', code: 502 };
+    expect(new OpenAiResponsesAdapter().parseStreamEvent(data({ error }))?.error).toMatchObject({ kind: 'server', status: 502 });
+    expect(new AnthropicMessagesAdapter().parseStreamEvent(data({ error }))?.error).toMatchObject({ kind: 'server', status: 502 });
+    expect(new OpenAiChatAdapter().parseStreamEvent(data({ choices: [{ delta: {}, finish_reason: 'error' }] }))?.error).toMatchObject({
+      kind: 'server',
+    });
+  });
+});
+
+describe('OpenAI Chat stream details', () => {
+  const adapter = new OpenAiChatAdapter();
+
+  it('reads text sent as parts, and the end marker with spaces around it', () => {
+    expect(
+      adapter.parseStreamEvent(
+        data({
+          choices: [
+            {
+              delta: {
+                content: [
+                  { type: 'text', text: 'Mr ' },
+                  { type: 'text', text: 'Darcy' },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    ).toEqual({
+      delta: 'Mr Darcy',
+    });
+    expect(adapter.parseStreamEvent({ data: ' [DONE] ' })).toEqual({ end: true });
+  });
+
+  it('reads usage sent on the chunk that finishes the reply', () => {
+    const piece = adapter.parseStreamEvent(
+      data({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 900, completion_tokens: 40 } }),
+    );
+    expect(piece).toMatchObject({ finish: 'stop', usage: { input: 900, output: 40 } });
+  });
+
+  it('does not read an empty finish reason as the finish', () => {
+    expect(adapter.parseStreamEvent(data({ choices: [{ delta: { content: 'Mr ' }, finish_reason: '' }] }))).toEqual({ delta: 'Mr ' });
+    expect(adapter.parseStreamEvent(data({ choices: [{ delta: { content: 'Mr ' }, finish_reason: ' ' }] }))).toEqual({ delta: 'Mr ' });
+  });
+});
+
+describe('OpenAI Responses stream end', () => {
+  const adapter = new OpenAiResponsesAdapter();
+  const completed = (content: unknown[]) =>
+    data({ type: 'response.completed', response: { status: 'completed', output: [{ type: 'message', content }] } });
+
+  it('carries the whole text of the last event', () => {
+    expect(adapter.parseStreamEvent(completed([{ type: 'output_text', text: 'Mr Darcy' }]))).toEqual({ text: 'Mr Darcy', finish: 'stop', end: true });
+  });
+
+  it('reads a refusal that only the last event holds', () => {
+    expect(adapter.parseStreamEvent(completed([{ type: 'refusal', refusal: 'No.' }]))).toEqual({ finish: 'refused', end: true });
+  });
+});

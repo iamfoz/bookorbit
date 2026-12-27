@@ -147,6 +147,23 @@ describe('OpenAiChatAdapter', () => {
       expect(adapter.parseResponse(fixture('filtered'))?.finish).toBe('filtered');
     });
 
+    it.each(['LENGTH', 'MAX_TOKENS', 'max_output_tokens', ' Length '])('reads the finish reason %s as a cut reply', (reason) => {
+      const body = JSON.parse(fixture('length').text) as { choices: Array<{ finish_reason: string }> };
+      body.choices[0].finish_reason = reason;
+      expect(adapter.parseResponse({ ...fixture('length'), text: JSON.stringify(body) })?.finish).toBe('length');
+    });
+
+    it('reads a filter reason in any case, and anything unknown as a finished reply', () => {
+      const withReason = (reason: unknown) => {
+        const body = JSON.parse(fixture('success').text) as { choices: Array<{ finish_reason: unknown }> };
+        body.choices[0].finish_reason = reason;
+        return adapter.parseResponse({ ...fixture('success'), text: JSON.stringify(body) })?.finish;
+      };
+      expect(withReason('SAFETY')).toBe('filtered');
+      expect(withReason('STOP')).toBe('stop');
+      expect(withReason(null)).toBe('stop');
+    });
+
     it("prefers OpenRouter's own cost", () => {
       expect(adapter.parseResponse(fixture('openrouter-cost'))?.usage).toEqual({ input: 500, output: 60, reasoning: 10, cached: 0, cost: 0.00008 });
     });
@@ -178,6 +195,25 @@ describe('OpenAiChatAdapter', () => {
       ],
     ])('%s', (name, expected) => {
       expect(adapter.parseError(fixture(name))).toMatchObject(expected);
+    });
+
+    it.each([500, 502, 503, 504, 520, 408])("reads a gateway's HTML error page on a %i as a server error that passes", (status) => {
+      const page = {
+        status,
+        headers: new Headers({ 'content-type': 'text/html' }),
+        text: '<html><head><title>Bad Gateway</title></head><body><center>nginx</center></body></html>',
+        durationMs: 1,
+      };
+      expect(adapter.parseError(page)).toMatchObject({ kind: 'server', status });
+    });
+
+    it.each([200, 403, 404])('still reads a web page on a %i as not an API', (status) => {
+      expect(adapter.parseError({ ...fixture('web-page'), status }).kind).toBe('not-api');
+    });
+
+    it('keeps the retry-after of a 503', () => {
+      const response = { status: 503, headers: new Headers({ 'retry-after': '135' }), text: '{"error":{"message":"Restarting"}}', durationMs: 1 };
+      expect(adapter.parseError(response)).toMatchObject({ kind: 'server', retryAfterSeconds: 135 });
     });
 
     it('keeps a plain throttle a pace, not a quota', () => {

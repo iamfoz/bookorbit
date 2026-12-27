@@ -16,6 +16,7 @@ import type {
 import { AiProviderFailure } from './ai-adapter.interface';
 import {
   bearerHeaders,
+  finishReason,
   isRecord,
   isStrictCompatible,
   isWebPage,
@@ -72,16 +73,7 @@ export class OpenAiResponsesAdapter implements AiAdapter {
     const body = parseJson(response.text);
     if (!isRecord(body) || !Array.isArray(body.output)) return null;
 
-    let text = '';
-    let refused = false;
-    for (const item of body.output) {
-      if (!isRecord(item) || item.type !== 'message' || !Array.isArray(item.content)) continue;
-      for (const part of item.content) {
-        if (!isRecord(part)) continue;
-        if (part.type === 'output_text' && typeof part.text === 'string') text += part.text;
-        if (part.type === 'refusal') refused = true;
-      }
-    }
+    const { text, refused } = outputOf(body.output);
     const usage = normaliseUsage(body.usage);
     const finish: AiFinish = refused ? 'refused' : finishOf(body.status, body.incomplete_details);
     return {
@@ -97,6 +89,7 @@ export class OpenAiResponsesAdapter implements AiAdapter {
     const body = parseJson(event.data);
     if (!isRecord(body)) return null;
     const type = typeof body.type === 'string' ? body.type : event.event;
+    const failed = (raw: unknown): AiStreamPiece => ({ error: streamedError(raw, (response) => this.parseError(response)) });
     const response = isRecord(body.response) ? body.response : {};
     const model = typeof response.model === 'string' && response.model ? { model: response.model } : {};
     switch (type) {
@@ -111,14 +104,16 @@ export class OpenAiResponsesAdapter implements AiAdapter {
       case 'response.completed':
       case 'response.incomplete': {
         const usage = normaliseUsage(response.usage);
-        return { ...model, ...(usage ? { usage } : {}), finish: finishOf(response.status, response.incomplete_details), end: true };
+        const output = outputOf(response.output);
+        const finish: AiFinish = output.refused ? 'refused' : finishOf(response.status, response.incomplete_details);
+        return { ...model, ...(usage ? { usage } : {}), ...(output.text && !output.refused ? { text: output.text } : {}), finish, end: true };
       }
       case 'response.failed':
-        return { error: streamedError(response.error) };
+        return failed(response.error);
       case 'error':
-        return { error: streamedError(body) };
+        return failed(isRecord(body.error) ? body.error : body);
       default:
-        return null;
+        return isRecord(body.error) ? failed(body.error) : null;
     }
   }
 
@@ -146,10 +141,25 @@ export class OpenAiResponsesAdapter implements AiAdapter {
   }
 }
 
+/** The text of a response's output items, and whether any of them is a refusal. */
+function outputOf(output: unknown): { text: string; refused: boolean } {
+  let text = '';
+  let refused = false;
+  for (const item of Array.isArray(output) ? output : []) {
+    if (!isRecord(item) || item.type !== 'message' || !Array.isArray(item.content)) continue;
+    for (const part of item.content) {
+      if (!isRecord(part)) continue;
+      if (part.type === 'output_text' && typeof part.text === 'string') text += part.text;
+      if (part.type === 'refusal') refused = true;
+    }
+  }
+  return { text, refused };
+}
+
 function finishOf(status: unknown, incomplete: unknown): AiFinish {
-  if (status !== 'incomplete') return 'stop';
+  if (finishReason(status) !== 'incomplete') return 'stop';
   const reason = isRecord(incomplete) ? incomplete.reason : undefined;
-  return reason === 'content_filter' ? 'filtered' : 'length';
+  return finishReason(reason) === 'content_filter' ? 'filtered' : 'length';
 }
 
 function responsesContent(message: AiMessage): unknown {

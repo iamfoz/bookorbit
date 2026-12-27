@@ -48,6 +48,8 @@ export interface ResolvedAiConnection {
   requestsPerMinute: number | null;
   /** How the last passing test found JSON works, for slots on `auto`. */
   jsonSupport: AiJsonSupport | null;
+  /** Why the saved connection is marked failing, when it is; an answer from the provider lifts a mark that passes by itself. */
+  failing?: AiFailureCode;
 }
 
 export interface AiConnectionChanges {
@@ -246,6 +248,7 @@ export class AiConnectionService implements OnApplicationBootstrap {
       maxParallel: row.maxParallel,
       requestsPerMinute: row.requestsPerMinute,
       jsonSupport: row.lastTest?.jsonSupport ?? null,
+      ...(row.failingSince && row.failingCode ? { failing: row.failingCode } : {}),
     };
   }
 

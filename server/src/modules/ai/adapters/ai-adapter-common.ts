@@ -28,6 +28,26 @@ export function isWebPage(response: AiHttpResponse): boolean {
   return /^\s*<(!doctype|html|head|body)/i.test(response.text.slice(0, 200));
 }
 
+/**
+ * A 5xx or a 408 passes by itself whatever its body: a gateway in front of the provider answers these
+ * with its own HTML error page.
+ */
+export function isServerStatus(status: number): boolean {
+  return status >= 500 || status === 408;
+}
+
+const LENGTH_FINISHES: ReadonlySet<string> = new Set(['length', 'max_tokens', 'max_output_tokens', 'model_context_window_exceeded']);
+
+/** A finish reason as providers and proxies spell it: lower case, so Gemini's `MAX_TOKENS` reads as `max_tokens`. */
+export function finishReason(reason: unknown): string {
+  return typeof reason === 'string' ? reason.trim().toLowerCase() : '';
+}
+
+/** True when the reason says the reply stopped at the output allowance or the context window. */
+export function isLengthFinish(reason: unknown): boolean {
+  return LENGTH_FINISHES.has(finishReason(reason));
+}
+
 /** Seconds from `retry-after` (seconds or a date) or `retry-after-ms`. */
 export function retryAfterSeconds(headers: Headers, now = Date.now()): number | undefined {
   const ms = Number(headers.get('retry-after-ms'));
@@ -121,7 +141,7 @@ export function parseOpenAiStyleError(response: AiHttpResponse): AiProviderError
   const signal = quotaSignal({ headers: response.headers, body, words: `${code} ${type} ${message}` });
 
   const kind = ((): AiProviderErrorKind => {
-    if (body === undefined && isWebPage(response)) return 'not-api';
+    if (body === undefined && isWebPage(response)) return isServerStatus(status) ? 'server' : 'not-api';
     // A budget or spend limit that names its reset passes by itself; checked before auth and credit.
     if (quotaWithReset(status, signal) && code !== 'invalid_api_key') return 'rate-limited';
     if (status === 401 || status === 403 || code === 'invalid_api_key') return 'auth';
@@ -132,7 +152,7 @@ export function parseOpenAiStyleError(response: AiHttpResponse): AiProviderError
       return code === 'model_not_found' || MODEL_WORDS.test(message) ? 'model-missing' : 'endpoint-missing';
     if (status === 429) return 'rate-limited';
     // 408: the provider or a proxy in front of it gave up waiting, such as a reply stream that dropped.
-    if (status >= 500 || status === 408) return 'server';
+    if (isServerStatus(status)) return 'server';
     if (throttledWithout429(status, code, message)) return 'rate-limited';
     if ((status === 400 || status === 422) && rejectedParameter(param, code, message)) return 'bad-parameter';
     return 'bad-request';
@@ -375,22 +395,41 @@ export function bearerHeaders(key: string | null, extra: Array<{ name: string; v
   return headers;
 }
 
+/** The HTTP status each error name stands for when the provider sends it inside a stream, after a 200. */
+const STREAMED_STATUS: ReadonlyMap<string, number> = new Map([
+  ['invalid_request_error', 400],
+  ['invalid_prompt', 400],
+  ['context_length_exceeded', 400],
+  ['authentication_error', 401],
+  ['invalid_api_key', 401],
+  ['billing_error', 402],
+  ['permission_error', 403],
+  ['not_found_error', 404],
+  ['model_not_found', 404],
+  ['request_too_large', 413],
+  ['rate_limit_error', 429],
+  ['rate_limit_exceeded', 429],
+  ['insufficient_quota', 429],
+  ['api_error', 500],
+  ['server_error', 500],
+  ['timeout_error', 504],
+  ['overloaded_error', 529],
+]);
+
+function streamedStatus(value: unknown): number | undefined {
+  const status =
+    typeof value === 'number' ? value : typeof value !== 'string' ? undefined : /^\d{3}$/.test(value) ? Number(value) : STREAMED_STATUS.get(value);
+  return status !== undefined && status >= 400 && status < 600 ? status : undefined;
+}
+
 /**
- * A failure a provider reported inside a stream, after a 200. Its status is the one the provider
- * names, when it names a number, else 500: most such failures (an overloaded model, a dropped
- * upstream) pass by themselves.
+ * A failure a provider reported inside a stream, after a 200, read as the adapter reads the same
+ * error sent with its HTTP status. The status is the one the error names, as a number or by its
+ * code or type, else 500: most unnamed failures (a dropped upstream) pass by themselves.
  */
-export function streamedError(raw: unknown): AiProviderError {
+export function streamedError(raw: unknown, parse: (response: AiHttpResponse) => AiProviderError): AiProviderError {
   const error = isRecord(raw) ? raw : {};
   const message = typeof error.message === 'string' && error.message ? error.message : 'The provider stopped the answer with an error';
-  const code = typeof error.code === 'number' ? error.code : typeof error.status === 'number' ? error.status : 500;
-  const status = code >= 400 && code < 600 ? code : 500;
-  if (CONTEXT_WORDS.test(message)) return { kind: 'context-length', status, message };
-  const words = `${typeof error.type === 'string' ? error.type : ''} ${message}`;
-  const signal = quotaSignal({ body: raw, words });
-  if (status === 429 || quotaWithReset(status, signal) || (status < 500 && THROTTLE_WORDS.test(words))) {
-    return { kind: 'rate-limited', status, message, ...waitFields(signal, undefined) };
-  }
-  if (status === 401 || status === 403) return { kind: 'auth', status, message };
-  return { kind: 'server', status, message };
+  const status = streamedStatus(error.code) ?? streamedStatus(error.status) ?? streamedStatus(error.type) ?? 500;
+  return parse({ status, headers: new Headers(), text: JSON.stringify({ error: { ...error, message } }), durationMs: 0 });
 }

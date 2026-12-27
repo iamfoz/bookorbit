@@ -16,7 +16,10 @@ import type {
 } from './ai-adapter.interface';
 import { AiProviderFailure } from './ai-adapter.interface';
 import {
+  finishReason,
+  isLengthFinish,
   isRecord,
+  isServerStatus,
   isWebPage,
   joinUrl,
   jsonInstructions,
@@ -116,9 +119,9 @@ export class AnthropicMessagesAdapter implements AiAdapter {
       case 'message_stop':
         return { end: true };
       case 'error':
-        return { error: streamedError(body.error) };
+        return { error: streamedError(body.error, (response) => this.parseError(response)) };
       default:
-        return null;
+        return isRecord(body.error) ? { error: streamedError(body.error, (response) => this.parseError(response)) } : null;
     }
   }
 
@@ -137,7 +140,7 @@ export class AnthropicMessagesAdapter implements AiAdapter {
         : undefined;
 
     const kind = ((): AiProviderErrorKind => {
-      if (body === undefined && isWebPage(response)) return 'not-api';
+      if (body === undefined && isWebPage(response)) return isServerStatus(status) ? 'server' : 'not-api';
       if (status === 401 || type === 'authentication_error') return 'auth';
       // A spend limit or plan window that names when access returns ("You will regain access on
       // 2026-09-01 at 00:00 UTC"), or a subscription's own reset header, passes by itself.
@@ -146,10 +149,11 @@ export class AnthropicMessagesAdapter implements AiAdapter {
       if (status === 402 || /credit balance/i.test(message)) return 'credit';
       if (/prompt is too long|context window|too many tokens/i.test(message)) return 'context-length';
       if (status === 404) return /model/i.test(message) || type === 'not_found_error' ? 'model-missing' : 'endpoint-missing';
-      // Without a time to come back, Anthropic's 429 is a spend limit, not a pace to slow to.
-      if (status === 429) return signal.resetAfterSeconds === undefined ? 'spend-limit' : 'rate-limited';
+      // A 429 that names a usage or spend limit without a time to come back needs the admin; any other
+      // is a pace to slow to, which proxies serving Messages answer with no `retry-after` at all.
+      if (status === 429) return signal.resetAfterSeconds === undefined && (signal.quota || signal.permanent) ? 'spend-limit' : 'rate-limited';
       if (status === 400 && /reached your specified api usage limits/i.test(message)) return 'spend-limit';
-      if (status >= 500 || status === 408 || type === 'overloaded_error' || type === 'api_error') return 'server';
+      if (isServerStatus(status) || type === 'overloaded_error' || type === 'api_error') return 'server';
       if (throttledWithout429(status, type, message)) return 'rate-limited';
       if (parameter) return 'bad-parameter';
       return 'bad-request';
@@ -209,10 +213,8 @@ function isAnthropic(baseUrl: string): boolean {
 }
 
 function finishOf(reason: unknown): AiFinish {
-  switch (reason) {
-    case 'max_tokens':
-    case 'model_context_window_exceeded':
-      return 'length';
+  if (isLengthFinish(reason)) return 'length';
+  switch (finishReason(reason)) {
     case 'refusal':
       return 'refused';
     default:

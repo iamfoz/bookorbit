@@ -33,7 +33,7 @@ export interface AiAdapterRequest {
   effortChosen?: boolean;
   /** Optional parameters this connection and model rejected before, left out from now on. */
   omit: ReadonlySet<string>;
-  /** Ask for the reply as server-sent events. Plain text only: no JSON, no schema. */
+  /** Ask for the reply as server-sent events. */
   stream?: boolean;
 }
 
@@ -98,6 +98,8 @@ export interface AiProviderError {
  */
 export interface AiStreamPiece {
   delta?: string;
+  /** The whole reply, where the provider repeats it at the end; it stands in for the pieces. */
+  text?: string;
   usage?: AiAdapterUsage;
   finish?: AiFinish;
   model?: string;

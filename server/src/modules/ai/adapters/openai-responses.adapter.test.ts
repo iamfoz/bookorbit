@@ -94,6 +94,17 @@ describe('OpenAiResponsesAdapter', () => {
     });
   });
 
+  it('reads an incomplete status and its reason in any case', () => {
+    const withStatus = (status: string, reason: string) => {
+      const body = JSON.parse(fixture('length').text) as { status: string; incomplete_details: { reason: string } };
+      body.status = status;
+      body.incomplete_details = { reason };
+      return adapter.parseResponse({ ...fixture('length'), text: JSON.stringify(body) })?.finish;
+    };
+    expect(withStatus('INCOMPLETE', 'MAX_OUTPUT_TOKENS')).toBe('length');
+    expect(withStatus('Incomplete', 'CONTENT_FILTER')).toBe('filtered');
+  });
+
   describe('parseError', () => {
     it.each([
       ['rejected-parameter', { kind: 'bad-parameter', parameter: 'temperature', status: 400 }],
