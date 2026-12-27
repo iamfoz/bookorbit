@@ -119,6 +119,117 @@ describe('cast', () => {
   });
 });
 
+/**
+ * The entries with joins of a later build (pipeline x1.te2.na4.me6.re5.ti5.li2.pr5.su3.as3), lines and
+ * profiles left out: its review joined places and groups that only appear together, 44 of 52 wrongly by a reader's count.
+ */
+describe('joins', () => {
+  let joined: StoryGuidePayloadV1;
+  let joinCard: ScoreCard;
+  const rename = (owner: string, key: string, to: string) => {
+    const changed = structuredClone(joined);
+    const join = changed.entities.find((entity) => entity.key === owner)?.joins.find((entry) => entry.key === key);
+    if (!join) throw new Error(`no join ${key}`);
+    join.name = to;
+    join.names = [{ ...join.names[0], text: to }];
+    return changed;
+  };
+  const scored = (changed: StoryGuidePayloadV1) => scoreGuide({ guide: changed, sections });
+
+  beforeAll(() => {
+    joined = readGuide(join(__dirname, 'fixtures', 'a-study-in-scarlet.joins.json.gz'));
+    joinCard = scored(joined);
+  });
+
+  it('counts the joins by kind and lists every pair', () => {
+    expect(measure(joinCard, 'joins.count').value).toBe(63);
+    expect(measure(joinCard, 'joins.kind.place').value).toBe(42);
+    expect(measure(joinCard, 'joins.kind.character').value).toBe(11);
+    expect(measure(joinCard, 'joins.kind.group').value).toBe(10);
+    const places = measure(joinCard, 'joins.kind.place').items;
+    expect(places).toContain(
+      'afghanistan: netley (s4), peshawar (s4), england (s4), portsmouth (s4), holborn (s4), frankfort (s4), bradford (s4), montpellier (s4), new-orleans (s4)',
+    );
+    expect(places).toContain('liverpool: american-exchange (s6), new-york (s6)');
+    expect(measure(joinCard, 'joins.kind.group').items).toContain('saints: chosen-people (s15), gentiles (s15)');
+    expect(measure(card, 'joins.count').value).toBe(11);
+    expect(measure(card, 'joins.kind.character').items).toContain('dr-watson: watson (s9), doctor-watson (s9)');
+  });
+
+  it('suspects the joined places and groups that share no name word, and no joined person', () => {
+    const unshared = measure(joinCard, 'joins.no-shared-name-word');
+    expect([unshared.value, unshared.of]).toEqual([50, 63]);
+    expect(unshared.items).toContain(
+      'afghanistan (place): netley, peshawar, england, portsmouth, holborn, frankfort, bradford, montpellier, new-orleans',
+    );
+    expect(unshared.items).toContain(
+      'salt-lake-city (place): utah, land-of-the-saints, chosen-valley, nevada-mountains, nevada, st-petersburg, copenhagen',
+    );
+    expect(unshared.items).toContain('saints (group): chosen-people, gentiles');
+    expect(unshared.items).toContain('new-yorkers (group): londoners');
+    expect(unshared.items).toContain('waterloo-bridge (place): station');
+    const text = unshared.items.join('\n');
+    expect(text).not.toContain('(character)');
+    expect(text).not.toContain('city-of-the-elect');
+    expect(text).not.toContain('eagle-ravine');
+  });
+
+  it('flags two newspapers joined in the stored guide, and misses the third, which shares a word', () => {
+    expect(measure(card, 'joins.no-shared-name-word').items).toEqual(['the-daily-telegraph (group): the-standard']);
+  });
+
+  it('does not take a generic word for a shared name, where the language has a list of them', () => {
+    const items = (from: ScoreCard) => measure(from, 'joins.no-shared-name-word').items.join('\n');
+    expect(items(scored(rename('duncan-street', 'houndsditch', 'Houndsditch Street')))).toContain('duncan-street (place): houndsditch');
+    expect(items(scored(rename('duncan-street', 'houndsditch', 'Duncan Row')))).not.toContain('duncan-street');
+    expect(items(scored(rename('waterloo-bridge', 'station', 'Bridge')))).not.toContain('waterloo-bridge');
+    const other = scored({ ...rename('duncan-street', 'houndsditch', 'Houndsditch Street'), language: 'hu' });
+    expect(items(other)).not.toContain('duncan-street');
+  });
+
+  it('lists the entries that took four or more others, the largest first', () => {
+    expect(measure(joinCard, 'joins.absorbing-many').items).toEqual([
+      'afghanistan (place): 9 joined entries, 9 with no name word in common',
+      'salt-lake-city (place): 8 joined entries, 7 with no name word in common',
+      'london (place): 7 joined entries, 7 with no name word in common',
+      'sierra-blanco (place): 7 joined entries, 7 with no name word in common',
+      'church (group): 4 joined entries, 4 with no name word in common',
+    ]);
+    expect(measure(card, 'joins.absorbing-many').value).toBe(0);
+  });
+
+  it('finds the joined pairs the text names apart', () => {
+    const apart = measure(joinCard, 'joins.named-apart');
+    expect(apart.value).toBe(19);
+    expect(apart.items).toContain('salt-lake-city and st-petersburg (place), two items at s16: "Salt Lake City to St. Petersburg"');
+    expect(apart.items).toContain('cleveland and ohio (place), one after the other at s6: "Cleveland, Ohio"');
+    expect(apart.items).toContain('duncan-street and houndsditch (place), one after the other at s8: "Duncan Street, Houndsditch"');
+    expect(apart.items).toContain('montpellier and new-orleans (place), one sentence at s4: "Montpellier, and Samson of New Orleans"');
+    expect(apart.items).toContain('new-yorkers and londoners (group), one sentence at s16: "New Yorkers would puzzle the Londoners"');
+    expect(apart.items.join('\n')).not.toContain('(character)');
+    expect(measure(card, 'joins.named-apart').value).toBe(0);
+  });
+
+  it('needs the language patterns to call two names items of a list', () => {
+    const other = measure(scored({ ...joined, language: 'hu' }), 'joins.named-apart').items;
+    expect(other).toContain('salt-lake-city and st-petersburg (place), one sentence at s16: "Salt Lake City to St. Petersburg"');
+    expect(other).toContain('cleveland and ohio (place), one after the other at s6: "Cleveland, Ohio"');
+  });
+
+  it('finds a joined name that belongs to another kind', () => {
+    expect(measure(joinCard, 'joins.other-kind-name').value).toBe(0);
+    expect(measure(card, 'joins.other-kind-name').items).toEqual([
+      'stangerson in joseph-stangerson (character): "Secretary" is also the idea secretary',
+    ]);
+    expect(measure(scored(rename('liverpool', 'new-york', 'Dr. Watson')), 'joins.other-kind-name').items).toEqual([
+      'new-york in liverpool (place): "Dr. Watson" is also the character dr-watson',
+    ]);
+    expect(measure(scored(rename('liverpool', 'new-york', 'Mr. Bender')), 'joins.other-kind-name').items).toEqual([
+      'new-york in liverpool (place): "Mr. Bender" is a person\'s name by its title',
+    ]);
+  });
+});
+
 describe('ties', () => {
   it('finds the Murray tie turned round by its own possessive', () => {
     const against = measure(card, 'ties.direction-against-possessive').items;

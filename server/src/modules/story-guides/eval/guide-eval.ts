@@ -425,6 +425,196 @@ export function duplicateMeasures(index: GuideIndex, lexicon: StoryLexicon): Mea
   ];
 }
 
+interface JoinMember {
+  key: string;
+  names: string[];
+}
+
+function joinMembers(entity: StoryGuideEntity): JoinMember[] {
+  return [entity, ...entity.joins].map((holder) => ({
+    key: holder.key,
+    names: [...new Set([holder.name, ...holder.names.map((name) => name.text)])].sort((a, b) => b.length - a.length),
+  }));
+}
+
+function sameNameWord(a: string, b: string): boolean {
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  return short === long || (short.length >= 4 && long.startsWith(short) && long.length - short.length <= 2);
+}
+
+/**
+ * Whether two entries share a name word once titles, articles and generic words are dropped, or one
+ * has a name of generic words only that stands whole within a name of the other ("City" in "Salt Lake City").
+ */
+function shareNameWord(a: JoinMember, b: JoinMember, lexicon: StoryLexicon, generic: ReadonlySet<string>): boolean {
+  const stop = (word: string) =>
+    lexicon.tieStop.has(word) ||
+    lexicon.connectives.has(word) ||
+    lexicon.titles.has(word) ||
+    lexicon.honorifics.has(word) ||
+    lexicon.namePrefixWords.has(word) ||
+    generic.has(word);
+  const forms = (member: JoinMember) =>
+    member.names.map((name) => {
+      const all = comparableWords(name, lexicon).filter((word) => !lexicon.connectives.has(word));
+      return { all, own: all.filter((word) => !stop(word)) };
+    });
+  const held = (inner: string[], outer: string[]) => inner.length > 0 && inner.every((word) => outer.some((other) => sameNameWord(word, other)));
+  return forms(a).some((one) =>
+    forms(b).some(
+      (other) =>
+        one.own.some((word) => other.own.some((match) => sameNameWord(word, match))) ||
+        (one.own.length === 0 && held(one.all, other.all)) ||
+        (other.own.length === 0 && held(other.all, one.all)),
+    ),
+  );
+}
+
+const MANY_JOINS = 4;
+const SENTENCE_GAP = '(?<between>(?:(?!\\n\\s*\\n)[^.!?…]){0,200}?)';
+
+/**
+ * Where the text sets two entries of one join apart: a name of each in one sentence, as two items of
+ * a list or an address, or with other words between that do not say they are one.
+ */
+function namedApart(
+  a: JoinMember,
+  b: JoinMember,
+  kind: string,
+  index: GuideIndex,
+  lexicon: StoryLexicon,
+  patterns: EvalLexicon | null,
+): { how: string; s: number; text: string } | null {
+  const within = (inner: string, outer: string) => {
+    const words = comparableWords(outer, lexicon);
+    return comparableWords(inner, lexicon).every((word) => words.includes(word));
+  };
+  let loose: { how: string; s: number; text: string } | null = null;
+  for (const [first, second] of [
+    [a, b],
+    [b, a],
+  ]) {
+    for (const one of first.names) {
+      if (second.names.some((name) => within(one, name) || within(name, one))) continue;
+      for (const other of second.names) {
+        if (first.names.some((name) => within(other, name) || within(name, other))) continue;
+        const source = `${NOT_WORD_BEFORE}${termSource(one)}(?:'s)?${SENTENCE_GAP}${NOT_WORD_BEFORE}${termSource(other)}${NOT_WORD_AFTER}`;
+        for (const found of index.book.find(source)) {
+          const between = new RegExp(source, 'u').exec(found.text)?.groups?.between ?? '';
+          const after = foldApostrophes(index.book.text(found.s)).slice(found.o + found.text.length, found.o + found.text.length + 3);
+          if (lexicon.aliasCue.test(between) || lexicon.identityLink(between, after)) continue;
+          const comma = /^,\s*$/u.test(between);
+          if (comma && kind === 'character') continue;
+          if (comma || patterns?.listLink.test(between)) return { how: comma ? 'one after the other' : 'two items', s: found.s, text: found.text };
+          loose ??= { how: 'one sentence', s: found.s, text: found.text };
+        }
+      }
+    }
+  }
+  return loose;
+}
+
+/**
+ * The joins the guide made, by kind with every pair, and the ones to doubt: joined entries that share
+ * no name word with the entry they went into, entries that took many others, pairs the text names
+ * apart, and joined names that belong to another kind.
+ */
+export function joinMeasures(index: GuideIndex, lexicon: StoryLexicon, patterns: EvalLexicon | null): Measure[] {
+  const generic = patterns?.genericNameWords ?? new Set<string>();
+  const byKind = new Map<string, { count: number; items: string[] }>();
+  const unshared: string[] = [];
+  let unsharedCount = 0;
+  const many: { size: number; item: string }[] = [];
+  const apart: string[] = [];
+  const otherKind: string[] = [];
+  let joins = 0;
+
+  const kindsOfName = new Map<string, Map<string, string>>();
+  for (const entity of index.guide.entities) {
+    for (const name of [entity.name, ...entity.names.map((own) => own.text)]) {
+      const key = nameKey(name);
+      if (!kindsOfName.has(key)) kindsOfName.set(key, new Map());
+      if (!kindsOfName.get(key)?.has(entity.kind)) kindsOfName.get(key)?.set(entity.kind, entity.key);
+    }
+  }
+
+  for (const entity of index.guide.entities) {
+    if (entity.joins.length === 0) continue;
+    joins += entity.joins.length;
+    const held = byKind.get(entity.kind) ?? { count: 0, items: [] };
+    held.count += entity.joins.length;
+    held.items.push(`${entity.key}: ${entity.joins.map((join) => `${join.key} (${anchorSection(join.at)})`).join(', ')}`);
+    byKind.set(entity.kind, held);
+
+    const members = joinMembers(entity);
+    const linked = new Set([0]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (let i = 1; i < members.length; i++) {
+        if (linked.has(i) || ![...linked].some((other) => shareNameWord(members[i], members[other], lexicon, generic))) continue;
+        linked.add(i);
+        grew = true;
+      }
+    }
+    const loose = members.filter((_, at) => !linked.has(at));
+    if (loose.length > 0) {
+      unsharedCount += loose.length;
+      unshared.push(`${entity.key} (${entity.kind}): ${loose.map((member) => member.key).join(', ')}`);
+    }
+    if (entity.joins.length >= MANY_JOINS) {
+      many.push({
+        size: entity.joins.length,
+        item: `${entity.key} (${entity.kind}): ${entity.joins.length} joined entries, ${loose.length} with no name word in common`,
+      });
+    }
+    for (let i = 0; i < members.length; i++) {
+      for (let j = i + 1; j < members.length; j++) {
+        const found = namedApart(members[i], members[j], entity.kind, index, lexicon, patterns);
+        if (found) apart.push(`${members[i].key} and ${members[j].key} (${entity.kind}), ${found.how} at s${found.s}: "${clip(found.text, 90)}"`);
+      }
+    }
+    for (const join of entity.joins) {
+      const names = [join.name, ...join.names.map((name) => name.text)];
+      let reason: string | null = null;
+      for (const name of names) {
+        const other = [...(kindsOfName.get(nameKey(name)) ?? [])].find(([kind, key]) => kind !== entity.kind && key !== entity.key);
+        if (other) reason = `"${name}" is also the ${other[0]} ${other[1]}`;
+        if (reason) break;
+      }
+      const lead = nameKey(join.name).split(' ');
+      if (!reason && entity.kind !== 'character' && lead.length > 1 && lexicon.honorifics.has(lead[0]))
+        reason = `"${join.name}" is a person's name by its title`;
+      if (reason) otherKind.push(`${join.key} in ${entity.key} (${entity.kind}): ${reason}`);
+    }
+  }
+  const sorted = [...byKind].sort((a, b) => b[1].count - a[1].count);
+  many.sort((a, b) => b.size - a.size);
+  return [
+    {
+      id: 'joins.count',
+      label: 'Joined entries',
+      value: joins,
+      items: [sorted.map(([kind, held]) => `${kind} ${held.count}`).join(', ')].filter(Boolean),
+    },
+    ...sorted.map(([kind, held]) => ({ id: `joins.kind.${kind}`, label: `  into entries of kind ${kind}`, value: held.count, items: held.items })),
+    {
+      id: 'joins.no-shared-name-word',
+      label: 'Joined entries with no name word in common with the rest',
+      value: unsharedCount,
+      of: joins,
+      items: unshared,
+    },
+    {
+      id: 'joins.absorbing-many',
+      label: `Entries that took ${MANY_JOINS} or more others`,
+      value: many.length,
+      items: many.map((entry) => entry.item),
+    },
+    { id: 'joins.named-apart', label: 'Joined pairs the text names apart in one sentence', value: apart.length, items: apart },
+    { id: 'joins.other-kind-name', label: 'Joined entries whose name belongs to another kind', value: otherKind.length, of: joins, items: otherKind },
+  ];
+}
+
 /**
  * A character entry whose names put words before one surname that no name of the entry puts
  * together ("Mr. Enoch Drebber" pairs two, "Elder Drebber" stands apart), where the text gives one
@@ -1119,6 +1309,7 @@ export function scoreGuide(input: ScoreInput): ScoreCard {
   const measures: Measure[] = [
     ...castSize(guide),
     ...duplicateMeasures(index, lexicon),
+    ...joinMeasures(index, lexicon, patterns),
     fusionSuspects(index, patterns),
     noise,
     ...(input.reference ? referenceMeasures(index, lexicon, input.reference) : []),
@@ -1129,7 +1320,7 @@ export function scoreGuide(input: ScoreInput): ScoreCard {
     ...statementMeasures(index, lexicon),
     ...structureMeasures(index),
   ];
-  const notes = patterns ? '' : ` (no evaluation patterns for "${guide.language}": the fusion and possessive checks are skipped)`;
+  const notes = patterns ? '' : ` (no evaluation patterns for "${guide.language}": the fusion, possessive and list checks are skipped)`;
   return { title: `Story guide score card: pipeline ${guide.pipeline}, language ${guide.language}, models ${models || 'unknown'}${notes}`, measures };
 }
 

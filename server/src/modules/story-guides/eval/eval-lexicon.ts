@@ -16,6 +16,10 @@ export interface EvalLexicon {
   superiorRoles: ReadonlySet<string>;
   parentRoles: ReadonlySet<string>;
   childRoles: ReadonlySet<string>;
+  /** Words many names of one sort carry ("Street", "City", "New"), which alone do not make two names one thing. */
+  genericNameWords: ReadonlySet<string>;
+  /** The words between two names make them two items: "A and B", "from A to B", "A in B". */
+  listLink: RegExp;
 }
 
 function words(list: string): ReadonlySet<string> {
@@ -34,6 +38,13 @@ const ENGLISH_EVAL_LEXICON: EvalLexicon = {
   superiorRoles: words('master mistress employer chief captain commander colonel general superior lord lady king queen teacher tutor boss leader'),
   parentRoles: words('father mother parent papa mama dad mum mom'),
   childRoles: words('son daughter child boy girl'),
+  genericNameWords: words(
+    'of in on at new old great little upper lower north south east west northern southern eastern western saint st ' +
+      'street road lane avenue place square court gardens terrace row city town village county state land country ' +
+      'river lake sea bay island mountain mountains mount hill hills valley plain plains forest wood bridge station ' +
+      'house hall inn hotel castle church chapel abbey school college university hospital company co club society council band party army',
+  ),
+  listLink: /^,?\s*(?:and|nor|to|in|at|near|from|than|against|versus|with|as well as)\s+(?:the\s+)?$/iu,
 };
 
 const LEXICONS: Record<string, EvalLexicon> = { en: ENGLISH_EVAL_LEXICON };
