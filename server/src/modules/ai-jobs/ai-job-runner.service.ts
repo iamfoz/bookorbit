@@ -1,5 +1,12 @@
 import { Inject, Injectable } from '@nestjs/common';
-import type { AiDailyHours, AiJobFailureReason, AiJobModels, AiJobPauseReason, AiJobSkipReason } from '@bookorbit/types';
+import {
+  AI_JOB_PAUSE_REASONS,
+  type AiDailyHours,
+  type AiJobFailureReason,
+  type AiJobModels,
+  type AiJobPauseReason,
+  type AiJobSkipReason,
+} from '@bookorbit/types';
 
 import { dailyHoursOpenAt } from '../../common/utils/daily-hours.utils';
 import type { AiJobRow, NewAiArtifactRow, NewAiStepTimingRow } from '../../db/schema';
@@ -25,12 +32,19 @@ import { AiJobChecks } from './ai-job-checks.service';
 import { AiJobRepository } from './ai-job.repository';
 import { AiJobStepRepository, type CachedUnit, type CacheScope } from './ai-job-step.repository';
 import {
+  AI_JOBS_FANOUT_LANES_BESIDE_CHAIN,
   AI_JOBS_MIN_COVERAGE,
+  AI_JOBS_MISSING_ALLOWANCE,
+  AI_JOBS_MISSING_ALLOWANCE_MIN_UNITS,
   AI_JOBS_OVER_ESTIMATE_FACTOR,
   AI_JOBS_PROVIDER_DOWN_GIVE_UP_RUNS,
   AI_JOBS_STATE_CHECK_MS,
+  AI_JOBS_STEP_ORDER,
+  AI_JOBS_STORAGE_RETRY_DELAYS_MS,
   AI_JOBS_UNIT_CONCURRENCY,
 } from './ai-jobs.constants';
+import { stepGates, stepPath, type AiStepOrder } from './ai-step-plan';
+import { AiUnitLanes } from './ai-unit-lanes';
 import { AI_JOBS_PORTS, aiErrorCode, aiErrorSpent, aiProviderMessage, type AiJobsPorts, type AiResult, type AiUsage } from './ai-jobs.ports';
 
 export type AiArtifactValues = Omit<NewAiArtifactRow, 'jobId' | 'builtAt' | 'copyOf' | 'origin'>;
@@ -40,10 +54,13 @@ export type AiStepTiming = Omit<NewAiStepTimingRow, 'id' | 'createdAt'>;
 
 export type AiRunOutcome =
   | { kind: 'completed'; artifact: AiArtifactValues; timings: AiStepTiming[] }
-  /** `stalled`: the job's own requests ended it `provider-down` before a model step finished a unit; the worker counts it. */
+  /** `stalled`: the job's own requests ended it `provider-down` before the step that sent them, or one it waited for, finished a unit; the worker counts it. */
   | { kind: 'paused'; reason: AiJobPauseReason; detail: string | null; stalled?: boolean }
-  /** `providerMessage`: the provider's own words when it refused a request, for those who manage AI. */
-  | { kind: 'failed'; reason: AiJobFailureReason; detail: string | null; step: string | null; providerMessage?: string }
+  /**
+   * `providerMessage`: the provider's own words when it refused a request, for those who manage AI.
+   * `safeDetail`: what went wrong in words that carry no SQL or server path, for the job's log.
+   */
+  | { kind: 'failed'; reason: AiJobFailureReason; detail: string | null; step: string | null; providerMessage?: string; safeDetail?: string }
   /** The allowed hours ended; the job waits in the queue for the next ones. */
   | { kind: 'outside-hours' }
   /** Cancelled, or no longer this worker's: whoever moved the job owns what happens next. */
@@ -61,6 +78,35 @@ class AiRunStopped extends Error {
 class AiOutsideHours extends Error {
   override readonly name = 'AiOutsideHours';
 }
+
+/** The database kept failing a read or write the run depends on, after every retry. */
+class AiStorageError extends Error {
+  override readonly name = 'AiStorageError';
+
+  constructor(
+    readonly action: StorageAction,
+    readonly tries: number,
+    override readonly cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause));
+  }
+
+  /** Names the write and the driver's error code, never the query. */
+  get summary(): string {
+    const code = storageErrorCode(this.cause);
+    return `The database failed ${this.tries} times in a row while ${STORAGE_ACTIONS[this.action]}${code ? ` (${code})` : ''}`;
+  }
+}
+
+const STORAGE_ACTIONS = {
+  lookup: 'reading the step cache',
+  forget: 'clearing units to ask again',
+  save: 'saving a finished unit',
+  usage: 'recording usage',
+  state: 'checking the job',
+  progress: 'saving progress',
+} as const;
+type StorageAction = keyof typeof STORAGE_ACTIONS;
 
 /** What one unit's requests have used, and whether any went out. */
 interface UnitUsage {
@@ -82,13 +128,27 @@ class AiStepError extends Error {
   }
 }
 
+/** A step left its remaining units unstarted because another step ended the run. Never an outcome. */
+class AiStepHalted extends Error {
+  override readonly name = 'AiStepHalted';
+}
+
+/** How a step, or the checks before the step at `index`, ended the run. */
+interface StepEnd {
+  index: number;
+  error: unknown;
+}
+
 /**
- * Runs one claimed job: the run-time checks, then each step in order, reusing every unit the step
- * cache already holds under the same fingerprint, then the artifact. It decides the outcome; the
- * worker records it.
+ * Runs one claimed job: the run-time checks, then each step once the steps it waits for have
+ * finished, reusing every unit the step cache already holds under the same fingerprint, then the
+ * artifact. It decides the outcome; the worker records it.
  */
 @Injectable()
 export class AiJobRunner {
+  /** How steps are started. A test sets it to compare both orders in one process. */
+  stepOrder: AiStepOrder = AI_JOBS_STEP_ORDER;
+
   constructor(
     private readonly registry: AiFeatureRegistry,
     private readonly jobs: AiJobRepository,
@@ -99,12 +159,12 @@ export class AiJobRunner {
   ) {}
 
   async run(row: AiJobRow, owner: string, controller: AbortController): Promise<AiRunOutcome> {
-    const finished = new FinishedUnits(row, owner, this.jobs);
-    try {
-      return await this.execute(row, owner, controller, finished);
-    } catch (error) {
-      return outcomeOf(error, controller.signal, { finishedAny: finished.any, stalledRuns: row.stalledRuns });
-    }
+    const finished = new FinishedUnits(row, owner, this.jobs, controller.signal);
+    const outcome = await this.execute(row, owner, controller, finished).catch((error: unknown) =>
+      outcomeOf(error, controller.signal, { finishedAny: finished.any, stalledRuns: row.stalledRuns }),
+    );
+    await finished.close(outcome);
+    return outcome;
   }
 
   private async execute(row: AiJobRow, owner: string, controller: AbortController, finished: FinishedUnits): Promise<AiRunOutcome> {
@@ -112,20 +172,75 @@ export class AiJobRunner {
     if (!feature) throw new AiJobFailure('error', `No feature ${row.feature} on this server`);
     const { subject } = await this.checks.verify(row, feature);
     const models = await this.prepare(row, owner, feature);
-    const run = new JobRun(row, owner, feature, subject, models, controller, this.jobs, finished);
+    const run = new JobRun(row, owner, feature, subject, models, controller, this.jobs, finished, this.stepOrder);
+    // A job with no phase yet starts afresh (new, or a person's Try again), so it asks again for the units left out
+    // for a cause another try can fix. A run that continues one keeps them: an answer now would change what every
+    // later step was given, and their saved units would all be run again.
+    if (row.phase === null) await stored('forget', run.signal, () => this.steps.forgetRetryable(feature.id, row.subjectKey));
 
-    for (const [index, step] of feature.steps.entries()) {
-      if (index > 0) {
-        await this.checks.verify(row, feature);
-        if (!(await this.ports.settings.get(feature.id)).enabled) throw new AiJobPause('off');
-      }
-      try {
-        await this.runStep(run, step);
-      } catch (error) {
-        throw error instanceof AiStepError ? error : new AiStepError(step.id, error);
-      }
-    }
+    const ended = await this.runSteps(run, feature);
+    if (ended) return ended;
     return { kind: 'completed', artifact: await this.assemble(run), timings: run.timings };
+  }
+
+  /**
+   * Starts each step once the steps it waits for have finished, and returns when none is running.
+   * The first step to end the run halts the others: they start no further unit, and the units in
+   * flight finish and are saved. Every end is collected, and the run ends as one of them by a fixed
+   * precedence; null when every step finished.
+   */
+  private async runSteps(run: JobRun, feature: AiFeature): Promise<AiRunOutcome | null> {
+    const gates = stepGates(feature.steps, this.stepOrder);
+    const started = new Set<string>();
+    const done = new Set<string>();
+    const running = new Map<string, Promise<void>>();
+    const ends: StepEnd[] = [];
+    const end = (index: number, error: unknown) => {
+      ends.push({ index, error });
+      run.halt();
+    };
+    const ready = () =>
+      run.stopping ? [] : feature.steps.filter((step) => !started.has(step.id) && gates.get(step.id)!.every((id) => done.has(id)));
+    for (;;) {
+      const first = ready()[0];
+      if (first && (started.size === 0 || (await this.mayGoOn(run, feature, (error) => end(feature.steps.indexOf(first), error))))) {
+        // Read again: a step that finished during the check may have made more steps ready.
+        for (const step of ready()) {
+          const index = feature.steps.indexOf(step);
+          started.add(step.id);
+          const settled = this.runStep(run, step, index)
+            .then(() => run.finishStep(step.id))
+            .then(
+              () => void done.add(step.id),
+              (error: unknown) => {
+                if (!(error instanceof AiStepHalted)) end(index, error instanceof AiStepError ? error : new AiStepError(step.id, error));
+              },
+            )
+            .finally(() => running.delete(step.id));
+          running.set(step.id, settled);
+        }
+      }
+      if (running.size === 0) break;
+      await Promise.race(running.values());
+    }
+    if (ends.length > 0) {
+      const progressed = (at: StepEnd) => (at.error instanceof AiStepError ? run.finished.anyOf(stepPath(gates, at.error.step)) : run.finished.any);
+      return endOf(ends, run.signal, run.row.stalledRuns, progressed);
+    }
+    run.throwIfStopped();
+    return null;
+  }
+
+  /** The checks between steps: the requester and the subject still stand, and the feature is still on. */
+  private async mayGoOn(run: JobRun, feature: AiFeature, fail: (error: unknown) => void): Promise<boolean> {
+    try {
+      await this.checks.verify(run.row, feature);
+      if (!(await this.ports.settings.get(feature.id)).enabled) throw new AiJobPause('off');
+      return true;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
   }
 
   /** The switch, the slots' models (recorded the first time, kept after), their health and the budget. */
@@ -147,8 +262,18 @@ export class AiJobRunner {
     return models;
   }
 
-  private async runStep(run: JobRun, step: AiStep): Promise<void> {
-    const context = run.context();
+  /** Joins the lanes before anything is awaited, so every step of a round is known to them before one asks for a lane. */
+  private async runStep(run: JobRun, step: AiStep, index: number): Promise<void> {
+    run.lanes.enter(step.id, index, step.sequential === true);
+    try {
+      await this.runUnits(run, step);
+    } finally {
+      run.lanes.leave(step.id);
+    }
+  }
+
+  private async runUnits(run: JobRun, step: AiStep): Promise<void> {
+    const context = run.context(step);
     const units = step.units(context);
     validateUnits(step, units);
     const upstream = upstreamDigest(step.dependsOn.map((id) => ({ id, data: { results: run.results(id), skipped: run.skipped(id) } })));
@@ -162,7 +287,7 @@ export class AiJobRunner {
         model,
         generation: run.row.generation,
         upstream,
-        own: step.fingerprint(run.context(), unit),
+        own: step.fingerprint(context, unit),
       });
     const progress = run.progress(step.id, units.length);
     await progress.start();
@@ -170,40 +295,66 @@ export class AiJobRunner {
     let reused = 0;
     let ran = 0;
     let lanes = 1;
+    const allowed = step.optional ? Infinity : allowedMissing(units.length);
 
-    if (step.sequential) {
-      for (const unit of units) {
-        run.throwIfStopped();
-        const print = fingerprint(unit);
-        const hit = (await this.steps.lookup(scope, [{ unit: unit.id, fingerprint: print }], run.row.id)).get(unit.id);
-        if (hit) {
-          run.apply(step.id, unit.id, hit);
-          reused++;
-        } else {
-          await this.runUnit(run, step, unit, print, scope, model);
-          ran++;
-        }
-        await progress.advance();
-      }
-    } else {
-      const entries = units.map((unit) => ({ unit, fingerprint: fingerprint(unit) }));
-      const hits = await this.steps.lookup(
-        scope,
-        entries.map((entry) => ({ unit: entry.unit.id, fingerprint: entry.fingerprint })),
-        run.row.id,
-      );
-      for (const [unitId, hit] of hits) run.apply(step.id, unitId, hit);
-      reused = hits.size;
-      await progress.advance(hits.size);
-      const misses = entries.filter((entry) => !hits.has(entry.unit.id));
-      lanes = Math.max(1, Math.min(AI_JOBS_UNIT_CONCURRENCY, misses.length));
-      await runPool(misses, AI_JOBS_UNIT_CONCURRENCY, run.signal, async (entry) => {
-        await this.runUnit(run, step, entry.unit, entry.fingerprint, scope, model);
-        ran++;
-        await progress.advance();
+    const lane = () => run.lanes.acquire(step.id);
+    // A unit that ends the step halts the run at once, not after the step's other units in flight have drained.
+    const runUnit = (unit: AiUnit, print: string) =>
+      this.runUnit(run, step, unit, print, scope, model, allowed).catch((error: unknown) => {
+        run.halt();
+        throw error;
       });
+    try {
+      if (step.sequential) {
+        for (const unit of units) {
+          run.throwIfStopped();
+          if (run.halted) break;
+          const print = fingerprint(unit);
+          const hit = (await stored('lookup', run.signal, () => this.steps.lookup(scope, [{ unit: unit.id, fingerprint: print }], run.row.id))).get(
+            unit.id,
+          );
+          if (hit) {
+            run.apply(step.id, unit.id, hit);
+            reused++;
+          } else {
+            const release = await lane();
+            try {
+              if (run.stopping) break;
+              await runUnit(unit, print);
+              ran++;
+            } finally {
+              release();
+            }
+          }
+          await progress.advance();
+        }
+      } else {
+        const entries = units.map((unit) => ({ unit, fingerprint: fingerprint(unit) }));
+        const lookups = entries.map((entry) => ({ unit: entry.unit.id, fingerprint: entry.fingerprint }));
+        const hits = await stored('lookup', run.signal, () => this.steps.lookup(scope, lookups, run.row.id));
+        for (const [unitId, hit] of hits) run.apply(step.id, unitId, hit);
+        reused = hits.size;
+        await progress.advance(hits.size);
+        const misses = entries.filter((entry) => !hits.has(entry.unit.id));
+        lanes = Math.max(1, Math.min(AI_JOBS_UNIT_CONCURRENCY, misses.length));
+        await runPool(
+          misses,
+          AI_JOBS_UNIT_CONCURRENCY,
+          () => run.stopping,
+          lane,
+          async (entry) => {
+            await runUnit(entry.unit, entry.fingerprint);
+            ran++;
+            await progress.advance();
+          },
+        );
+      }
+    } catch (error) {
+      run.halt();
+      throw error;
     }
     run.throwIfStopped();
+    if (run.halted && run.results(step.id).size + run.skipped(step.id).size < units.length) throw new AiStepHalted();
     const durationMs = Date.now() - startedAt;
 
     const finished = run.results(step.id).size;
@@ -216,7 +367,7 @@ export class AiJobRunner {
       skipped: run.skipped(step.id).size,
       coverage: Math.round(coverage * 1000) / 1000,
     });
-    if (!step.optional && coverage < AI_JOBS_MIN_COVERAGE) {
+    if (units.length - finished > allowed) {
       throw new AiStepError(step.id, new AiJobFailure('low-coverage', `Step ${step.id} finished ${finished} of ${units.length} units`));
     }
     const use = step.slot ? run.models[step.slot] : undefined;
@@ -235,10 +386,19 @@ export class AiJobRunner {
     }
   }
 
-  private async runUnit(run: JobRun, step: AiStep, unit: AiUnit, fingerprint: string, scope: CacheScope, model: string | null): Promise<void> {
+  /** `allowed`: how many units the step may miss, which bounds how many a provider may refuse as bad requests. */
+  private async runUnit(
+    run: JobRun,
+    step: AiStep,
+    unit: AiUnit,
+    fingerprint: string,
+    scope: CacheScope,
+    model: string | null,
+    allowed: number,
+  ): Promise<void> {
     const usage: UnitUsage = { tokens: 0, costMicros: null, model, sent: false };
     const context: AiStepContext = {
-      ...run.context(),
+      ...run.context(step),
       step: step.id,
       model,
       complete: (request) => this.request(run, step, request, usage),
@@ -247,12 +407,19 @@ export class AiJobRunner {
     try {
       value = { outcome: 'ok', result: await step.run(context, unit) };
     } catch (error) {
-      const reason = skipReasonOf(error);
-      if (!reason || run.signal.aborted) throw error;
-      value = { outcome: 'skipped', reason };
-      await this.activity.record(run.row.id, 'warn', step.id, 'unit_skipped', { unit: unit.id, reason });
+      const skip = skipOf(error);
+      if (!skip || run.signal.aborted) throw error;
+      // One unit the provider will not take is left out; more of them than the step may miss is the job's own fault.
+      if (skip.code === 'bad-request' && run.countBadRequest(step.id) > allowed) throw error;
+      value = { outcome: 'skipped', reason: skip.reason, ...(skip.transient ? { retry: true as const } : {}) };
+      const providerMessage = aiProviderMessage(error);
+      await this.activity.record(run.row.id, 'warn', step.id, 'unit_skipped', {
+        unit: unit.id,
+        reason: skip.code,
+        ...(providerMessage ? { providerMessage } : {}),
+      });
     }
-    await this.steps.save(scope, {
+    const saved = {
       unit: unit.id,
       fingerprint,
       generation: run.row.generation,
@@ -261,9 +428,10 @@ export class AiJobRunner {
       tokens: usage.tokens,
       costMicros: usage.costMicros,
       jobId: run.row.id,
-    });
+    };
+    await stored('save', run.signal, () => this.steps.save(scope, saved));
     run.apply(step.id, unit.id, value);
-    if (step.slot) await run.finished.add();
+    if (step.slot && value.outcome === 'ok') run.finished.add(step.id);
   }
 
   private async request(run: JobRun, step: AiStep, request: AiStepRequest, usage: UnitUsage): Promise<AiResult> {
@@ -317,7 +485,7 @@ export class AiJobRunner {
     usage.tokens += tokens;
     if (costMicros != null) usage.costMicros = (usage.costMicros ?? 0) + costMicros;
     run.spend(costMicros);
-    await this.jobs.addUsage(run.row.id, tokens, costMicros);
+    await stored('usage', run.signal, () => this.jobs.addUsage(run.row.id, tokens, costMicros));
   }
 
   private async assemble(run: JobRun): Promise<AiArtifactValues> {
@@ -339,24 +507,39 @@ export class AiJobRunner {
   }
 }
 
-/** The units of model steps a run finishes itself, answered or left out, rather than reuses from the cache. */
+/** The units of model steps a run answers itself, rather than reuses from the cache or leaves out, by step. */
 class FinishedUnits {
-  private count = 0;
+  private readonly steps = new Set<string>();
 
   constructor(
     private readonly row: AiJobRow,
     private readonly owner: string,
     private readonly jobs: AiJobRepository,
+    private readonly signal: AbortSignal,
   ) {}
 
   get any(): boolean {
-    return this.count > 0;
+    return this.steps.size > 0;
   }
 
-  /** The first one shows the job is moving again, so its stalled-run count starts over. */
-  async add(): Promise<void> {
-    this.count++;
-    if (this.count === 1 && this.row.stalledRuns > 0) await this.jobs.clearStalledRuns(this.row.id, this.owner);
+  anyOf(steps: readonly string[]): boolean {
+    return steps.some((step) => this.steps.has(step));
+  }
+
+  add(step: string): void {
+    this.steps.add(step);
+  }
+
+  /**
+   * A run that answered a unit and did not end stalled shows the job is moving again, so its
+   * stalled-run count starts over. Decided once the run has ended: a step can stall beside others
+   * that still answer.
+   */
+  async close(outcome: AiRunOutcome): Promise<void> {
+    const moving = outcome.kind === 'outside-hours' || (outcome.kind === 'paused' && !outcome.stalled);
+    if (!moving || !this.any || this.row.stalledRuns === 0) return;
+    // A count left standing only brings the give-up one run nearer, so a failed write does not change the outcome.
+    await stored('state', this.signal, () => this.jobs.clearStalledRuns(this.row.id, this.owner)).catch(() => undefined);
   }
 }
 
@@ -366,7 +549,15 @@ class JobRun {
   readonly timings: AiStepTiming[] = [];
   private readonly ok = new Map<string, Map<string, unknown>>();
   private readonly left = new Map<string, Map<string, AiJobSkipReason>>();
+  private readonly badRequests = new Map<string, number>();
+  private readonly counts = new Map<string, { done: number; total: number }>();
+  private readonly finishedSteps = new Set<string>();
+  private readonly gates: Map<string, string[]> | null;
+  private writing: Promise<void> = Promise.resolve();
   private lastStateCheck = 0;
+  readonly lanes = new AiUnitLanes(AI_JOBS_UNIT_CONCURRENCY, AI_JOBS_FANOUT_LANES_BESIDE_CHAIN);
+  /** Another step ended the run: no step starts and no further unit does, while the units in flight finish. */
+  halted = false;
   /** The feature's allowed hours as last read. */
   hours: { readAt: number; value: AiDailyHours | null } | null = null;
   costMicros: number | null;
@@ -380,15 +571,37 @@ class JobRun {
     private readonly controller: AbortController,
     private readonly jobs: AiJobRepository,
     readonly finished: FinishedUnits,
+    order: AiStepOrder,
   ) {
     this.costMicros = row.costMicros;
+    this.gates = order === 'dependency' ? stepGates(feature.steps, order) : null;
+    this.signal.addEventListener('abort', () => this.lanes.stop(), { once: true });
+  }
+
+  halt(): void {
+    this.halted = true;
+    this.lanes.stop();
+  }
+
+  get stopping(): boolean {
+    return this.halted || this.signal.aborted;
   }
 
   get signal(): AbortSignal {
     return this.controller.signal;
   }
 
-  context(): AiRunContext {
+  /**
+   * What a step, or the assembly when none is given, can read. Steps started by dependency run
+   * beside steps they do not wait for, so a step is refused the results of one it does not wait
+   * for instead of reading whatever that step has finished so far.
+   */
+  context(step?: AiStep): AiRunContext {
+    const open = step && this.gates ? new Set([step.id, ...(this.gates.get(step.id) ?? [])]) : null;
+    const reads = (stepId: string) => {
+      if (open && !open.has(stepId)) throw new AiJobFailure('error', `Step ${step!.id} reads step ${stepId}, which it does not depend on`);
+      return stepId;
+    };
     const info: AiJobInfo = {
       id: this.row.id,
       feature: this.row.feature,
@@ -401,8 +614,8 @@ class JobRun {
     return {
       job: info,
       subject: this.subject,
-      results: (stepId) => this.results(stepId),
-      skipped: (stepId) => this.skipped(stepId),
+      results: (stepId) => this.results(reads(stepId)),
+      skipped: (stepId) => this.skipped(reads(stepId)),
       signal: this.signal,
     };
   }
@@ -423,6 +636,13 @@ class JobRun {
       if (!this.left.has(stepId)) this.left.set(stepId, new Map());
       this.left.get(stepId)!.set(unitId, value.reason);
     }
+  }
+
+  /** How many units of the step the provider has refused as bad requests in this run, this one included. */
+  countBadRequest(stepId: string): number {
+    const count = (this.badRequests.get(stepId) ?? 0) + 1;
+    this.badRequests.set(stepId, count);
+    return count;
   }
 
   spend(costMicros: number | null): void {
@@ -447,46 +667,92 @@ class JobRun {
     const now = Date.now();
     if (now - this.lastStateCheck < AI_JOBS_STATE_CHECK_MS) return;
     this.lastStateCheck = now;
-    if (!(await this.jobs.isRunningFor(this.row.id, this.owner))) {
+    if (!(await stored('state', this.signal, () => this.jobs.isRunningFor(this.row.id, this.owner)))) {
       this.controller.abort();
       throw new AiRunStopped();
     }
   }
 
+  /**
+   * The job shows one step at a time: the first in declared order that has not finished, with that
+   * step's own counts. A step running beside it counts in memory and is shown once every step
+   * before it has finished, so the phase only moves forward and its counts only up.
+   */
   progress(step: string, total: number) {
-    let done = 0;
+    const counts = { done: 0, total };
+    this.counts.set(step, counts);
     let savedAt = 0;
     const save = async (force: boolean) => {
+      if (this.shown() !== step) return;
       const now = Date.now();
       if (!force && now - savedAt < PROGRESS_EVERY_MS) return;
       savedAt = now;
-      await this.jobs.setProgress(this.row.id, this.owner, { phase: step, done, total });
+      await this.saveProgress();
     };
     return {
       start: () => save(true),
       advance: async (by = 1) => {
-        done += by;
+        counts.done += by;
         await save(false);
       },
       finish: () => save(true),
     };
   }
+
+  /**
+   * Moves the shown step on, and shows the next one at once when it is already under way. When
+   * the steps after this one all finished beside it, the job is left showing the last of them.
+   */
+  async finishStep(step: string): Promise<void> {
+    this.finishedSteps.add(step);
+    const next = this.shown();
+    const last = this.feature.steps[this.feature.steps.length - 1]!.id;
+    if (next === undefined ? last !== step : this.counts.has(next)) await this.saveProgress();
+  }
+
+  private shown(): string | undefined {
+    return this.feature.steps.find((step) => !this.finishedSteps.has(step.id))?.id;
+  }
+
+  /** One write at a time, each with the shown step's counts as they are when it goes out. */
+  private saveProgress(): Promise<void> {
+    const write = async () => {
+      const phase = this.shown() ?? this.feature.steps[this.feature.steps.length - 1]!.id;
+      const counts = this.counts.get(phase);
+      if (!counts) return;
+      await stored('progress', this.signal, () => this.jobs.setProgress(this.row.id, this.owner, { phase, done: counts.done, total: counts.total }));
+    };
+    const next = this.writing.then(write, write);
+    this.writing = next;
+    return next;
+  }
 }
 
 /**
- * Runs up to `limit` items at once. After the first failure no new item starts, and the ones in
- * flight finish, so what they cost is saved rather than thrown away.
+ * Runs up to `limit` items at once, each in a lane of the job. After the first failure, or once the
+ * run is stopping, no new item starts, and the ones in flight finish, so what they cost is saved
+ * rather than thrown away.
  */
-async function runPool<T>(items: readonly T[], limit: number, signal: AbortSignal, work: (item: T) => Promise<void>): Promise<void> {
+async function runPool<T>(
+  items: readonly T[],
+  limit: number,
+  stopping: () => boolean,
+  acquire: () => Promise<() => void>,
+  work: (item: T) => Promise<void>,
+): Promise<void> {
   let next = 0;
   const failures: unknown[] = [];
+  const idle = () => failures.length > 0 || stopping() || next >= items.length;
   const lane = async () => {
-    while (failures.length === 0 && !signal.aborted && next < items.length) {
-      const item = items[next++]!;
+    while (!idle()) {
+      const release = await acquire();
       try {
-        await work(item);
+        if (idle()) break;
+        await work(items[next++]!);
       } catch (error) {
         failures.push(error);
+      } finally {
+        release();
       }
     }
   };
@@ -504,14 +770,120 @@ function validateUnits(step: AiStep, units: readonly AiUnit[]): void {
   }
 }
 
-function skipReasonOf(error: unknown): AiJobSkipReason | null {
-  if (error instanceof AiUnitSkipped) return error.reason;
+/**
+ * How many of a step's units may be missing before it fails the job: the share below the minimum
+ * coverage, and never fewer than the fixed allowance once the step is large enough to have one.
+ */
+export function allowedMissing(units: number): number {
+  const byShare = units - Math.ceil(units * AI_JOBS_MIN_COVERAGE - 1e-9);
+  return Math.max(byShare, units >= AI_JOBS_MISSING_ALLOWANCE_MIN_UNITS ? AI_JOBS_MISSING_ALLOWANCE : 0);
+}
+
+/** Why a unit is left out, as the log names it, and whether another run may get an answer for it. */
+interface UnitSkip {
+  reason: AiJobSkipReason;
+  code: AiJobSkipReason | 'bad-request';
+  transient: boolean;
+}
+
+/**
+ * A step that leaves a unit out itself has decided another try would not help, except for a reply
+ * it could not read, which varies from one try to the next. A client error that reaches the runner
+ * is one request's failure (a timeout reads as `too-long`), so a job that starts afresh asks again.
+ */
+function skipOf(error: unknown): UnitSkip | null {
+  if (error instanceof AiUnitSkipped) return { reason: error.reason, code: error.reason, transient: error.reason === 'invalid-json' };
   const code = aiErrorCode(error);
-  return code === 'invalid-json' || code === 'too-long' ? code : null;
+  if (code === 'invalid-json' || code === 'too-long') return { reason: code, code, transient: true };
+  if (code === 'bad-request') return { reason: 'refused', code, transient: true };
+  return null;
+}
+
+/** Runs a database read or write, again after each wait when it throws, so a dropped connection does not fail the job. */
+async function stored<T>(action: StorageAction, signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await work();
+    } catch (error) {
+      const wait = AI_JOBS_STORAGE_RETRY_DELAYS_MS[attempt];
+      if (wait === undefined || signal.aborted) throw new AiStorageError(action, attempt + 1, error);
+      await sleep(wait, signal);
+    }
+  }
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+/** The driver's or the system's error code (`ECONNRESET`, `57014`), wherever the query builder wrapped it. */
+function storageErrorCode(error: unknown): string | null {
+  for (let at: unknown = error, depth = 0; at instanceof Error && depth < 4; at = at.cause, depth++) {
+    const code = (at as { code?: unknown }).code;
+    if (typeof code === 'string' && /^[A-Za-z0-9_]{1,24}$/.test(code)) return code;
+  }
+  return null;
 }
 
 function modelSummary(models: AiJobModels): Record<string, string | number | null> {
   return Object.fromEntries(Object.entries(models).map(([slot, value]) => [slot, value?.model ?? null]));
+}
+
+/** Pauses in the order one outranks another when several steps end a run together. */
+const PAUSE_PRECEDENCE: readonly AiJobPauseReason[] = [
+  'off',
+  'over-estimate',
+  'budget',
+  'slot-empty',
+  'user',
+  'provider-auth',
+  'model-missing',
+  'quota',
+  'provider-down',
+];
+
+/**
+ * Steps running side by side can end a run in more than one way, and which came first is a matter
+ * of timing, so the run ends as the one that ranks first. A stop: the job is no longer this run's
+ * to record. Then a failure: it is final and a resumed run would meet it again, since the units
+ * behind it are cached. Then a pause, the causes that hold the whole job (the switch, the spending
+ * cap, the budget, an empty slot) before the provider's, a used-up quota before an outage because
+ * it waits longer. Last the allowed hours, which only put the job back in the queue. Between two
+ * of a rank, the earlier declared step. An outage ranks as the pause it is even on the run that
+ * would give up on it, so giving up never overrides another step's reason to wait.
+ */
+function endRank(outcome: AiRunOutcome): number {
+  if (outcome.kind === 'stopped') return 0;
+  if (outcome.kind === 'failed') return 1;
+  if (outcome.kind === 'paused') {
+    const at = PAUSE_PRECEDENCE.indexOf(outcome.reason);
+    return 2 + (at < 0 ? AI_JOB_PAUSE_REASONS.length : at);
+  }
+  return 3 + AI_JOB_PAUSE_REASONS.length;
+}
+
+/**
+ * The one outcome of a run its steps ended. The run is stalled when no step whose own request met
+ * the outage answered a unit in this run, itself or a step it waited for: steps that only ran
+ * beside it do not count, or a step that fails every time would never be given up on while they
+ * still have units to answer.
+ */
+function endOf(ends: readonly StepEnd[], signal: AbortSignal, stalledRuns: number, progressed: (end: StepEnd) => boolean): AiRunOutcome {
+  const ranked = ends.map((end) => ({ end, rank: endRank(outcomeOf(end.error, signal, { finishedAny: true, stalledRuns })) }));
+  ranked.sort((a, b) => a.rank - b.rank || a.end.index - b.end.index);
+  const outages = ends.filter((end) => {
+    const alone = outcomeOf(end.error, signal, { finishedAny: false, stalledRuns: 0 });
+    return alone.kind === 'paused' && alone.stalled === true;
+  });
+  return outcomeOf(ranked[0]!.end.error, signal, { finishedAny: outages.some(progressed), stalledRuns });
 }
 
 /**
@@ -546,5 +918,6 @@ function outcomeOf(error: unknown, signal: AbortSignal, progress: { finishedAny:
     detail: cause instanceof Error ? cause.message : String(cause),
     step,
     ...(providerMessage ? { providerMessage } : {}),
+    ...(cause instanceof AiStorageError ? { safeDetail: cause.summary } : {}),
   };
 }

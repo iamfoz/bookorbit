@@ -67,6 +67,12 @@ export const STORY_GUIDE_STEP_COSTS: Record<string, StepCost> = {
  */
 export type StoryGuideStepRates = Partial<Record<string, number | null>>;
 
+/** A step of the pipeline and the steps that finish before it starts, in the pipeline's order. */
+export interface StoryGuidePlanStep {
+  id: string;
+  after: readonly string[];
+}
+
 export interface StoryGuideEstimateInput {
   /** The story sections, with the words the key job counted in each. */
   sections: readonly { words: number }[];
@@ -76,6 +82,8 @@ export interface StoryGuideEstimateInput {
   steps: readonly string[];
   prices: Partial<Record<AiSlot, AiModelPrices | null>>;
   rates: StoryGuideStepRates;
+  /** How the runner starts the steps. Without it they are timed one after another. */
+  plan?: readonly StoryGuidePlanStep[];
 }
 
 export interface StoryGuideProgressInput {
@@ -90,6 +98,8 @@ export interface StoryGuideProgressInput {
   phase: string | null;
   done: number;
   total: number;
+  /** How the runner starts the steps. Without it they are timed one after another. */
+  plan?: readonly StoryGuidePlanStep[];
 }
 
 /** Passages the `text` step cuts: each section ends a passage, and a passage holds about 9,000 characters. */
@@ -122,6 +132,21 @@ function stepMs(shape: StepCost, units: number, rate: number): number {
   return (units * rate) / lanes;
 }
 
+/**
+ * How long the steps take together: steps that wait for one another add up, and steps that run side
+ * by side take as long as the slowest of them. A learned speed already holds what a step waited for
+ * the steps beside it.
+ */
+function wallMs(times: ReadonlyMap<string, number>, plan: readonly StoryGuidePlanStep[] | undefined): number {
+  if (!plan) return [...times.values()].reduce((total, ms) => total + ms, 0);
+  const ends = new Map<string, number>();
+  for (const step of plan) {
+    const start = Math.max(0, ...step.after.map((id) => ends.get(id) ?? 0));
+    ends.set(step.id, start + (times.get(step.id) ?? 0));
+  }
+  return Math.max(0, ...ends.values());
+}
+
 function toMinutes(ms: number): number {
   return Math.max(1, Math.ceil(ms / 60_000));
 }
@@ -133,7 +158,8 @@ export function estimateStoryGuide(input: StoryGuideEstimateInput): AiJobEstimat
   const calls = unitCounts(input.sections, input.language);
 
   let cost: number | null = 0;
-  let ms: number | null = 0;
+  let timed = true;
+  const times = new Map<string, number>();
   let modelSteps = 0;
   for (const step of input.steps) {
     const shape = STORY_GUIDE_STEP_COSTS[step];
@@ -141,8 +167,8 @@ export function estimateStoryGuide(input: StoryGuideEstimateInput): AiJobEstimat
     modelSteps++;
     const count = calls[shape.unit];
     const rate = input.rates[step];
-    if (rate == null) ms = null;
-    else if (ms !== null) ms += stepMs(shape, count, rate);
+    if (rate == null) timed = false;
+    else times.set(step, stepMs(shape, count, rate));
     const prices = input.prices[shape.slot];
     if (!prices) cost = null;
     else if (cost !== null) {
@@ -150,28 +176,54 @@ export function estimateStoryGuide(input: StoryGuideEstimateInput): AiJobEstimat
       cost += (tokensIn * prices.input + shape.callOut * count * prices.output) / 1_000_000;
     }
   }
-  const minutes = modelSteps === 0 ? 0 : ms === null ? null : toMinutes(ms);
+  const minutes = modelSteps === 0 ? 0 : timed ? toMinutes(wallMs(times, input.plan)) : null;
   return { words, minutes, cost: cost === null ? null : Math.round(cost * 10_000) / 10_000 };
 }
 
 /**
- * Minutes a running build has left: the units the current step still has, then every later step
- * in full. Null while a step still to run has no learned speed.
+ * Minutes a running build has left. The steps are laid on the plan's clock at their full length,
+ * and the build is placed where the shown step's finished units put it, and no earlier than the
+ * end of any step that has finished. What is left is the time to the last step's end, and never
+ * less than the shown step's own remaining units. The shown step is the first that has not
+ * finished, so a step under way beside it has run for as long as the shown one. Null while a step
+ * still to run has no learned speed.
  */
 export function storyGuideMinutesLeft(input: StoryGuideProgressInput): number | null {
   const calls = unitCounts(input.sections, input.language);
   const runs = new Set(input.steps);
   const current = input.phase === null ? -1 : input.order.indexOf(input.phase);
-  let ms = 0;
+  const times = new Map<string, number>();
+  let elapsed = 0;
+  let remaining = 0;
   for (const [index, step] of input.order.entries()) {
-    if (index < current || (index > current && !runs.has(step))) continue;
     const shape = STORY_GUIDE_STEP_COSTS[step];
-    if (!shape) continue;
-    const units = index === current ? Math.max(0, input.total - input.done) : calls[shape.unit];
-    if (units === 0) continue;
+    if (!shape || (index !== current && !runs.has(step))) continue;
     const rate = input.rates[step];
-    if (rate == null) return null;
-    ms += stepMs(shape, units, rate);
+    const units = index === current ? input.total : calls[shape.unit];
+    const left = index === current ? Math.max(0, input.total - input.done) : units;
+    if (rate == null) {
+      if (index >= current && left > 0) return null;
+      continue;
+    }
+    const whole = stepMs(shape, units, rate);
+    times.set(step, whole);
+    if (index === current) {
+      remaining = stepMs(shape, left, rate);
+      elapsed = whole - remaining;
+    }
   }
-  return toMinutes(ms);
+  const plan = input.plan ?? input.order.map((id, index) => ({ id, after: input.order.slice(Math.max(0, index - 1), index) }));
+  const ends = new Map<string, number>();
+  let now = 0;
+  let last = 0;
+  for (const step of plan) {
+    const start = Math.max(0, ...step.after.map((id) => ends.get(id) ?? 0));
+    const end = start + (times.get(step.id) ?? 0);
+    ends.set(step.id, end);
+    const index = input.order.indexOf(step.id);
+    if (index < current) now = Math.max(now, end);
+    else last = Math.max(last, end);
+    if (index === current) now = Math.max(now, start + elapsed);
+  }
+  return toMinutes(Math.max(remaining, last - now));
 }

@@ -114,7 +114,11 @@ export class AiJobWorker implements OnApplicationShutdown {
     const controller = new AbortController();
     const done = this.process(row, owner, controller)
       .catch((error: unknown) => this.logUnhandled(row, error))
-      .finally(() => this.running.delete(row.id));
+      .finally(() => {
+        if (this.running.get(row.id)?.owner === owner) this.running.delete(row.id);
+      });
+    // An earlier run of this job still winding down has lost it to this claim.
+    this.running.get(row.id)?.controller.abort();
     this.running.set(row.id, { owner, controller, done });
   }
 
@@ -179,7 +183,7 @@ export class AiJobWorker implements OnApplicationShutdown {
         // provider's own words carry neither, and its secrets were removed before they got here.
         await this.activity.record(row.id, 'error', outcome.step, 'failed', {
           reason: outcome.reason,
-          ...(outcome.reason === 'error' ? {} : { detail: outcome.detail }),
+          ...(outcome.reason === 'error' ? (outcome.safeDetail ? { detail: outcome.safeDetail } : {}) : { detail: outcome.detail }),
           ...(outcome.providerMessage ? { providerMessage: outcome.providerMessage } : {}),
         });
         if (outcome.reason === 'error') {
@@ -191,8 +195,13 @@ export class AiJobWorker implements OnApplicationShutdown {
         await this.notifier.notify(failed, 'failed');
         return;
       }
-      case 'stopped':
+      case 'stopped': {
+        // Only a shutdown leaves a stopped run's job still this owner's; it goes back for the next boot to claim at once.
+        if (!this.stopped) return;
+        const released = await this.jobs.release(row.id, owner);
+        if (released) await this.activity.record(row.id, 'info', null, 'released', { attempt: released.attempts });
         return;
+      }
     }
   }
 

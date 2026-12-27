@@ -33,6 +33,7 @@ function makeWorker(
     complete: vi.fn((id: string) => Promise.resolve({ id, status: 'completed' } as AiJobRow)),
     pause: vi.fn((id: string) => Promise.resolve({ id, status: 'paused' } as AiJobRow)),
     requeue: vi.fn((id: string) => Promise.resolve({ id, status: 'queued' } as AiJobRow)),
+    release: vi.fn((id: string) => Promise.resolve({ id, status: 'queued', attempts: 0 } as AiJobRow | null)),
     fail: vi.fn((id: string, _owner: string, reason: string) => Promise.resolve({ id, status: 'failed', reason } as AiJobRow)),
   };
   const runner = {
@@ -323,6 +324,52 @@ describe('AiJobWorker', () => {
     expect(w.jobs.complete).not.toHaveBeenCalled();
     expect(w.jobs.pause).not.toHaveBeenCalled();
     expect(w.jobs.fail).not.toHaveBeenCalled();
+    expect(w.jobs.release).not.toHaveBeenCalled();
+  });
+
+  it('writes what the database did into the job log when a write kept failing', async () => {
+    const w = makeWorker({
+      kind: 'failed',
+      reason: 'error',
+      detail: 'Failed query: insert into "ai_job_steps" values ($1)',
+      step: 'names',
+      safeDetail: 'The database failed 4 times in a row while saving a finished unit (ECONNRESET)',
+    });
+    const row = w.h.job();
+    w.queue.push(row);
+    await w.worker.tick();
+    await w.worker.idle();
+    expect(w.activity.record).toHaveBeenCalledWith(row.id, 'error', 'names', 'failed', {
+      reason: 'error',
+      detail: 'The database failed 4 times in a row while saving a finished unit (ECONNRESET)',
+    });
+  });
+
+  it('keeps the newer run of a job stoppable when an older run of it ends later', async () => {
+    const ends: (() => void)[] = [];
+    const signals: AbortSignal[] = [];
+    const w = makeWorker((signal) => {
+      signals.push(signal);
+      return new Promise((resolve) => ends.push(() => resolve({ kind: 'stopped' })));
+    });
+    const row = w.h.job();
+    w.queue.push(row);
+    await w.worker.tick();
+    w.queue.push(row);
+    await w.worker.tick();
+    expect(signals).toHaveLength(2);
+    expect(signals[0]!.aborted).toBe(true);
+
+    ends[0]!();
+    await vi.waitFor(() => expect(w.jobs.claimNext).toHaveBeenCalledTimes(4));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.worker.runningJobIds).toEqual([row.id]);
+
+    w.worker.stop(row.id);
+    expect(signals[1]!.aborted).toBe(true);
+    ends[1]!();
+    await w.worker.idle();
+    expect(w.worker.runningJobIds).toEqual([]);
   });
 
   it('stops a run on request', async () => {
@@ -395,5 +442,27 @@ describe('AiJobWorker', () => {
     w.queue.push(w.h.job());
     await w.worker.tick();
     expect(w.jobs.claimNext).toHaveBeenCalledTimes(2);
+  });
+
+  it('hands the jobs it was running back to the queue on shutdown, under the owner that claimed them', async () => {
+    const w = makeWorker(untilAborted);
+    const row = w.h.job();
+    w.queue.push(row);
+    await w.worker.tick();
+    await w.worker.onApplicationShutdown();
+    expect(w.jobs.release).toHaveBeenCalledExactlyOnceWith(row.id, w.jobs.claimNext.mock.calls[0]![1]);
+    expect(w.activity.record).toHaveBeenCalledWith(row.id, 'info', null, 'released', { attempt: 0 });
+    expect(w.jobs.fail).not.toHaveBeenCalled();
+    expect(w.notifier.notify).not.toHaveBeenCalled();
+  });
+
+  it('logs no release for a job that left this owner before the shutdown', async () => {
+    const w = makeWorker(untilAborted);
+    w.jobs.release.mockResolvedValueOnce(null);
+    const row = w.h.job();
+    w.queue.push(row);
+    await w.worker.tick();
+    await w.worker.onApplicationShutdown();
+    expect(w.activity.record).not.toHaveBeenCalledWith(row.id, 'info', null, 'released', expect.anything());
   });
 });

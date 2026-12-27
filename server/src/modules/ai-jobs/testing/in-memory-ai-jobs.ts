@@ -3,6 +3,7 @@ import { EMPTY_CONTENT_FILTER_RULES, type Permission } from '@bookorbit/types';
 
 import type { RequestUser } from '../../../common/types/request-user';
 import type { AiJobRow } from '../../../db/schema';
+import type { AiFeature } from '../ai-feature';
 import type { UserService } from '../../user/user.service';
 import { AiFeatureRegistry } from '../ai-feature.registry';
 import type { AiJobActivityService } from '../ai-job-activity.service';
@@ -10,15 +11,24 @@ import { AiJobChecks } from '../ai-job-checks.service';
 import type { AiJobRepository } from '../ai-job.repository';
 import { AiJobRunner } from '../ai-job-runner.service';
 import type { AiJobStepRepository, CachedUnit } from '../ai-job-step.repository';
-import { createFakeAiFeature, createFakeFeatureState, createFakePorts, fakeRef, fakeSubject } from './fake-ai-feature';
+import {
+  createFakeAiFeature,
+  createFakeFeatureState,
+  createFakePorts,
+  fakeRef,
+  fakeSubject,
+  type FakeFeatureState,
+  type FakeSubject,
+} from './fake-ai-feature';
 
 /**
  * The runner with in-memory stand-ins for its repositories, for unit tests of its decisions. The
- * repositories' SQL is covered against PostgreSQL by the ai-jobs e2e suite.
+ * repositories' SQL is covered against PostgreSQL by the ai-jobs e2e suite. `build` makes the
+ * feature it runs; by default the three-step fake.
  */
-export function createRunnerHarness() {
+export function createRunnerHarness(build: (state: FakeFeatureState) => AiFeature<FakeSubject, unknown> = createFakeAiFeature) {
   const featureState = createFakeFeatureState();
-  const feature = createFakeAiFeature(featureState);
+  const feature = build(featureState);
   const { ports, state: portsState, client } = createFakePorts();
   const registry = new AiFeatureRegistry();
   registry.register(feature);
@@ -39,8 +49,14 @@ export function createRunnerHarness() {
     },
     save: (scope: { subjectKey: string; step: string }, saved: { unit: string; fingerprint: string; generation: number; value: CachedUnit }) => {
       const key = cacheKey(scope.subjectKey, scope.step, saved.unit, saved.fingerprint);
-      if (!cache.has(key)) cache.set(key, { ...saved.value, generation: saved.generation });
+      if (cache.get(key)?.outcome !== 'ok') cache.set(key, { ...saved.value, generation: saved.generation });
       saves.push({ step: scope.step, unit: saved.unit, fingerprint: saved.fingerprint, value: saved.value });
+      return Promise.resolve();
+    },
+    forgetRetryable: (_feature: string, subjectKey: string) => {
+      for (const [key, value] of cache) {
+        if (key.startsWith(`${subjectKey}|`) && value.outcome === 'skipped' && (value.retry || value.reason === 'invalid-json')) cache.delete(key);
+      }
       return Promise.resolve();
     },
   } as unknown as AiJobStepRepository;
@@ -150,7 +166,26 @@ export function createRunnerHarness() {
     return await runner.run(row, 'owner', controller);
   }
 
-  return { feature, featureState, ports, portsState, client, registry, runner, people, users, cache, saves, jobState, events, user, job, run };
+  return {
+    feature,
+    featureState,
+    ports,
+    portsState,
+    client,
+    registry,
+    runner,
+    people,
+    users,
+    cache,
+    saves,
+    steps,
+    jobs,
+    jobState,
+    events,
+    user,
+    job,
+    run,
+  };
 }
 
 function cacheKey(subjectKey: string, step: string, unit: string, fingerprint: string): string {

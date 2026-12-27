@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, or, sql } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { AiJobSkipReason } from '@bookorbit/types';
 
@@ -9,7 +9,11 @@ import { aiArtifacts, aiJobs, aiJobSteps } from '../../db/schema';
 
 type Db = NodePgDatabase<typeof schema>;
 
-export type CachedUnit = { outcome: 'ok'; result: unknown } | { outcome: 'skipped'; reason: AiJobSkipReason };
+/** `retry`: left out for a cause another try can fix, so a job that starts afresh asks again. */
+export type CachedUnit = { outcome: 'ok'; result: unknown } | { outcome: 'skipped'; reason: AiJobSkipReason; retry?: true };
+
+/** How a skipped row says `retry`, in the column a skipped unit otherwise leaves empty. */
+const RETRY_MARK = { retry: true } as const;
 
 export interface CacheScope {
   feature: string;
@@ -81,7 +85,10 @@ export class AiJobStepRepository {
     return found;
   }
 
-  /** Two writers of one fingerprint read the same inputs, so whichever result landed first is kept. */
+  /**
+   * Two writers of one fingerprint read the same inputs, so whichever result landed first is kept,
+   * except that a unit once left out gives way to what a later try made of it.
+   */
   async save(scope: CacheScope, saved: SavedUnit): Promise<void> {
     await this.db
       .insert(aiJobSteps)
@@ -92,7 +99,7 @@ export class AiJobStepRepository {
         generation: saved.generation,
         outcome: saved.value.outcome,
         skipReason: saved.value.outcome === 'skipped' ? saved.value.reason : null,
-        result: saved.value.outcome === 'ok' ? (saved.value.result ?? null) : null,
+        result: saved.value.outcome === 'ok' ? (saved.value.result ?? null) : saved.value.retry ? RETRY_MARK : null,
         model: saved.model,
         tokens: saved.tokens,
         costMicros: saved.costMicros,
@@ -100,7 +107,16 @@ export class AiJobStepRepository {
       })
       .onConflictDoUpdate({
         target: [aiJobSteps.feature, aiJobSteps.subjectKey, aiJobSteps.step, aiJobSteps.unit, aiJobSteps.fingerprint],
-        set: { usedAt: new Date(), jobId: saved.jobId },
+        set: {
+          usedAt: new Date(),
+          jobId: saved.jobId,
+          skipReason: overSkipped('skip_reason'),
+          result: overSkipped('result'),
+          model: overSkipped('model'),
+          tokens: overSkipped('tokens'),
+          costMicros: overSkipped('cost_micros'),
+          outcome: overSkipped('outcome'),
+        },
       });
   }
 
@@ -128,8 +144,31 @@ export class AiJobStepRepository {
     return result.rowCount ?? 0;
   }
 
+  /**
+   * Drops a subject's units left out for a cause another try can fix. A reply that could not be read
+   * is always one, which covers rows saved before `retry` was recorded.
+   */
+  async forgetRetryable(feature: string, subjectKey: string): Promise<void> {
+    await this.db
+      .delete(aiJobSteps)
+      .where(
+        and(
+          eq(aiJobSteps.feature, feature),
+          eq(aiJobSteps.subjectKey, subjectKey),
+          eq(aiJobSteps.outcome, 'skipped'),
+          or(eq(aiJobSteps.skipReason, 'invalid-json'), sql`${aiJobSteps.result} ->> 'retry' = 'true'`),
+        ),
+      );
+  }
+
   /** Every cached unit of a subject, for a delete that asks for it. */
   async removeSubject(feature: string, subjectKey: string): Promise<void> {
     await this.db.delete(aiJobSteps).where(and(eq(aiJobSteps.feature, feature), eq(aiJobSteps.subjectKey, subjectKey)));
   }
+}
+
+/** The incoming value where the stored row is a unit left out, otherwise the stored one. */
+function overSkipped(column: 'outcome' | 'skip_reason' | 'result' | 'model' | 'tokens' | 'cost_micros') {
+  const name = sql.identifier(column);
+  return sql`case when ${aiJobSteps}.${sql.identifier('outcome')} = 'skipped' then excluded.${name} else ${aiJobSteps}.${name} end`;
 }

@@ -353,6 +353,19 @@ export class AiJobRepository {
     return this.announce(row ?? null, 'state');
   }
 
+  /**
+   * Back to the queue from a run its server ended by shutting down, with its place, progress and
+   * models kept. The claim is taken back off the attempt count: a clean stop is not a lost lease.
+   */
+  async release(id: string, owner: string): Promise<AiJobRow | null> {
+    const [row] = await this.db
+      .update(aiJobs)
+      .set({ status: 'queued', reason: null, attempts: sql`greatest(${aiJobs.attempts} - 1, 0)`, ...LEASE_CLEARED })
+      .where(this.runningFor(id, owner))
+      .returning();
+    return this.announce(row ?? null, 'state');
+  }
+
   /** A unit finished: the job is no longer stalled. */
   async clearStalledRuns(id: string, owner: string): Promise<void> {
     await this.db.update(aiJobs).set({ stalledRuns: 0 }).where(this.runningFor(id, owner));

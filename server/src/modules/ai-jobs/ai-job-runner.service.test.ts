@@ -1,6 +1,7 @@
 import { gunzipSync } from 'zlib';
 
-import { AI_JOBS_PROVIDER_DOWN_GIVE_UP_RUNS, AI_JOBS_STATE_CHECK_MS } from './ai-jobs.constants';
+import { allowedMissing, type AiRunOutcome } from './ai-job-runner.service';
+import { AI_JOBS_PROVIDER_DOWN_GIVE_UP_RUNS, AI_JOBS_STATE_CHECK_MS, AI_JOBS_STORAGE_RETRY_DELAYS_MS } from './ai-jobs.constants';
 import { AiError, type AiRequest } from './ai-jobs.ports';
 import { hoursAround } from './testing/allowed-hours';
 import { defaultAnswer, hangUntilAborted, type FakeArtifact } from './testing/fake-ai-feature';
@@ -300,17 +301,18 @@ describe('AiJobRunner outcomes for each client answer', () => {
   );
 
   it.each([
-    ['a refusal', 'refused', (request: AiRequest) => ({ ...defaultAnswer(request), finish: 'refused' as const, json: undefined })],
-    ['a filter', 'filtered', (request: AiRequest) => ({ ...defaultAnswer(request), finish: 'filtered' as const, json: undefined })],
-    ['invalid JSON after the repair retry', 'invalid-json', () => Promise.reject(new AiError('invalid-json'))],
-    ['a reply cut short at the split floor', 'too-long', () => Promise.reject(new AiError('too-long'))],
-  ])('leaves a unit out for %s, records why, and counts it against coverage', async (_label, reason, answer) => {
+    ['a refusal', 'refused', false, (request: AiRequest) => ({ ...defaultAnswer(request), finish: 'refused' as const, json: undefined })],
+    ['a filter', 'filtered', false, (request: AiRequest) => ({ ...defaultAnswer(request), finish: 'filtered' as const, json: undefined })],
+    ['invalid JSON after the repair retry', 'invalid-json', true, () => Promise.reject(new AiError('invalid-json'))],
+    ['a reply cut short at the split floor', 'too-long', false, () => Promise.reject(new AiError('too-long'))],
+  ])('leaves a unit out for %s, records why, and counts it against coverage', async (_label, reason, retry, answer) => {
     const h = createRunnerHarness();
     h.client.handler = (request) => (request.user.startsWith('Passage 0 ') ? answer(request) : defaultAnswer(request));
     const outcome = await h.run(h.job(10));
     expect(outcome).toMatchObject({ kind: 'completed', artifact: { coverage: 0.9 } });
-    expect(h.saves.filter((save) => save.value.outcome === 'skipped')).toEqual([
-      expect.objectContaining({ step: 'names', unit: 'p0', value: { outcome: 'skipped', reason } }),
+    // A cause another try can fix is marked, so a job that starts afresh asks again.
+    expect(h.saves.filter((save) => save.value.outcome === 'skipped')).toStrictEqual([
+      expect.objectContaining({ step: 'names', unit: 'p0', value: { outcome: 'skipped', reason, ...(retry ? { retry: true } : {}) } }),
     ]);
     expect(h.events).toContainEqual({ code: 'unit_skipped', step: 'names', data: { unit: 'p0', reason } });
   });
@@ -369,5 +371,241 @@ describe('AiJobRunner outcomes for each client answer', () => {
     expect(await h.run(h.job(2))).toMatchObject({ kind: 'failed', reason: 'error', step: 'names', providerMessage: 'Invalid value' });
     h.client.handler = () => Promise.reject(new AiError('bad-request', 'unsupported parameter'));
     expect(await h.run(h.job(2))).not.toHaveProperty('providerMessage');
+  });
+});
+
+describe('AiJobRunner and units left out for a cause another try can fix', () => {
+  const sentFor = (h: ReturnType<typeof createRunnerHarness>, passage: number) =>
+    h.client.calls.filter((call) => call.user.startsWith(`Passage ${passage} `)).length;
+
+  it.each([
+    ['a reply it could not read', 'invalid-json'],
+    ['a request that timed out with the larger allowance', 'too-long'],
+  ])('asks again on the next run after %s failed a one-unit step, and completes', async (_label, code) => {
+    const h = createRunnerHarness();
+    const row = h.job(3);
+    h.client.handler = (request) => (request.slot === 'careful' ? Promise.reject(new AiError(code)) : defaultAnswer(request));
+    expect(await h.run(row)).toMatchObject({ kind: 'failed', reason: 'low-coverage', step: 'summary' });
+
+    h.client.handler = defaultAnswer;
+    expect(await h.run(row)).toMatchObject({ kind: 'completed', artifact: { coverage: 1 } });
+    expect(h.client.callsFor('careful')).toHaveLength(2);
+    expect(h.client.callsFor('fast')).toHaveLength(3);
+  });
+
+  it('sends a unit of a parallel step again on the next run, and the answer raises the coverage', async () => {
+    const h = createRunnerHarness();
+    const row = h.job(10);
+    h.client.handler = (request) => (request.user.startsWith('Passage 0 ') ? Promise.reject(new AiError('invalid-json')) : defaultAnswer(request));
+    expect(await h.run(row)).toMatchObject({ kind: 'completed', artifact: { coverage: 0.9 } });
+
+    h.client.handler = defaultAnswer;
+    expect(await h.run(row)).toMatchObject({ kind: 'completed', artifact: { coverage: 1 } });
+    expect(sentFor(h, 0)).toBe(2);
+    expect(sentFor(h, 1)).toBe(1);
+  });
+
+  it.each([
+    ['a reply it could not read', () => Promise.reject(new AiError('invalid-json'))],
+    ['a bad request', () => Promise.reject(Object.assign(new Error('The provider refused the request'), { name: 'AiError', code: 'bad-request' }))],
+  ])('keeps a unit left out for %s when the same job goes on after a pause, so later steps keep their saved units', async (_label, answer) => {
+    const h = createRunnerHarness();
+    const row = h.job(10);
+    h.client.handler = (request) => {
+      if (request.slot === 'careful') return Promise.reject(new AiError('provider-down'));
+      return request.user.startsWith('Passage 0 ') ? answer() : defaultAnswer(request);
+    };
+    expect(await h.run(row)).toMatchObject({ kind: 'paused', reason: 'provider-down' });
+
+    h.client.handler = defaultAnswer;
+    expect(await h.run({ ...row, phase: 'summary' })).toMatchObject({ kind: 'completed', artifact: { coverage: 0.9 } });
+    expect(sentFor(h, 0)).toBe(1);
+    expect(h.client.callsFor('fast')).toHaveLength(10);
+
+    expect(await h.run(row)).toMatchObject({ kind: 'completed', artifact: { coverage: 1 } });
+    expect(sentFor(h, 0)).toBe(2);
+  });
+
+  it('replaces a skip an earlier version cached with the answer a later run gets', async () => {
+    const h = createRunnerHarness();
+    const row = h.job(10);
+    await h.run(row);
+    const key = [...h.cache.keys()].find((entry) => entry.includes('|names|p0|'));
+    if (!key) throw new Error('expected a cached names unit');
+    h.cache.set(key, { outcome: 'skipped', reason: 'invalid-json', generation: 1 });
+
+    expect(await h.run(row)).toMatchObject({ kind: 'completed', artifact: { coverage: 1 } });
+    expect(sentFor(h, 0)).toBe(2);
+    expect(h.cache.get(key)).toMatchObject({ outcome: 'ok' });
+  });
+
+  it('keeps a unit the provider refused cached, and does not send it again', async () => {
+    const h = createRunnerHarness();
+    const row = h.job(10);
+    h.client.handler = (request) =>
+      request.user.startsWith('Passage 0 ') ? { ...defaultAnswer(request), finish: 'refused', json: undefined } : defaultAnswer(request);
+    await h.run(row);
+    h.client.handler = defaultAnswer;
+    expect(await h.run(row)).toMatchObject({ kind: 'completed', artifact: { coverage: 0.9 } });
+    expect(sentFor(h, 0)).toBe(1);
+  });
+});
+
+describe('AiJobRunner coverage on short books', () => {
+  const refuse = (pattern: RegExp) => (request: AiRequest) =>
+    pattern.test(request.user) ? { ...defaultAnswer(request), finish: 'refused' as const, json: undefined } : defaultAnswer(request);
+
+  it('completes a step of a few units that missed one, reporting the real coverage', async () => {
+    const h = createRunnerHarness();
+    h.client.handler = refuse(/^Passage 0 /);
+    expect(await h.run(h.job(5))).toMatchObject({ kind: 'completed', artifact: { coverage: 0.8 } });
+  });
+
+  it('still fails a short step that missed two units', async () => {
+    const h = createRunnerHarness();
+    h.client.handler = refuse(/^Passage [01] /);
+    expect(await h.run(h.job(5))).toMatchObject({ kind: 'failed', reason: 'low-coverage', detail: 'Step names finished 3 of 5 units' });
+  });
+
+  it('gives a step too small to spare a unit no allowance', async () => {
+    const h = createRunnerHarness();
+    h.client.handler = refuse(/^Passage 0 /);
+    expect(await h.run(h.job(2))).toMatchObject({ kind: 'failed', reason: 'low-coverage', step: 'names' });
+  });
+
+  it.each([
+    [0, 0],
+    [1, 0],
+    [2, 0],
+    [3, 1],
+    [9, 1],
+    [10, 1],
+    [19, 1],
+    [20, 2],
+    [70, 7],
+    [1000, 100],
+  ])('lets a step of %s units miss %s', (units, missing) => {
+    expect(allowedMissing(units)).toBe(missing);
+  });
+});
+
+describe('AiJobRunner when only skipped units end before the provider goes down', () => {
+  const skipThenDown = (request: AiRequest) =>
+    request.user.startsWith('Passage 0 ')
+      ? { ...defaultAnswer(request), finish: 'refused' as const, json: undefined }
+      : Promise.reject(new AiError('provider-down', 'The provider did not answer in time'));
+
+  it('counts the run as stalled, and leaves the stalled-run count alone', async () => {
+    const h = createRunnerHarness();
+    h.client.handler = skipThenDown;
+    expect(await h.run(h.job(10, { stalledRuns: 1 }))).toMatchObject({ kind: 'paused', reason: 'provider-down', stalled: true });
+    expect(h.saves.filter((save) => save.value.outcome === 'skipped')).toHaveLength(1);
+    expect(h.jobState.stalledCleared).toBe(0);
+  });
+
+  it('fails provider-down on the last stalled run the limit allows', async () => {
+    const h = createRunnerHarness();
+    h.client.handler = skipThenDown;
+    expect(await h.run(h.job(10, { stalledRuns: AI_JOBS_PROVIDER_DOWN_GIVE_UP_RUNS - 1 }))).toMatchObject({
+      kind: 'failed',
+      reason: 'provider-down',
+    });
+  });
+});
+
+describe('AiJobRunner when the provider refuses one unit as a bad request', () => {
+  const refusal = () =>
+    Object.assign(new Error('The provider refused the request: Content rejected'), {
+      name: 'AiError',
+      code: 'bad-request',
+      details: { providerMessage: 'Content rejected' },
+    });
+  const badFor = (pattern: RegExp) => (request: AiRequest) => (pattern.test(request.user) ? Promise.reject(refusal()) : defaultAnswer(request));
+
+  it('leaves that unit out, logs the provider words, and completes on the others', async () => {
+    const h = createRunnerHarness();
+    h.client.handler = badFor(/^Passage 0 /);
+    expect(await h.run(h.job(10))).toMatchObject({ kind: 'completed', artifact: { coverage: 0.9 } });
+    expect(h.events).toContainEqual({
+      code: 'unit_skipped',
+      step: 'names',
+      data: { unit: 'p0', reason: 'bad-request', providerMessage: 'Content rejected' },
+    });
+    expect(h.client.callsFor('fast')).toHaveLength(10);
+  });
+
+  it('sends the unit again on the next run', async () => {
+    const h = createRunnerHarness();
+    const row = h.job(10);
+    h.client.handler = badFor(/^Passage 0 /);
+    await h.run(row);
+    h.client.handler = defaultAnswer;
+    expect(await h.run(row)).toMatchObject({ kind: 'completed', artifact: { coverage: 1 } });
+  });
+
+  it('fails the job with the provider words once more units hit it than the step may miss', async () => {
+    const h = createRunnerHarness();
+    h.client.handler = badFor(/^Passage [01] /);
+    expect(await h.run(h.job(10))).toMatchObject({ kind: 'failed', reason: 'error', step: 'names', providerMessage: 'Content rejected' });
+    expect(h.client.callsFor('careful')).toHaveLength(0);
+  });
+});
+
+describe('AiJobRunner when a database write fails', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const dropped = () =>
+    Object.assign(new Error('Failed query: insert into "ai_job_steps" values ($1)'), {
+      cause: Object.assign(new Error('Connection terminated unexpectedly'), { code: 'ECONNRESET' }),
+    });
+
+  async function settle(pending: Promise<AiRunOutcome>): Promise<AiRunOutcome> {
+    let outcome: AiRunOutcome | undefined;
+    void pending.then((value) => (outcome = value));
+    for (let round = 0; round < 200 && !outcome; round++) await vi.advanceTimersByTimeAsync(1_000);
+    if (!outcome) throw new Error('the run did not end');
+    return outcome;
+  }
+
+  it.each(['save', 'lookup'] as const)('tries a failed step cache %s again and completes', async (method) => {
+    const h = createRunnerHarness();
+    const spy = vi.spyOn(h.steps, method).mockRejectedValueOnce(dropped());
+    expect(await settle(h.run(h.job(3)))).toMatchObject({ kind: 'completed', artifact: { coverage: 1 } });
+    expect(spy.mock.calls.length).toBeGreaterThan(1);
+    expect(h.saves.filter((save) => save.step === 'names')).toHaveLength(3);
+  });
+
+  it.each(['addUsage', 'setProgress', 'isRunningFor'] as const)('tries a failed %s again and completes', async (method) => {
+    const h = createRunnerHarness();
+    vi.spyOn(h.jobs, method).mockRejectedValueOnce(dropped());
+    expect(await settle(h.run(h.job(3)))).toMatchObject({ kind: 'completed' });
+  });
+
+  it('fails once the write keeps failing, with a detail fit for the job log beside the raw message', async () => {
+    const h = createRunnerHarness();
+    const save = vi.spyOn(h.steps, 'save').mockRejectedValue(dropped());
+    const outcome = await settle(h.run(h.job(3)));
+    const tries = AI_JOBS_STORAGE_RETRY_DELAYS_MS.length + 1;
+    expect(outcome).toEqual({
+      kind: 'failed',
+      reason: 'error',
+      detail: 'Failed query: insert into "ai_job_steps" values ($1)',
+      step: 'text',
+      safeDetail: `The database failed ${tries} times in a row while saving a finished unit (ECONNRESET)`,
+    });
+    expect(save).toHaveBeenCalledTimes(tries);
+  });
+
+  it('stops waiting to try again once the run is aborted', async () => {
+    const h = createRunnerHarness();
+    vi.spyOn(h.steps, 'save').mockRejectedValue(dropped());
+    const controller = new AbortController();
+    const pending = h.run(h.job(3), controller);
+    await vi.advanceTimersByTimeAsync(1);
+    controller.abort();
+    expect(await settle(pending)).toEqual({ kind: 'stopped' });
   });
 });

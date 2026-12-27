@@ -1,6 +1,7 @@
 import { STORY_GUIDE_TIMED_STEPS } from '@bookorbit/types';
 
 import { AI_JOBS_UNIT_CONCURRENCY } from '../ai-jobs/ai-jobs.constants';
+import { stepGates } from '../ai-jobs/ai-step-plan';
 import {
   estimatedLinesUnits,
   estimatedPassages,
@@ -170,5 +171,102 @@ describe('storyGuideMinutesLeft', () => {
   it('is unknown while a step still to run has no learned speed, whatever came before', () => {
     expect(left({ phase: 'names', done: 0, total: 10, rates: { ...RATES, lines: null } })).toBeNull();
     expect(left({ phase: 'lines', done: 0, total: 2, rates: { lines: MINUTE } })).toBe(2);
+  });
+});
+
+describe('story guide time with steps side by side', () => {
+  const sections = books[1].sections;
+  const passages = estimatedPassages(sections);
+  const linesUnits = estimatedLinesUnits(sections);
+  const whole = Math.ceil(passages / AI_JOBS_UNIT_CONCURRENCY);
+  const STEPS = ['text', 'names', 'merge', 'review', 'ties', 'lines', 'profiles', 'summaries'];
+  const rates: StoryGuideStepRates = { ...RATES, profiles: 2 * MINUTE, summaries: MINUTE };
+  const pipeline = [
+    { id: 'text', dependsOn: [] },
+    { id: 'names', dependsOn: ['text'] },
+    { id: 'merge', dependsOn: ['text', 'names'] },
+    { id: 'review', dependsOn: ['text', 'merge'] },
+    { id: 'ties', dependsOn: ['text', 'names', 'merge', 'review'] },
+    { id: 'lines', dependsOn: ['text', 'merge', 'review'] },
+    { id: 'profiles', dependsOn: ['text', 'merge', 'review'] },
+    { id: 'summaries', dependsOn: ['text', 'merge'] },
+  ];
+  const planOf = (order: 'dependency' | 'serial') => {
+    const gates = stepGates(pipeline, order);
+    return pipeline.map((step) => ({ id: step.id, after: gates.get(step.id)! }));
+  };
+  const minutes = (steps: string[], plan?: ReturnType<typeof planOf>) => estimateStoryGuide({ sections, steps, prices: PRICES, rates, plan }).minutes;
+
+  it('takes the slowest of the steps that run together, after the steps they wait for', () => {
+    expect(minutes(STEPS, planOf('dependency'))).toBe(whole + 1 + 2 * linesUnits);
+    expect(minutes(['ties', 'lines', 'summaries'], planOf('dependency'))).toBe(Math.max(whole, linesUnits));
+  });
+
+  it('adds the steps up when they run one after another, with or without a plan', () => {
+    const sum = Math.ceil((2 * passages) / AI_JOBS_UNIT_CONCURRENCY + 1 + 4 * linesUnits);
+    expect(minutes(STEPS)).toBe(sum);
+    expect(minutes(STEPS, planOf('serial'))).toBe(sum);
+  });
+
+  it('prices a build the same however its steps are started', () => {
+    const cost = (plan?: ReturnType<typeof planOf>) => estimateStoryGuide({ sections, steps: STEPS, prices: PRICES, rates, plan }).cost;
+    expect(cost(planOf('dependency'))).toBe(cost());
+  });
+
+  it('counts the time left from the first unfinished step, the later ones in full and side by side', () => {
+    const left = (phase: string, done: number, total: number, plan = planOf('dependency')) =>
+      storyGuideMinutesLeft({ sections, order: STEPS, steps: STEPS, rates, phase, done, total, plan });
+    expect(left('review', 0, 1)).toBe(1 + 2 * linesUnits);
+    expect(left('ties', 0, passages)).toBe(2 * linesUnits);
+    expect(left('profiles', linesUnits - 2, linesUnits)).toBe(4);
+    expect(left('summaries', linesUnits - 3, linesUnits)).toBe(3);
+    expect(left('ties', 0, passages, planOf('serial'))).toBe(whole + 4 * linesUnits);
+    expect(
+      storyGuideMinutesLeft({
+        sections,
+        order: STEPS,
+        steps: STEPS,
+        rates: RATES,
+        phase: 'ties',
+        done: 0,
+        total: passages,
+        plan: planOf('dependency'),
+      }),
+    ).toBeNull();
+  });
+
+  it('counts down steadily while a build at the learned speeds runs its steps side by side', () => {
+    const left = (phase: string, done: number, total: number) =>
+      storyGuideMinutesLeft({ sections, order: STEPS, steps: STEPS, rates, phase, done, total, plan: planOf('dependency') })!;
+    // Minutes since the review ended: the fan-out in every lane, a chain one unit at a time, the summaries a review's length ahead.
+    const at = (minutes: number): [string, number, number][] => [
+      ['ties', Math.min(passages, Math.floor(minutes * AI_JOBS_UNIT_CONCURRENCY)), passages],
+      ['lines', Math.min(linesUnits, Math.floor(minutes)), linesUnits],
+      ['profiles', Math.min(linesUnits, Math.floor(minutes / 2)), linesUnits],
+      ['summaries', Math.min(linesUnits, Math.floor(minutes + 1)), linesUnits],
+    ];
+    const build = 2 * linesUnits;
+    let before = Infinity;
+    for (let minutes = 0; minutes < build; minutes += 0.25) {
+      const [phase, done, total] = at(minutes).find(([, done, total]) => done < total)!;
+      const shown = left(phase, done, total);
+      expect(shown, `${phase} ${done}/${total}`).toBeLessThanOrEqual(before);
+      expect(shown).toBeGreaterThanOrEqual(build - minutes);
+      expect(shown - (build - minutes)).toBeLessThan(3);
+      before = shown;
+    }
+    expect(before).toBe(2);
+    expect(left('ties', 0, passages) - left('ties', passages, passages)).toBe(whole - 1);
+    expect(left('lines', linesUnits - 4, linesUnits)).toBe(linesUnits + 4);
+    expect(left('lines', linesUnits - 1, linesUnits)).toBe(linesUnits + 1);
+    expect(left('profiles', linesUnits - 1, linesUnits)).toBe(2);
+    expect(left('summaries', linesUnits, linesUnits)).toBe(1);
+  });
+
+  it('never shows less than the shown step still has to do', () => {
+    const left = (done: number) =>
+      storyGuideMinutesLeft({ sections, order: STEPS, steps: STEPS, rates, phase: 'summaries', done, total: linesUnits, plan: planOf('dependency') });
+    expect(left(0)).toBe(linesUnits);
+    expect(left(linesUnits - 3)).toBe(3);
   });
 });
