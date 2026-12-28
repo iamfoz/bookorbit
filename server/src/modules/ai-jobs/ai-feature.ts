@@ -44,14 +44,17 @@ export interface AiJobInfo {
 export interface AiRunContext<Subject extends AiSubject = AiSubject> {
   job: AiJobInfo;
   subject: Subject;
-  /** Results of a step's finished units, by unit id. For the running sequential step, the units done so far. */
+  /**
+   * Results of a step's finished units, by unit id. For the running sequential step, the units done
+   * so far. A step reads of another step what that one shares (`AiStep.shared`).
+   */
   results(stepId: string): ReadonlyMap<string, unknown>;
   /** A step's units that were left out, with why. */
   skipped(stepId: string): ReadonlyMap<string, AiJobSkipReason>;
   signal: AbortSignal;
 }
 
-export type AiStepRequest = Omit<AiRequest, 'feature' | 'slot' | 'jobId' | 'signal'>;
+export type AiStepRequest = Omit<AiRequest, 'feature' | 'slot' | 'jobId' | 'step' | 'signal'>;
 
 export interface AiStepContext<Subject extends AiSubject = AiSubject> extends AiRunContext<Subject> {
   step: string;
@@ -88,6 +91,12 @@ export interface AiStep<Subject extends AiSubject = AiSubject> {
    * job, and do not lower the coverage the result reports.
    */
   optional?: boolean;
+  /**
+   * The part of a unit's result that steps depending on this one can read. They are given that and
+   * nothing else, so a change to the rest (what is kept for the log or for assembly) does not run
+   * them again. Assembly, and the step itself, read the whole result. Absent: the whole result.
+   */
+  shared?(result: unknown): unknown;
   run(ctx: AiStepContext<Subject>, unit: AiUnit): Promise<unknown>;
 }
 

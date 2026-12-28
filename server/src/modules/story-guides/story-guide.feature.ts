@@ -31,6 +31,8 @@ import { BookService } from '../book/book.service';
 import { storyGuidePipelineName } from './pipeline/create-pipeline';
 import { STORY_GUIDE_PIPELINE, type StoryGuidePipeline } from './pipeline/story-guide-pipeline';
 import type { StoryGuideSubject } from './pipeline/story-guide-subject';
+import type { StoryReviewResult } from './pipeline/story-guide.types';
+import type { TextStepResult } from './pipeline/text-step';
 import type { StoryGuidePlanStep } from './story-guide-estimate';
 import { StoryGuideEstimator } from './story-guide-estimator.service';
 import { StoryGuidesRepository } from './story-guides.repository';
@@ -52,6 +54,27 @@ export function changedSteps(steps: readonly Pick<AiStep, 'id' | 'version' | 'de
     if (!before.has(`${step.id.slice(0, 2)}${step.version}`) || step.dependsOn.some((id) => changed.has(id))) changed.add(step.id);
   }
   return [...changed];
+}
+
+/**
+ * What the steps after `text` and `review` read of them. The text key names the subject and says
+ * nothing a step reads, so the same text under a new key keeps every unit made from it. The review's
+ * groups and blocked members are its notes for the log: only the joins and the cast are used.
+ */
+const SHARED: Record<string, (result: unknown) => unknown> = {
+  text: (result) => {
+    const { chapters, passages } = result as TextStepResult;
+    return { chapters, passages };
+  },
+  review: (result) => {
+    const { joins, cast } = result as StoryReviewResult;
+    return { joins, cast };
+  },
+};
+
+/** The pipeline's steps as the engine runs them: each sharing with later steps only what those read. */
+export function storyGuideSteps(steps: readonly AiStep<StoryGuideSubject>[]): AiStep<StoryGuideSubject>[] {
+  return steps.map((step) => (SHARED[step.id] ? { ...step, shared: SHARED[step.id] } : step));
 }
 
 function refFile(ref: AiJobSubjectRef): { bookId: number; fileId: number } {
@@ -77,7 +100,7 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
     private readonly estimator: StoryGuideEstimator,
     @Inject(STORY_GUIDE_PIPELINE) private readonly parts: StoryGuidePipeline,
   ) {
-    this.steps = parts.steps;
+    this.steps = storyGuideSteps(parts.steps);
     this.pipeline = storyGuidePipelineName(parts.steps, parts.assembleVersion);
     const gates = stepGates(parts.steps, AI_JOBS_STEP_ORDER);
     this.plan = parts.steps.map((step) => ({ id: step.id, after: gates.get(step.id) ?? [] }));

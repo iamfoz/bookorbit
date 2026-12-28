@@ -13,6 +13,7 @@ import {
   type LinesUnit,
 } from './lines-step';
 import { nameKey, splitWords } from './name-text';
+import { sharingSystem } from './stable-prefix';
 import { mergeResult, reviewResult, textResult } from './step-context';
 import { ENGLISH_STORY_LEXICON, storyLexicon, writingIn, type StoryLexicon } from './story-lexicon';
 import type { StoryGuideSubject } from './story-guide-subject';
@@ -307,7 +308,7 @@ export function profilesAiStep(): AiStep<StoryGuideSubject> {
     const merge = mergeResult(ctx);
     const state = profilesState(earlierResults(ctx, units, unit.index));
     const rows = profilesRows(unit.index, text, merge, reviewResult(ctx), state);
-    return { unit, text, merge, rows, chapter: rows.length > 0 ? unitText(unit.index, text) : '' };
+    return { unit, units: units.length, text, merge, rows, chapter: rows.length > 0 ? unitText(unit.index, text) : '' };
   };
   return {
     id: 'profiles',
@@ -324,10 +325,10 @@ export function profilesAiStep(): AiStep<StoryGuideSubject> {
       return lexicon.language === 'fr' ? hashOf('profiles', ...inputs, 'fr-validation-4') : hashOf('profiles', ...inputs);
     },
     async run(ctx, unit) {
-      const { unit: profilesUnit, text, merge, rows, chapter } = prepare(ctx, unit.id);
+      const { unit: profilesUnit, units, text, merge, rows, chapter } = prepare(ctx, unit.id);
       const language = ctx.subject.text.language;
       return writeProfiles(
-        ctx,
+        sharingSystem(ctx, units),
         profilesUnit.through,
         chapter,
         rows,

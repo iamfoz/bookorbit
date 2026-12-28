@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import {
   AI_JOB_PAUSE_REASONS,
   type AiDailyHours,
@@ -27,7 +27,7 @@ import {
 import { artifactPayload } from './ai-artifact-payload';
 import { AiFeatureRegistry } from './ai-feature.registry';
 import { unitFingerprint, upstreamDigest } from './ai-fingerprint';
-import { AiJobActivityService } from './ai-job-activity.service';
+import { AiJobActivityService, type AiJobEventData } from './ai-job-activity.service';
 import { AiJobChecks } from './ai-job-checks.service';
 import { AiJobRepository } from './ai-job.repository';
 import { AiJobStepRepository, type CachedUnit, type CacheScope } from './ai-job-step.repository';
@@ -45,7 +45,16 @@ import {
 } from './ai-jobs.constants';
 import { stepGates, stepPath, type AiStepOrder } from './ai-step-plan';
 import { AiUnitLanes } from './ai-unit-lanes';
-import { AI_JOBS_PORTS, aiErrorCode, aiErrorSpent, aiProviderMessage, type AiJobsPorts, type AiResult, type AiUsage } from './ai-jobs.ports';
+import {
+  AI_JOBS_PORTS,
+  aiErrorCode,
+  aiErrorSpent,
+  aiProviderMessage,
+  type AiJobsPorts,
+  type AiResult,
+  type AiSlot,
+  type AiUsage,
+} from './ai-jobs.ports';
 
 export type AiArtifactValues = Omit<NewAiArtifactRow, 'jobId' | 'builtAt' | 'copyOf' | 'origin'>;
 
@@ -116,6 +125,22 @@ interface UnitUsage {
   sent: boolean;
 }
 
+/**
+ * What a step's requests were billed in one run, every attempt of each: the figures that show whether
+ * the provider's prompt cache was written and read. Units reused from the step cache send nothing.
+ */
+export interface StepUsage {
+  /** Requests that were answered or billed. */
+  calls: number;
+  input: number;
+  /** Input tokens read from the provider's cache; part of `input`. */
+  cached: number;
+  /** Input tokens written to the provider's cache; null while no reply has reported any. */
+  cacheWrite: number | null;
+  output: number;
+  reasoning: number;
+}
+
 /** A failure inside one step, so the outcome can name it. */
 class AiStepError extends Error {
   override readonly name = 'AiStepError';
@@ -146,6 +171,7 @@ interface StepEnd {
  */
 @Injectable()
 export class AiJobRunner {
+  private readonly logger = new Logger(AiJobRunner.name);
   /** How steps are started. A test sets it to compare both orders in one process. */
   stepOrder: AiStepOrder = AI_JOBS_STEP_ORDER;
 
@@ -172,7 +198,8 @@ export class AiJobRunner {
     if (!feature) throw new AiJobFailure('error', `No feature ${row.feature} on this server`);
     const { subject } = await this.checks.verify(row, feature);
     const models = await this.prepare(row, owner, feature);
-    const run = new JobRun(row, owner, feature, subject, models, controller, this.jobs, finished, this.stepOrder);
+    const providers = (await this.ports.slots.providers?.(feature.id, models)) ?? {};
+    const run = new JobRun(row, owner, feature, subject, models, providers, controller, this.jobs, finished, this.stepOrder);
     // A job with no phase yet starts afresh (new, or a person's Try again), so it asks again for the units left out
     // for a cause another try can fix. A run that continues one keeps them: an answer now would change what every
     // later step was given, and their saved units would all be run again.
@@ -276,8 +303,10 @@ export class AiJobRunner {
     const context = run.context(step);
     const units = step.units(context);
     validateUnits(step, units);
-    const upstream = upstreamDigest(step.dependsOn.map((id) => ({ id, data: { results: run.results(id), skipped: run.skipped(id) } })));
+    const upstream = upstreamDigest(step.dependsOn.map((id) => ({ id, data: { results: run.shared(id), skipped: run.skipped(id) } })));
     const model = step.slot ? (run.models[step.slot]?.model ?? null) : null;
+    const effort = step.slot ? (run.models[step.slot]?.effort ?? null) : null;
+    const provider = step.slot ? (run.providers[step.slot] ?? null) : null;
     const scope: CacheScope = { feature: run.feature.id, subjectKey: run.row.subjectKey, step: step.id };
     const fingerprint = (unit: AiUnit) =>
       unitFingerprint({
@@ -288,6 +317,8 @@ export class AiJobRunner {
         generation: run.row.generation,
         upstream,
         own: step.fingerprint(context, unit),
+        effort,
+        provider,
       });
     const progress = run.progress(step.id, units.length);
     await progress.start();
@@ -351,22 +382,30 @@ export class AiJobRunner {
       }
     } catch (error) {
       run.halt();
+      await this.reportStopped(run, step, startedAt);
       throw error;
     }
-    run.throwIfStopped();
-    if (run.halted && run.results(step.id).size + run.skipped(step.id).size < units.length) throw new AiStepHalted();
+    if (run.signal.aborted || (run.halted && run.results(step.id).size + run.skipped(step.id).size < units.length)) {
+      await this.reportStopped(run, step, startedAt);
+      run.throwIfStopped();
+      throw new AiStepHalted();
+    }
     const durationMs = Date.now() - startedAt;
 
     const finished = run.results(step.id).size;
     const coverage = units.length === 0 ? 1 : finished / units.length;
     if (!step.optional) run.coverage.set(step.id, coverage);
     await progress.finish();
+    const counts = { units: units.length, reused, skipped: run.skipped(step.id).size };
+    const used = step.slot ? run.usage(step.id) : null;
     await this.activity.record(run.row.id, 'info', step.id, 'step_finished', {
-      units: units.length,
-      reused,
-      skipped: run.skipped(step.id).size,
+      ...counts,
       coverage: Math.round(coverage * 1000) / 1000,
+      ...(used ? usageData(used) : {}),
     });
+    this.logger.log(
+      `[ai_jobs.step] [end] jobId=${run.row.id} step=${step.id} durationMs=${durationMs} units=${counts.units} reused=${counts.reused} skipped=${counts.skipped}${used ? ` ${usageFields(used)}` : ''} - step finished`,
+    );
     if (units.length - finished > allowed) {
       throw new AiStepError(step.id, new AiJobFailure('low-coverage', `Step ${step.id} finished ${finished} of ${units.length} units`));
     }
@@ -384,6 +423,20 @@ export class AiJobRunner {
         jobId: run.row.id,
       });
     }
+  }
+
+  /**
+   * A step that ends before its last unit has still been billed for the requests it sent. A run that
+   * continues the job reports only its own, so these are put on record here, also when a person
+   * paused the job or another run took it: the log only gains a line.
+   */
+  private async reportStopped(run: JobRun, step: AiStep, startedAt: number): Promise<void> {
+    const used = run.usage(step.id);
+    if (used.calls === 0) return;
+    await this.activity.record(run.row.id, 'info', step.id, 'step_stopped', usageData(used));
+    this.logger.log(
+      `[ai_jobs.step] [end] jobId=${run.row.id} step=${step.id} durationMs=${Date.now() - startedAt} finished=false ${usageFields(used)} - step stopped before its last unit`,
+    );
   }
 
   /** `allowed`: how many units the step may miss, which bounds how many a provider may refuse as bad requests. */
@@ -445,17 +498,18 @@ export class AiJobRunner {
         feature: run.feature.id,
         slot: step.slot,
         jobId: run.row.id,
+        step: step.id,
         signal: run.signal,
         beforeSend: () => this.beforeSend(run, usage),
         use: run.models[step.slot],
       });
     } catch (error) {
       const spent = aiErrorSpent(error);
-      if (spent) await this.count(run, usage, spent);
+      if (spent) await this.count(run, step.id, usage, spent);
       throw error;
     }
     usage.model = result.model || usage.model;
-    await this.count(run, usage, result.usage);
+    await this.count(run, step.id, usage, result.usage);
     if (result.finish === 'refused' || result.finish === 'filtered') throw new AiUnitSkipped(result.finish);
     return result;
   }
@@ -478,8 +532,9 @@ export class AiJobRunner {
     return run.hours.value;
   }
 
-  /** Adds what a request was billed to the unit, the job and the over-estimate cap. */
-  private async count(run: JobRun, usage: UnitUsage, spent: AiUsage): Promise<void> {
+  /** Adds what a request was billed to the unit, its step, the job and the over-estimate cap. */
+  private async count(run: JobRun, step: string, usage: UnitUsage, spent: AiUsage): Promise<void> {
+    run.addUsage(step, spent);
     const tokens = spent.input + spent.output + (spent.reasoning ?? 0);
     const costMicros = spent.cost == null ? null : Math.round(spent.cost * 1_000_000);
     usage.tokens += tokens;
@@ -552,6 +607,8 @@ class JobRun {
   private readonly badRequests = new Map<string, number>();
   private readonly counts = new Map<string, { done: number; total: number }>();
   private readonly finishedSteps = new Set<string>();
+  private readonly usages = new Map<string, StepUsage>();
+  private readonly sharedResults = new Map<string, ReadonlyMap<string, unknown>>();
   private readonly gates: Map<string, string[]> | null;
   private writing: Promise<void> = Promise.resolve();
   private lastStateCheck = 0;
@@ -568,6 +625,7 @@ class JobRun {
     readonly feature: AiFeature,
     readonly subject: AiSubject,
     readonly models: AiJobModels,
+    readonly providers: Partial<Record<AiSlot, string>>,
     private readonly controller: AbortController,
     private readonly jobs: AiJobRepository,
     readonly finished: FinishedUnits,
@@ -614,7 +672,7 @@ class JobRun {
     return {
       job: info,
       subject: this.subject,
-      results: (stepId) => this.results(reads(stepId)),
+      results: (stepId) => (step && stepId !== step.id ? this.shared(reads(stepId)) : this.results(reads(stepId))),
       skipped: (stepId) => this.skipped(reads(stepId)),
       signal: this.signal,
     };
@@ -622,6 +680,18 @@ class JobRun {
 
   results(stepId: string): ReadonlyMap<string, unknown> {
     return this.ok.get(stepId) ?? new Map();
+  }
+
+  /** A step's results as the steps that depend on it read them, the same objects on every read. */
+  shared(stepId: string): ReadonlyMap<string, unknown> {
+    const step = this.feature.steps.find((item) => item.id === stepId);
+    if (!step?.shared) return this.results(stepId);
+    let shared = this.sharedResults.get(stepId);
+    if (!shared) {
+      shared = new Map([...this.results(stepId)].map(([unit, result]) => [unit, step.shared!(result)]));
+      this.sharedResults.set(stepId, shared);
+    }
+    return shared;
   }
 
   skipped(stepId: string): ReadonlyMap<string, AiJobSkipReason> {
@@ -632,6 +702,7 @@ class JobRun {
     if (value.outcome === 'ok') {
       if (!this.ok.has(stepId)) this.ok.set(stepId, new Map());
       this.ok.get(stepId)!.set(unitId, value.result);
+      this.sharedResults.delete(stepId);
     } else {
       if (!this.left.has(stepId)) this.left.set(stepId, new Map());
       this.left.get(stepId)!.set(unitId, value.reason);
@@ -643,6 +714,22 @@ class JobRun {
     const count = (this.badRequests.get(stepId) ?? 0) + 1;
     this.badRequests.set(stepId, count);
     return count;
+  }
+
+  usage(stepId: string): StepUsage {
+    let usage = this.usages.get(stepId);
+    if (!usage) this.usages.set(stepId, (usage = { calls: 0, input: 0, cached: 0, cacheWrite: null, output: 0, reasoning: 0 }));
+    return usage;
+  }
+
+  addUsage(stepId: string, spent: AiUsage): void {
+    const usage = this.usage(stepId);
+    usage.calls += 1;
+    usage.input += spent.input;
+    usage.cached += spent.cached ?? 0;
+    if (spent.cacheWrite !== undefined) usage.cacheWrite = (usage.cacheWrite ?? 0) + spent.cacheWrite;
+    usage.output += spent.output;
+    usage.reasoning += spent.reasoning ?? 0;
   }
 
   spend(costMicros: number | null): void {
@@ -831,6 +918,22 @@ function storageErrorCode(error: unknown): string | null {
     if (typeof code === 'string' && /^[A-Za-z0-9_]{1,24}$/.test(code)) return code;
   }
   return null;
+}
+
+function usageData(used: StepUsage): AiJobEventData {
+  return {
+    calls: used.calls,
+    inputTokens: used.input,
+    cachedTokens: used.cached,
+    cacheWriteTokens: used.cacheWrite,
+    outputTokens: used.output,
+    reasoningTokens: used.reasoning,
+  };
+}
+
+/** The same figures for the log; a provider that reports no cache writes reads `unreported`, not 0. */
+function usageFields(used: StepUsage): string {
+  return `calls=${used.calls} inputTokens=${used.input} cachedTokens=${used.cached} cacheWriteTokens=${used.cacheWrite ?? 'unreported'} outputTokens=${used.output} reasoningTokens=${used.reasoning}`;
 }
 
 function modelSummary(models: AiJobModels): Record<string, string | number | null> {

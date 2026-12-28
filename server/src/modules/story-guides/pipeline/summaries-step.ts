@@ -5,6 +5,7 @@ import { isPlaceholder, laterNames, linesUnits, namedLater, checksCapitals, unkn
 import { ENGLISH_STORY_LEXICON, storyLexicon, writingIn, type StoryLexicon } from './story-lexicon';
 import { splitWords } from './name-text';
 import { unitText } from './profiles-step';
+import { sharingSystem } from './stable-prefix';
 import { mergeResult, textResult } from './step-context';
 import type { StoryGuideSubject } from './story-guide-subject';
 import type { StoryLinesThrough, StorySummaryDropReason, StorySummaryResult } from './story-guide.types';
@@ -153,7 +154,7 @@ export function summariesAiStep(): AiStep<StoryGuideSubject> {
     const { units } = linesUnits(text);
     const unit = units.find((item) => item.id === id);
     if (!unit) throw new Error(`No summaries unit ${id}`);
-    return { unit, text, chapter: unitText(unit.index, text), previous: previousSummary(ctx, units, unit.index) };
+    return { unit, units: units.length, text, chapter: unitText(unit.index, text), previous: previousSummary(ctx, units, unit.index) };
   };
   return {
     id: 'summaries',
@@ -171,10 +172,10 @@ export function summariesAiStep(): AiStep<StoryGuideSubject> {
       return lexicon.language === 'fr' ? hashOf('summaries', ...inputs, 'fr-validation-3') : hashOf('summaries', ...inputs);
     },
     async run(ctx, unit) {
-      const { unit: summaryUnit, text, chapter, previous } = prepare(ctx, unit.id);
+      const { unit: summaryUnit, units, text, chapter, previous } = prepare(ctx, unit.id);
       const language = ctx.subject.text.language;
       return writeSummary(
-        ctx,
+        sharingSystem(ctx, units),
         summaryUnit.through,
         chapter,
         previous,

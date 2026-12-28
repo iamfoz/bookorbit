@@ -23,6 +23,14 @@ export interface AiRequest {
   /** The reasoning effort asked of a model that supports it; a level the slot sets wins. */
   effort?: AiEffort;
   jobId?: string;
+  /** The step the request is for, which the usage ledger records. */
+  step?: string;
+  /**
+   * What the request repeats, byte for byte, of other requests the job sends within minutes: its
+   * system text, or that and a number of leading characters of `user`. `key` names the requests that
+   * share it. A client may tell its provider what to cache; nothing the model is asked changes.
+   */
+  cache?: { prefix?: 'system' | number; key?: string };
   signal?: AbortSignal;
   /** Called each time the request is about to go out; throwing ends it with that error and nothing is sent. */
   beforeSend?: () => Promise<void>;
@@ -35,6 +43,8 @@ export interface AiUsage {
   output: number;
   reasoning?: number;
   cached?: number;
+  /** Input tokens written to the provider's prompt cache, when it reports them. They are part of `input`. */
+  cacheWrite?: number;
   /** Dollars, when the slot has prices or the provider reports it. */
   cost?: number;
 }
@@ -116,6 +126,11 @@ export interface AiClientPort {
 export interface AiSlotsPort {
   /** The connection and model each slot uses now. A slot with neither is listed in `missing`. */
   resolve(feature: string, slots: readonly AiSlot[]): Promise<{ models: AiJobModels; missing: AiSlot[] }>;
+  /**
+   * Which provider serves each recorded slot, as text that differs between two providers even when
+   * they share a model name. It goes into every unit's fingerprint. A slot left out counts as unknown.
+   */
+  providers?(feature: string, models: AiJobModels): Promise<Partial<Record<AiSlot, string>>>;
 }
 
 export type AiHealthReason = Extract<AiJobPauseReason, 'provider-auth' | 'provider-down' | 'model-missing' | 'slot-empty' | 'quota'>;

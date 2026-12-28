@@ -3,6 +3,7 @@ import { hashOf } from '../../ai-jobs/ai-fingerprint';
 import { askForJson, parseJsonReply, rewriteReply } from './json-reply';
 import { entityKind } from './merge-step';
 import { WORD_CHAR, escapeRegExp, isNumberOnly, nameComparison, nameKey, namePattern, ownWords, splitWords, stripChars } from './name-text';
+import { sharingSystem } from './stable-prefix';
 import { mergeResult, passageOrder, reviewResult, textResult } from './step-context';
 import { ENGLISH_STORY_LEXICON, storyLexicon, writingIn, type StoryLexicon } from './story-lexicon';
 import type { StoryGuideSubject } from './story-guide-subject';
@@ -525,7 +526,7 @@ export function linesAiStep(): AiStep<StoryGuideSubject> {
     if (!unit) throw new Error(`No lines unit ${id}`);
     const merge = mergeResult(ctx);
     const state = linesState(earlierResults(ctx, units, unit.index));
-    return { unit, text, merge, rows: linesRows(unit.index, text, merge, reviewResult(ctx), state) };
+    return { unit, units: units.length, text, merge, rows: linesRows(unit.index, text, merge, reviewResult(ctx), state) };
   };
   return {
     id: 'lines',
@@ -543,9 +544,10 @@ export function linesAiStep(): AiStep<StoryGuideSubject> {
         : hashOf('lines', unit.id, request.system, request.user, request.schema);
     },
     async run(ctx, unit) {
-      const { unit: linesUnit, text, merge, rows } = prepare(ctx, unit.id);
+      const { unit: linesUnit, units, text, merge, rows } = prepare(ctx, unit.id);
       const language = ctx.subject.text.language;
-      return writeLines(ctx, linesUnit.through, rows, laterNames(linesUnit.index, text, merge, storyLexicon(language), checksCapitals(language)));
+      const later = laterNames(linesUnit.index, text, merge, storyLexicon(language), checksCapitals(language));
+      return writeLines(sharingSystem(ctx, units), linesUnit.through, rows, later);
     },
   };
 }

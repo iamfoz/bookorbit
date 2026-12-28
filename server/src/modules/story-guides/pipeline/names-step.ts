@@ -21,6 +21,7 @@ import {
 } from './name-text';
 import { ENGLISH_STORY_LEXICON, storyLexicon, type StoryLexicon } from './story-lexicon';
 import type { StoryGuideSubject } from './story-guide-subject';
+import { sharingSystem } from './stable-prefix';
 import { passageById, textResult } from './step-context';
 import type { PassageSpan, StoryNameEntry, StoryNamesResult } from './story-guide.types';
 import type { StoryPassage } from './text-step';
@@ -490,8 +491,10 @@ export function namesAiStep(): AiStep<StoryGuideSubject> {
     async run(ctx, unit) {
       const book = bookOf(ctx.subject);
       const lexicon = storyLexicon(ctx.subject.text.language);
-      const passage = passageById(textResult(ctx), unit.id);
-      const answers = await splitWhileTooLong(passage.text, (part) => askForJson(ctx, namesRequest(book, part, lexicon), readNamesAnswer));
+      const text = textResult(ctx);
+      const passage = passageById(text, unit.id);
+      const shared = sharingSystem(ctx, text.passages.length);
+      const answers = await splitWhileTooLong(passage.text, (part) => askForJson(shared, namesRequest(book, part, lexicon), readNamesAnswer));
       const combined: NamesAnswer = {
         narrator: answers.find((answer) => answer.narrator)?.narrator ?? null,
         entries: answers.flatMap((answer) => answer.entries),

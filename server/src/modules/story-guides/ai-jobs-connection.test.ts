@@ -10,9 +10,11 @@ import type { AiSettingsService } from '../ai/ai-settings.service';
 import type { AiJobLifecycle } from '../ai-jobs/ai-job-lifecycle.service';
 import type { AiJobsService } from '../ai-jobs/ai-jobs.service';
 import type { AiRequest as AiJobRequest } from '../ai-jobs/ai-jobs.ports';
-import { AiJobsConnection, createAiJobsPorts, healthReason } from './ai-jobs-connection';
+import { AiJobsConnection, createAiJobsPorts, healthReason, providerIdentity } from './ai-jobs-connection';
 
 interface Connection {
+  apiType?: string;
+  baseUrl?: string;
   status: string;
   failingCode: string | null;
   quotas: Array<{ model: string }>;
@@ -92,6 +94,41 @@ describe('createAiJobsPorts', () => {
     const { ports, sent } = setup({ careful: careful({ model: 'n', effort: 'low' }) });
     await ports.client.complete(jobRequest({ connectionId: 1, model: 'm', effort: 'max' }));
     expect(sent[0]!.use).toEqual({ slot: 'careful', connectionId: 1, model: 'm', prices: null, jsonMode: 'auto', effort: 'max' });
+  });
+});
+
+describe('createAiJobsPorts providers', () => {
+  const models = { fast: { connectionId: 1, model: 'm' }, careful: { connectionId: 2, model: 'm' } };
+
+  it('tells two providers of one model name apart by API type and address', async () => {
+    const { ports } = setup(
+      {},
+      {
+        connections: {
+          1: { ...healthy, apiType: 'openai-chat', baseUrl: 'https://api.one.example/v1' },
+          2: { ...healthy, apiType: 'anthropic-messages', baseUrl: 'https://api.two.example' },
+        },
+      },
+    );
+    await expect(ports.slots.providers!('story-guides', models)).resolves.toEqual({
+      fast: 'openai-chat https://api.one.example/v1',
+      careful: 'anthropic-messages https://api.two.example',
+    });
+  });
+
+  it('reads one provider as the same through another connection, whatever the case or a closing slash', () => {
+    const one = providerIdentity({ apiType: 'openai-chat', baseUrl: 'https://API.one.example/v1/' });
+    expect(one).toBe(providerIdentity({ apiType: 'openai-chat', baseUrl: 'https://api.one.example/v1' }));
+    expect(one).not.toBe(providerIdentity({ apiType: 'openai-responses', baseUrl: 'https://api.one.example/v1' }));
+    expect(one).not.toBe(providerIdentity({ apiType: 'openai-chat', baseUrl: 'https://api.one.example/v2' }));
+  });
+
+  it('names a slot whose connection cannot be read by its connection, so its units match none made before', async () => {
+    const { ports } = setup({}, { connections: { 1: { ...healthy, apiType: 'openai-chat', baseUrl: 'https://api.one.example/v1' } } });
+    await expect(ports.slots.providers!('story-guides', models)).resolves.toEqual({
+      fast: 'openai-chat https://api.one.example/v1',
+      careful: 'connection 2',
+    });
   });
 });
 

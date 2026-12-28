@@ -153,11 +153,14 @@ export class AiArtifactRepository {
 
   /**
    * Gives a subject's artifact a new key, unless the new key already has one, and has its copies
-   * follow. It keeps its pipeline, so a feature whose pipeline names its text rules sees it as outdated.
+   * and its cached units follow. It keeps its pipeline, so a feature whose pipeline names its text
+   * rules sees it as outdated, and the build that updates it reuses every unit whose input the new
+   * rules left as it was.
    */
   async move(feature: string, fromKey: string, toKey: string): Promise<boolean> {
     if (fromKey === toKey) return false;
     const existing = alias(aiArtifacts, 'existing');
+    const taken = alias(aiJobSteps, 'taken');
     return await this.db.transaction(async (tx) => {
       const rows = await tx
         .update(aiArtifacts)
@@ -179,6 +182,29 @@ export class AiArtifactRepository {
         .update(aiArtifacts)
         .set({ copyOf: toKey })
         .where(and(eq(aiArtifacts.feature, feature), eq(aiArtifacts.copyOf, fromKey)));
+      await tx
+        .update(aiJobSteps)
+        .set({ subjectKey: toKey })
+        .where(
+          and(
+            eq(aiJobSteps.feature, feature),
+            eq(aiJobSteps.subjectKey, fromKey),
+            notExists(
+              tx
+                .select({ id: taken.id })
+                .from(taken)
+                .where(
+                  and(
+                    eq(taken.feature, feature),
+                    eq(taken.subjectKey, toKey),
+                    eq(taken.step, aiJobSteps.step),
+                    eq(taken.unit, aiJobSteps.unit),
+                    eq(taken.fingerprint, aiJobSteps.fingerprint),
+                  ),
+                ),
+            ),
+          ),
+        );
       return true;
     });
   }

@@ -6,6 +6,7 @@ import { splitWhileTooLong } from '../../ai-jobs/ai-split';
 import { askForJson } from './json-reply';
 import { CANONICAL_WORD_CHAR, WORD_EDGE, escapeRegExp, nameKey, nameSearchText, splitWords, straight, stripChars } from './name-text';
 import { toldInFirstPerson } from './names-step';
+import { sharingSystem } from './stable-prefix';
 import { mergeResult, namesResults, passageById, reviewResult, textResult } from './step-context';
 import { ENGLISH_STORY_LEXICON, storyLexicon, type StoryLexicon } from './story-lexicon';
 import type { StoryGuideSubject } from './story-guide-subject';
@@ -852,7 +853,8 @@ export function tiesAiStep(): AiStep<StoryGuideSubject> {
       const { passage, cast, placement } = prepare(ctx, unit.id);
       // A tie needs two different names from the list.
       if (cast.lines.length < 2) return checkTies([], passage, cast, placement);
-      const answers = await splitWhileTooLong(passage.text, (part) => askForJson(ctx, tiesRequest(part, cast), readTiesAnswer, 'relations'));
+      const shared = sharingSystem(ctx, passagesWithCast(textResult(ctx), namesResults(ctx)).length);
+      const answers = await splitWhileTooLong(passage.text, (part) => askForJson(shared, tiesRequest(part, cast), readTiesAnswer, 'relations'));
       return checkTies(answers.flat(), passage, cast, placement);
     },
   };

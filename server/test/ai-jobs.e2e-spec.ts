@@ -549,8 +549,21 @@ describe('AI jobs (e2e)', { timeout: 120_000 }, () => {
         });
       }
       const moved = `text-${randomUUID()}`;
+      const unit = { feature: engine.feature.id, step: 'names', unit: 'p1', fingerprint: 'a'.repeat(64), generation: 1, result: { n: 1 } };
+      await db.insert(schema.aiJobSteps).values([
+        { ...unit, subjectKey: source.key },
+        { ...unit, subjectKey: source.key, unit: 'p2' },
+        { ...unit, subjectKey: moved, unit: 'p2', result: { n: 2 } },
+      ]);
       expect(await engine.service.moveArtifact(engine.feature.id, source.key, moved)).toBe(true);
       for (const { key } of copies) expect((await engine.artifacts.findInfo(engine.feature.id, key))!.copyOf).toBe(moved);
+      const unitsOf = async (key: string) =>
+        (await db.select().from(schema.aiJobSteps).where(eq(schema.aiJobSteps.subjectKey, key)))
+          .map((row) => `${row.unit}:${JSON.stringify(row.result)}`)
+          .sort();
+      // The cached units follow the output; one the new key already holds stays as it is.
+      expect(await unitsOf(moved)).toEqual(['p1:{"n":1}', 'p2:{"n":2}']);
+      expect(await unitsOf(source.key)).toEqual(['p2:{"n":1}']);
       const result = await engine.service.remove({ feature: engine.feature.id, subjectKey: moved, subjectRef: source.ref, actor });
       expect([...result.removed].sort()).toEqual([moved, ...copies.map(({ key }) => key)].sort());
       expect(engine.audits.at(-1)).toMatchObject({ action: AuditAction.AiJobOutputDelete, meta: { copies: 2 } });

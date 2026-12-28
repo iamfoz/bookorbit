@@ -773,6 +773,15 @@ describe('reviewAiStep', () => {
     expect(ctx.requests).toHaveLength(3);
   });
 
+  it('says its system text repeats only when the cast needs several requests', async () => {
+    const ctx = threeBatches(() => '{"groups":[]}');
+    await reviewAiStep().run(ctx, { id: 'cast' });
+    expect(ctx.requests).toHaveLength(3);
+    expect(ctx.requests.map((request) => (request as { cache?: unknown }).cache)).toEqual(
+      Array.from({ length: 3 }, () => ({ prefix: 'system', key: 'story-guide.test' })),
+    );
+  });
+
   it('still leaves the review out when every batch fails', async () => {
     const ctx = threeBatches(() => new AiError('too-long'));
     await expect(reviewAiStep().run(ctx, { id: 'cast' })).rejects.toMatchObject({ code: 'too-long' });

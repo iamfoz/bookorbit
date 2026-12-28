@@ -20,6 +20,7 @@ import {
   thingKey,
 } from './name-text';
 import { ENGLISH_STORY_LEXICON, storyLexicon, type StoryLexicon } from './story-lexicon';
+import { sharingSystem } from './stable-prefix';
 import { mergeResult, passageOrder, textResult } from './step-context';
 import type { StoryGuideSubject } from './story-guide-subject';
 import type {
@@ -985,10 +986,11 @@ export function reviewAiStep(): AiStep<StoryGuideSubject> {
       const lexicon = storyLexicon(ctx.subject.text.language);
       const requests = reviewRequests(merge, text, REVIEW_CONTEXT_TOKENS, lexicon);
       const answers: unknown[][] = [];
+      const shared = sharingSystem(ctx, requests.length);
       for (const [index, request] of requests.entries()) {
         const startedAt = Date.now();
         try {
-          answers.push(await askForJson(ctx, request, readReviewAnswer));
+          answers.push(await askForJson(shared, request, readReviewAnswer));
         } catch (error) {
           const reason = error instanceof AiUnitSkipped ? error.reason : aiErrorCode(error);
           if (ctx.signal.aborted || (reason !== 'too-long' && reason !== 'invalid-json')) throw error;

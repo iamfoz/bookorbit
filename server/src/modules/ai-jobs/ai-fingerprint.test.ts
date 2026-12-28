@@ -26,6 +26,29 @@ describe('ai-fingerprint', () => {
     }
   });
 
+  it('hashes a unit with no effort level and no provider as it did before the two were added', () => {
+    const base = { feature: 'f', step: 's', version: 1, model: 'm', generation: 1, upstream: 'u', own: 'o' };
+    const before = hashOf('unit', 'f', 's', 1, 'm', 1, 'u', 'o');
+    expect(unitFingerprint(base)).toBe(before);
+    expect(unitFingerprint({ ...base, effort: null, provider: null })).toBe(before);
+    expect(unitFingerprint({ ...base, effort: undefined, provider: undefined })).toBe(before);
+  });
+
+  it('changes a unit fingerprint with the effort level and with the provider', () => {
+    const base = { feature: 'f', step: 's', version: 1, model: 'm', generation: 1, upstream: 'u', own: 'o' };
+    const prints = [
+      unitFingerprint(base),
+      unitFingerprint({ ...base, effort: 'low' }),
+      unitFingerprint({ ...base, effort: 'high' }),
+      unitFingerprint({ ...base, provider: 'openai-chat https://one.example/v1' }),
+      unitFingerprint({ ...base, provider: 'openai-chat https://two.example/v1' }),
+      unitFingerprint({ ...base, effort: 'high', provider: 'openai-chat https://one.example/v1' }),
+      // An effort level is never mistaken for a provider of the same text.
+      unitFingerprint({ ...base, provider: 'high' }),
+    ];
+    expect(new Set(prints).size).toBe(prints.length);
+  });
+
   it('digests upstream results whatever order units finished in', () => {
     const a = upstreamDigest([
       {

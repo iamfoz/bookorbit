@@ -25,10 +25,21 @@ export interface UnitFingerprintParts {
   upstream: string;
   /** The step's own fingerprint of the unit: its prompt and input. */
   own: string;
+  /** The effort level the slot set, which wins over the step's own; absent when it left effort to the step. */
+  effort?: string | null;
+  /** Which provider serves the model, where the engine was told; two providers can share a model name. */
+  provider?: string | null;
 }
 
+/**
+ * A unit with neither an effort level nor a provider hashes as it did before the two were added, so
+ * the units saved until then are still found.
+ */
 export function unitFingerprint(parts: UnitFingerprintParts): string {
-  return hashOf('unit', parts.feature, parts.step, parts.version, parts.model, parts.generation, parts.upstream, parts.own);
+  const base = ['unit', parts.feature, parts.step, parts.version, parts.model, parts.generation, parts.upstream, parts.own];
+  const effort = parts.effort ?? null;
+  const provider = parts.provider ?? null;
+  return effort === null && provider === null ? hashOf(...base) : hashOf(...base, { effort, provider });
 }
 
 export interface StepResults {

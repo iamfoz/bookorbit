@@ -34,7 +34,16 @@ export function healthReason(code: AiFailureCode | string | null): AiHealthReaso
 }
 
 interface ConnectionsView {
-  get(id: number): Promise<{ status: string; failingCode: AiFailureCode | null; quotas: Array<{ model: string }> }>;
+  get(id: number): Promise<{ apiType: string; baseUrl: string; status: string; failingCode: AiFailureCode | null; quotas: Array<{ model: string }> }>;
+}
+
+/**
+ * What tells one provider from another that serves a model of the same name: the API type and where
+ * requests go. Not the connection's id or key, so the same provider reached through a connection
+ * made again, or a second key, still reads as one.
+ */
+export function providerIdentity(connection: { apiType: string; baseUrl: string }): string {
+  return `${connection.apiType} ${connection.baseUrl.trim().replace(/\/+$/, '').toLowerCase()}`;
 }
 
 /**
@@ -107,6 +116,16 @@ export function createAiJobsPorts(deps: {
           else missing.push(slot);
         }
         return { models, missing };
+      },
+      async providers(_feature, models) {
+        const found: Partial<Record<AiJobSlot, string>> = {};
+        for (const [slot, choice] of Object.entries(models) as [AiJobSlot, AiJobSlotModel | undefined][]) {
+          if (!choice) continue;
+          const connection = await connections.get(choice.connectionId).catch(() => null);
+          // Never left out: a unit with no provider hashes the old way and would match one made by any provider.
+          found[slot] = connection ? providerIdentity(connection) : `connection ${choice.connectionId}`;
+        }
+        return found;
       },
     },
     health: {
