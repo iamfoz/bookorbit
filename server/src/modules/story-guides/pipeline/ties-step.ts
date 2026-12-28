@@ -458,6 +458,61 @@ function tiesAnother(unnamed: string, missing: string, named: readonly string[],
 }
 
 /**
+ * Whether the words right after the quote are an apposition that names others of the missing side's
+ * sort and not the missing side: "the well-known Scotland Yard officials, Messrs. Lestrade and
+ * Gregson" gives the Yard to those two, whoever else the paragraph names. Only a run of names counts,
+ * with their titles and "and" between, closed by a stop or the paragraph's end, and only a run of
+ * two or more: one name after a comma is as often the person spoken to ("of the Club, Watson").
+ */
+function besideAnother(after: string, missing: string, named: readonly string[], cast: TiesCast): boolean {
+  const lexicon = cast.lexicon ?? ENGLISH_STORY_LEXICON;
+  const opening = /^\s*[,:(\u2014\u2013]\s*/u.exec(after);
+  if (!opening) return false;
+  const person = (name: string) => cast.kindOf?.get(name) === 'character';
+  const own = nameTokens(named, lexicon);
+  const mine = new Set(nameTokens(cast.namesOf.get(missing) ?? [], lexicon));
+  if (missing === cast.narrator) for (const word of lexicon.firstPersonWords) mine.add(word);
+  const others = new Map<string, Set<string>>();
+  for (const [name, names] of cast.namesOf) {
+    const tokens = nameTokens(names, lexicon);
+    if (name === missing || !cast.kindOf?.has(name) || person(name) !== person(missing) || overlaps(own, tokens)) continue;
+    for (const token of tokens) others.set(token, (others.get(token) ?? new Set()).add(name));
+  }
+  let one: Set<string> | null = null;
+  let several = false;
+  const words = /([\p{L}\p{M}\p{N}_'-]+)([^\p{L}\p{M}\p{N}_]*)/uy;
+  words.lastIndex = opening[0].length;
+  const text = straight(after);
+  for (let match = words.exec(text); match; match = words.exec(text)) {
+    const word = match[1].toLowerCase().replace(/'s$/u, '');
+    const gap = match[2];
+    if (mine.has(word)) return false;
+    const owners = others.get(word);
+    if (owners) {
+      const same: Set<string> = one ? new Set([...owners].filter((name) => one!.has(name))) : owners;
+      if (one && same.size === 0) several = true;
+      else one = same;
+      if (!/^,?\s+$/u.test(gap)) return several;
+    } else if (lexicon.connectives.has(word) || lexicon.honorifics.has(word) || /^\p{Lu}/u.test(match[1])) {
+      // A title or an abbreviation before a name ("Mr.", "Messrs.").
+      if (!/^\.?\s+$/u.test(gap)) return false;
+    } else return false;
+  }
+  return several;
+}
+
+/**
+ * Whether the quote names the owner as the maker of a titled work: a possessive right before the
+ * work's name in quotation marks (Henri Murger's "Vie de Boheme") says who wrote it, not who owns it.
+ */
+function authored(shown: string, owner: readonly string[], work: readonly string[]): boolean {
+  const either = (names: readonly string[]) => names.map((name) => escapeRegExp(straight(name).normalize('NFC'))).join('|');
+  return new RegExp(`${WORD_EDGE}(?:${either(owner)})'s\\s+["'\u00ab\u2039\u201e\u201a]\\s*(?:${either(work)})${WORD_EDGE}`, 'iu').test(
+    shown.normalize('NFC'),
+  );
+}
+
+/**
  * Whether a role word beside a name says the tie runs the other way: "Murray, my orderly" names
  * Murray as the one who serves, so "a works_for Murray" is turned round. Read only where a
  * possessive stands before the role word and the name stands right beside it ("his private
@@ -506,10 +561,13 @@ function lastBefore(text: string, char: string, end: number): number {
  * The code checks on one passage's relations: a type on the list, both names in the passage's cast
  * and different, the quote really in the passage, and both sides named in the quote, in its
  * paragraph or the one before, or one there and the other within `TIE_WINDOW` characters before it.
- * In a first-person passage, "I" and "my" name its narrator. A family tie by birth needs a family
+ * A place of work must be named with its worker in the quote or those two paragraphs ("Here in
+ * London", said a page after the speaker's name, employs nobody). In a first-person passage, "I" and
+ * "my" name its narrator. A family tie by birth needs a family
  * word in its quote besides the names, or a possessive before a kin title; a marriage or betrothal
- * needs one only where the quote uses a kin title. A tie between a character and
- * something else is dropped when its quote gives the one side it names to another name. Where the
+ * needs one only where the quote uses a kin title. A tie between a character and something else is
+ * dropped when its quote, or a run of names right after it, gives the one side it names to another
+ * name. An `owns` is dropped when its quote names the owner as the maker of a titled work. Where the
  * lexicon has `tieCues`, the quote must hold a word for the type, and a role word beside a name
  * turns a tie that runs the wrong way round.
  */
@@ -591,7 +649,8 @@ export function checkTies(
         if (paragraphA && paragraphB) evidence = 'paragraph';
         else {
           const [nearbyA, nearbyB] = mentioned(Math.max(0, span[0] - TIE_WINDOW), paragraphEnd);
-          if ((paragraphA && nearbyB) || (paragraphB && nearbyA)) evidence = 'nearby';
+          const workplace = type === 'works_for' && cast.kindOf?.get(b) === 'place';
+          if (!workplace && ((paragraphA && nearbyB) || (paragraphB && nearbyA))) evidence = 'nearby';
           else reason = 'a side is not named near the quote';
         }
       }
@@ -606,8 +665,14 @@ export function checkTies(
         if (unstated && titled) reason = 'family only by a title';
         else if (unstated && !BY_MARRIAGE.has(type)) reason = 'no family word in the quote';
         else if (cue && !cue.test(unnamed)) reason = 'type not shown by the quote';
-        else if (quotedA !== quotedB && isCharacter(a) !== isCharacter(b) && tiesAnother(unnamed, quotedA ? b : a, quotedA ? namesA : namesB, cast)) {
-          reason = 'the quote ties another name';
+        else if (type === 'owns' && WORK_KINDS.has(cast.kindOf?.get(b) ?? '') && authored(shown, namesA, namesB)) {
+          reason = 'type not shown by the quote';
+        } else if (quotedA !== quotedB && isCharacter(a) !== isCharacter(b)) {
+          const missing = quotedA ? b : a;
+          const named = quotedA ? namesA : namesB;
+          if (tiesAnother(unnamed, missing, named, cast) || besideAnother(text.slice(span[1], paragraphEnd), missing, named, cast)) {
+            reason = 'the quote ties another name';
+          }
         }
       }
     }
@@ -680,6 +745,8 @@ export interface ShippedTie {
 export type TieShipDropReason =
   'reversed family link' | 'kind' | 'vague duplicate of a family tie' | 'owns a relative' | 'another blood tie between the same two';
 
+/** The kinds a titled work has. */
+const WORK_KINDS: ReadonlySet<string> = new Set(['object', 'idea']);
 const DIRECTED_FAMILY: ReadonlySet<string> = new Set(['parent_of', 'grandparent_of', 'aunt_or_uncle_of']);
 const BY_MARRIAGE: ReadonlySet<string> = new Set(['spouse_of', 'betrothed_to']);
 const SPECIFIC_FAMILY: ReadonlySet<string> = new Set([...DIRECTED_FAMILY, 'sibling_of', ...BY_MARRIAGE, 'cousin_of']);
@@ -770,7 +837,7 @@ export function tiesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'ties',
-    version: 5,
+    version: 6,
     slot: 'fast',
     dependsOn: ['text', 'names', 'merge', 'review'],
     units: (ctx) => passagesWithCast(textResult(ctx), namesResults(ctx)).map((passage) => ({ id: passage.id })),

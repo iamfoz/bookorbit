@@ -276,11 +276,130 @@ describe('acceptance checks on ties recorded from A Study in Scarlet', () => {
       tie('Henri Murger', 'owns', 'Vie de Bohème', 'Henri Murger’s “Vie de Bohème'),
       tie('Jefferson Hope', 'lives_at', 'Salt Lake City', 'hails also from Salt Lake City'),
     );
-    expect(reasons(result)).toEqual(['the quote ties another name', 'the quote ties another name', 'the quote ties another name']);
+    expect(reasons(result)).toEqual([
+      'the quote ties another name',
+      'the quote ties another name',
+      'the quote ties another name',
+      'type not shown by the quote',
+    ]);
+    expect(sides(result)).toEqual(['Harry Murcher works_for Holland Grove', 'Jefferson Hope lives_at Salt Lake City']);
+  });
+
+  it('reads a possessive before a title in quotation marks as who made the work, not who owns it', () => {
+    const text = [
+      'Dr. Watson sat skipping over the pages of Henri Murger’s “Vie de Bohème.”',
+      'He had sent the hat to Charpentier’s Boarding Establishment, and Hagrid’s umbrella stood by Carlyle’s ‘Sartor Resartus’.',
+    ].join('\n');
+    const { check } = passage(text, [
+      ['Henri Murger'],
+      ['Vie de Bohème', [], 'object'],
+      ['Charpentier'],
+      ['Boarding Establishment', [], 'place'],
+      ['Hagrid'],
+      ['umbrella', [], 'object'],
+      ['Carlyle'],
+      ['Sartor Resartus', [], 'object'],
+    ]);
+    const result = check(
+      tie('Henri Murger', 'owns', 'Vie de Bohème', 'Henri Murger’s “Vie de Bohème'),
+      tie('Carlyle', 'owns', 'Sartor Resartus', 'Carlyle’s ‘Sartor Resartus’'),
+      tie('Charpentier', 'owns', 'Boarding Establishment', 'Charpentier’s Boarding Establishment'),
+      tie('Hagrid', 'owns', 'umbrella', 'Hagrid’s umbrella'),
+    );
+    expect(reasons(result)).toEqual(['type not shown by the quote', 'type not shown by the quote']);
+    expect(sides(result)).toEqual(['Charpentier owns Boarding Establishment', 'Hagrid owns umbrella']);
+  });
+
+  it('takes a place of work only where its worker is named in the quote’s paragraph or the one before', () => {
+    const text = [
+      'Sherlock Holmes lit his pipe. Stamford had been a dresser at Barts.',
+      'The fog lay thick on the street that morning.',
+      '“Here in London we have lots of Government detectives. They come to the Agency when they are at fault.”',
+    ].join('\n');
+    const { check } = passage(text, [
+      ['Sherlock Holmes', ['Holmes']],
+      ['Stamford'],
+      ['Barts', [], 'place'],
+      ['London', [], 'place'],
+      ['Agency', [], 'group'],
+    ]);
+    const result = check(
+      tie('Sherlock Holmes', 'works_for', 'London', 'Here in London'),
+      tie('Sherlock Holmes', 'lives_at', 'London', 'Here in London'),
+      tie('Sherlock Holmes', 'works_for', 'Agency', 'come to the Agency'),
+      tie('Stamford', 'works_for', 'Barts', 'a dresser at Barts'),
+    );
+    expect(result.dropped.map((item) => `${item.a} ${item.type} ${item.b}: ${item.reason}`)).toEqual([
+      'Sherlock Holmes works_for London: a side is not named near the quote',
+    ]);
+    expect(result.kept.map((item) => `${item.a} ${item.type} ${item.b} ${item.evidence}`)).toEqual([
+      'Sherlock Holmes lives_at London nearby',
+      'Sherlock Holmes works_for Agency nearby',
+      'Stamford works_for Barts paragraph',
+    ]);
+    const kindOf = (name: string) => (name === 'Barts' ? 'place' : 'character');
+    expect(shipTies([{ a: 'Stamford', type: 'works_for', b: 'Barts', quote: result.kept[2].quote, order: 0 }], kindOf).dropped).toEqual([]);
+  });
+
+  it('keeps a tie whose quote is followed by one name, the person spoken to', () => {
+    const text = [
+      'Mycroft sat by the window. “He is a founder of the Diogenes Club, Watson.”',
+      'Sherlock Holmes spoke of the regulars at the Yard, Inspector Lestrade.',
+      'I was one of the old Barts men, Stamford and I.',
+    ].join('\n');
+    const { check } = passage(
+      text,
+      [
+        ['Mycroft'],
+        ['Watson'],
+        ['Sherlock Holmes', ['Holmes']],
+        ['Lestrade'],
+        ['Stamford'],
+        ['Diogenes Club', [], 'group'],
+        ['Yard', [], 'group'],
+        ['Barts', [], 'group'],
+      ],
+      'Watson',
+    );
+    const result = check(
+      tie('Mycroft', 'member_of', 'Diogenes Club', 'a founder of the Diogenes Club'),
+      tie('Sherlock Holmes', 'member_of', 'Yard', 'the regulars at the Yard'),
+      tie('Watson', 'member_of', 'Barts', 'the old Barts men'),
+    );
+    expect(reasons(result)).toEqual([]);
+    expect(sides(result)).toEqual(['Mycroft member_of Diogenes Club', 'Sherlock Holmes member_of Yard', 'Watson member_of Barts']);
+  });
+
+  it('drops a tie when the names right after its quote are others of the missing side’s sort', () => {
+    const text = [
+      'The credit belongs entirely to the well-known Scotland Yard officials, Messrs. Lestrade and Gregson. The man was apprehended in the rooms of Mr. Sherlock Holmes.',
+      'Sherlock Holmes knew that both had belonged to the Latter Day Saints, Brigham Young having led them west.',
+      'Wiggins took his sixpence. The pay went to the street Arabs. Wiggins led them off.',
+    ].join('\n');
+    const { check } = passage(text, [
+      ['Sherlock Holmes', ['Holmes']],
+      ['Lestrade'],
+      ['Gregson'],
+      ['Scotland Yard', [], 'group'],
+      ['Latter Day Saints', [], 'group'],
+      ['Brigham Young'],
+      ['Wiggins'],
+      ['street Arabs', [], 'group'],
+    ]);
+    const yard = 'the well-known Scotland Yard officials';
+    const result = check(
+      tie('Sherlock Holmes', 'member_of', 'Scotland Yard', yard),
+      tie('Lestrade', 'member_of', 'Scotland Yard', yard),
+      tie('Gregson', 'member_of', 'Scotland Yard', yard),
+      tie('Sherlock Holmes', 'member_of', 'Latter Day Saints', 'belonged to the Latter Day Saints'),
+      tie('Wiggins', 'member_of', 'street Arabs', 'The pay went to the street Arabs'),
+    );
+    expect(reasons(result)).toEqual(['the quote ties another name']);
     expect(sides(result)).toEqual([
-      'Harry Murcher works_for Holland Grove',
-      'Henri Murger owns Vie de Bohème',
-      'Jefferson Hope lives_at Salt Lake City',
+      'Lestrade member_of Scotland Yard',
+      'Gregson member_of Scotland Yard',
+      'Sherlock Holmes member_of Latter Day Saints',
+      'Wiggins member_of street Arabs',
     ]);
   });
 
@@ -522,7 +641,7 @@ describe('tiesAiStep', () => {
     const reply = JSON.stringify({ relations: [tie('Holmes', 'friend_of', 'Watson', 'Holmes and Watson shared rooms')] });
     const ctx = fakeStepContext(results, () => reply);
     const step = tiesAiStep();
-    expect(step).toMatchObject({ id: 'ties', version: 5, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
+    expect(step).toMatchObject({ id: 'ties', version: 6, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
     expect(step.sequential).toBeFalsy();
     expect(step.units(ctx)).toEqual([{ id: 'c1p1' }]);
     expect(step.fingerprint(ctx, { id: 'c1p1' })).toMatch(/^[0-9a-f]{64}$/);

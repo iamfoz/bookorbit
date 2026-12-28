@@ -698,6 +698,21 @@ describe('applyReview on a review that grouped what appears together', () => {
     });
     expect(pair.review([]).joins).toEqual([]);
   });
+
+  it('leaves a full name and its longer form apart when the text names them side by side, even if no chapter lists both', () => {
+    const adams = (chapter1: string) => book([[chapter1], ['John Adams read it.']], { c1p1: [['John Quincy Adams']], c2p1: [['John Adams']] });
+    expect(adams('John Quincy Adams wrote to John Adams.').review([]).joins).toEqual([]);
+    expect(adams('Mr. John Quincy Adams and his father, Mr. John Adams, dined.').review([]).joins).toEqual([]);
+    expect(adams('John Quincy Adams wrote a letter.').review([]).joins).toHaveLength(1);
+    expect(adams('John Quincy Adams, better known as John Adams, wrote.').review([]).joins).toHaveLength(1);
+    const far = 'John Quincy Adams wrote a very long letter that night and sealed it, and in the morning it went by the first post to John Adams.';
+    expect(adams(far).review([]).joins).toHaveLength(1);
+    const senator = book([['John Quincy Adams wrote to John Adams.'], ['Senator John Quincy Adams sat.'], ['President John Adams read it.']], {
+      c2p1: [['Senator John Quincy Adams']],
+      c3p1: [['President John Adams']],
+    });
+    expect(senator.review([]).joins).toEqual([]);
+  });
 });
 
 describe('reviewAiStep', () => {
@@ -717,7 +732,7 @@ describe('reviewAiStep', () => {
       JSON.stringify({ groups: [{ ids: [id('Jeff'), id('Jefferson Hope')], from: 2 }] }),
     );
     const step = reviewAiStep();
-    expect(step).toMatchObject({ id: 'review', version: 6, slot: 'careful', dependsOn: ['text', 'merge'] });
+    expect(step).toMatchObject({ id: 'review', version: 7, slot: 'careful', dependsOn: ['text', 'merge'] });
     expect(step.units(ctx)).toEqual([{ id: 'cast' }]);
     expect(step.fingerprint(ctx, { id: 'cast' })).toMatch(/^[0-9a-f]{64}$/);
     const result = await step.run(ctx, { id: 'cast' });

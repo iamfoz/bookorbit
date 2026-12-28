@@ -35,7 +35,8 @@ export function entityKind(entity: Pick<StoryMergedEntity, 'kinds'>): StoryGuide
  * people share it, to the one seen last in the chapter; a titled one ("Mr. Drake") only by its exact
  * name. A full name never joins a person whose name conflicts with it, and a person never collects
  * another person's name as an alias, nor a full-named one a name that marks another generation ("Elder Drebber") from
- * an entry that does not name them in full.
+ * an entry that does not name them in full. A bare surname the passage shows to be the elder of two namesakes goes to
+ * the person named as that elder, or, when there is none, tells nothing of the full-named younger one.
  */
 export function mergeNames(
   passages: readonly StoryPassage[],
@@ -128,6 +129,29 @@ export function mergeNames(
       }
       if (!shared && target === undefined && entry.kind === 'group')
         target = houseOf(matchKey(entry.name), byName, byAlias, groupOnly, lexicon.houseWords);
+      // A word someone is called by ("Elinor") names no namesake of another generation.
+      const calledBy =
+        own.length === 1 && [...(firstNames.get(own[0]) ?? [])].some((id) => generationOf(entities[id].name, lexicon.generationWords) === null);
+      if (!shared && entry.kind === 'character' && own.length === 1 && !calledBy && elderNamesake(entry, own[0], passage.text, lexicon)) {
+        const elders = entities.filter(
+          (entity) =>
+            person(entity.id) &&
+            ownWords(entity.name).includes(own[0]) &&
+            [entity.name, ...[...entity.names.values()].map((name) => name.key)].some(
+              (name) => generationOf(name, lexicon.generationWords) === 'elder',
+            ),
+        );
+        // A full-named person already described by such a word ("senior partner") is the elder one.
+        const younger = (id: number) =>
+          ownWords(entities[id].name).length >= 2 && !entities[id].what.some((item) => elderWordAt(item.text, lexicon) >= 0);
+        if (elders.length > 0)
+          target = elders.reduce((best, entity) => (lastSeen.get(entity.id)!.index > lastSeen.get(best.id)!.index ? entity : best)).id;
+        else if (target !== undefined && person(target) && younger(target)) {
+          // The elder has no entry of their own: the passage still places the name, but tells nothing of the younger namesake.
+          for (const name of [...all, written]) placed[nameKey(name)] ??= target;
+          continue;
+        }
+      }
       if (target === undefined) {
         target = entities.length;
         entities.push({ id: target, name: entry.name, first: passage.id, names: new Map(), kinds: [], what: [], passages: [] });
@@ -278,6 +302,45 @@ function houseOf(
   return undefined;
 }
 
+/**
+ * Whether a bare surname's entry is the elder of two namesakes: the model's description calls it by a word that marks
+ * the elder ("Elder with a son"; never "son of an Elder", "Elder's son", "elder brother" or a description with a word
+ * for the younger), and every sentence of the passage that writes the name holds such a word or a word for a child
+ * ("Drebber has a son", "Drebber, who were the four principal Elders").
+ */
+function elderNamesake(entry: StoryNameEntry, surname: string, text: string, lexicon: StoryLexicon): boolean {
+  const names = [entry.name, ...entry.aliases];
+  if (names.some((name) => ownWordsIn(name, lexicon).some((word) => word !== surname))) return false;
+  const child = lexicon.tieCues?.holder.parent_of?.b;
+  const told = lettersOf(entry.what);
+  const at = elderWordAt(entry.what, lexicon);
+  if (at < 0 || told.slice(0, at).some((word) => child?.test(word))) return false;
+  const next = told.slice(at + 1).find((word) => word.length > 1);
+  if (next !== undefined && lexicon.familyWords.test(next)) return false;
+  if (told.some((word) => lexicon.generationWords.younger.has(word)) || lexicon.tieCues?.cue.sibling_of?.test(entry.what)) return false;
+  const plain = text.replace(/’/g, "'");
+  const mentions = names.flatMap((name) => [...plain.matchAll(namePattern(name, lexicon.nameInflection, 'gu'))]);
+  return (
+    mentions.length > 0 &&
+    mentions.every((mention) => {
+      const from = Math.max(...['.', '!', '?', '\n'].map((mark) => plain.lastIndexOf(mark, mention.index))) + 1;
+      const rest = plain.slice(mention.index + mention[0].length).search(/[.!?\n]/u);
+      const sentence = plain.slice(from, rest < 0 ? plain.length : mention.index + mention[0].length + rest);
+      return elderWordAt(sentence, lexicon) >= 0 || lettersOf(sentence).some((word) => child?.test(word));
+    })
+  );
+}
+
+function lettersOf(text: string): string[] {
+  return text.toLowerCase().match(/\p{L}+/gu) ?? [];
+}
+
+/** Where a text first holds a word that marks the elder of two namesakes, also in the plural ("Elders"); -1 for nowhere. */
+function elderWordAt(text: string, lexicon: StoryLexicon): number {
+  const { elder } = lexicon.generationWords;
+  return lettersOf(text).findIndex((word) => elder.has(word) || (word.endsWith('s') && elder.has(word.slice(0, -1))));
+}
+
 function add<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
   let set = map.get(key);
   if (!set) map.set(key, (set = new Set()));
@@ -288,7 +351,7 @@ function add<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
 export function mergeAiStep(): AiStep<StoryGuideSubject> {
   return {
     id: 'merge',
-    version: 6,
+    version: 7,
     slot: null,
     dependsOn: ['text', 'names'],
     units: () => [{ id: 'book' }],

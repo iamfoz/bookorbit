@@ -681,6 +681,16 @@ export function applyReview(
     // A full name with and without its middle names: "Enoch J. Drebber" and "Enoch Drebber". Middle names that differ
     // ("John A. Smith", "John B. Smith") leave all who share the first name and surname apart.
     const byEnds = new Map<string, number[]>();
+    // The entry's full name as the text can have it, with and without the titles and role words before it.
+    const fullForms = (id: number) => {
+      const full = entities[id].names.map((name) => name.text).filter((name) => ownOf(name).join(' ') === bareWords(id).join(' '));
+      const untitled = (name: string) => {
+        const words = splitWords(name);
+        const first = words.findIndex((word) => plain(comparison(word.replace(/^\.+|\.+$/g, '').toLowerCase())));
+        return words.slice(Math.max(first, 0)).join(' ');
+      };
+      return [...new Set([...full, ...full.map(untitled)])];
+    };
     for (const own of byOwn.keys()) {
       const words = own.split(' ');
       if (words.length >= 2)
@@ -695,6 +705,8 @@ export function applyReview(
       const fits = (a: readonly string[], b: readonly string[]) =>
         a.every((word) => b.some((other) => (word.length === 1 ? other.startsWith(word) : other === word || other === word[0])));
       if (ids.length < 2 || !middles.every((a) => middles.every((b) => fits(a, b) || fits(b, a))) || !onePerson(ids)) continue;
+      // Two forms the text names side by side, with no word saying they are one, are two people ("John Quincy Adams wrote to John Adams").
+      if (ids.some((a) => ids.some((b) => a < b && namedApart(fullForms(a), fullForms(b), text, lexicon)))) continue;
       const sorted = [...ids].sort((a, b) => order.get(entities[a].first)! - order.get(entities[b].first)! || a - b);
       sorted.slice(1).forEach((id) => pair(sorted[0], id));
     }
@@ -848,6 +860,27 @@ function aliasCue(entities: readonly StoryMergedEntity[], a: number, b: number, 
   return false;
 }
 
+/** Whether a line has a name of each list within a quote's length and does not say that the two are one. */
+function namedApart(mine: readonly string[], theirs: readonly string[], text: TextStepResult, lexicon: StoryLexicon): boolean {
+  for (const passage of text.passages) {
+    for (const line of passage.text.split('\n')) {
+      const search = nameSearchText(line, !!lexicon.canonicalNameMatches);
+      const own = occurrences(search, mine, lexicon);
+      if (own.length === 0) continue;
+      const other = occurrences(search, theirs, lexicon);
+      for (const x of own) {
+        for (const y of other) {
+          if (x.start < y.end && y.start < x.end) continue;
+          const [start, end] = [Math.min(x.start, y.start), Math.max(x.end, y.end)];
+          if (splitWords(line.slice(start, end)).length > QUOTE_WORDS || lexicon.aliasCue.test(line.slice(start, end))) continue;
+          if (!lexicon.identityLink(line.slice(Math.min(x.end, y.end), Math.max(x.start, y.start)), line.slice(end, end + 2))) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /** Whole-word occurrences of any of the names, comparing apostrophes as one, with their case endings where names inflect. */
 function occurrences(search: ReturnType<typeof nameSearchText>, names: readonly string[], lexicon: StoryLexicon): { start: number; end: number }[] {
   return names.flatMap((name) => {
@@ -933,7 +966,7 @@ export function reviewAiStep(): AiStep<StoryGuideSubject> {
   const logger = new Logger('StoryGuidePipeline');
   return {
     id: 'review',
-    version: 6,
+    version: 7,
     slot: 'careful',
     dependsOn: ['text', 'merge'],
     units: () => [{ id: 'cast' }],
