@@ -77,11 +77,15 @@ export const aiUsage = pgTable(
     outputTokens: integer('output_tokens').notNull().default(0),
     reasoningTokens: integer('reasoning_tokens').notNull().default(0),
     cachedTokens: integer('cached_tokens').notNull().default(0),
+    /** Input tokens written to the provider's prompt cache; null where the provider does not say. */
+    cacheWriteTokens: integer('cache_write_tokens'),
     /** Estimated cost in millionths of a dollar; null when the slot has no prices. */
     costMicros: bigint('cost_micros', { mode: 'number' }),
     durationMs: integer('duration_ms').notNull(),
     outcome: varchar('outcome', { length: 60 }).notNull(),
     jobId: varchar('job_id', { length: 64 }),
+    /** The job step a request was made for; null outside a job. */
+    step: varchar('step', { length: 40 }),
     attempt: integer('attempt').notNull().default(1),
     /** The reader a request was made for; null for builds and the admin's own requests. */
     userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),

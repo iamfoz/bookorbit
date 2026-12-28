@@ -17,6 +17,7 @@ import { AiProviderFailure } from './ai-adapter.interface';
 import {
   bearerHeaders,
   finishReason,
+  hostIs,
   isRecord,
   isStrictCompatible,
   isWebPage,
@@ -54,6 +55,7 @@ export class OpenAiResponsesAdapter implements AiAdapter {
     if (request.stream) body.stream = true;
     if (!omit.has('max_output_tokens')) body.max_output_tokens = request.maxOutputTokens;
     if (!omit.has('store')) body.store = false;
+    if (request.cacheKey && !omit.has('prompt_cache_key')) body.prompt_cache_key = request.cacheKey;
     if (request.effort && !omit.has('reasoning')) body.reasoning = { effort: request.effort };
     if (json === 'schema' && request.schema) {
       body.text = { format: { type: 'json_schema', name: 'reply', schema: request.schema, strict: isStrictCompatible(request.schema) } };
@@ -67,6 +69,10 @@ export class OpenAiResponsesAdapter implements AiAdapter {
       headers: bearerHeaders(target.key, target.headers),
       body: JSON.stringify(body),
     };
+  }
+
+  cacheHintsKnown(target: AiAdapterTarget): boolean {
+    return hostIs(target.baseUrl, 'api.openai.com');
   }
 
   parseResponse(response: AiHttpResponse): AiAdapterResult | null {

@@ -74,6 +74,35 @@ describe('OpenAiResponsesAdapter', () => {
     });
   });
 
+  describe('the cache key', () => {
+    it('is sent only when given, and not once it was rejected', () => {
+      expect('prompt_cache_key' in bodyOf(adapter.buildRequest(target, request()))).toBe(false);
+      expect(bodyOf(adapter.buildRequest(target, request({ cacheKey: 'k1', cachePrefix: 40 }))).prompt_cache_key).toBe('k1');
+      const omit = new Set(['prompt_cache_key']);
+      expect('prompt_cache_key' in bodyOf(adapter.buildRequest(target, request({ cacheKey: 'k1', omit })))).toBe(false);
+    });
+
+    it('is documented on api.openai.com only', () => {
+      expect(adapter.cacheHintsKnown(target)).toBe(true);
+      expect(adapter.cacheHintsKnown({ ...target, baseUrl: 'http://localhost:8000/v1' })).toBe(false);
+    });
+
+    it('is read as a parameter to leave out when a server refuses it', () => {
+      const text = JSON.stringify({ error: { message: 'Unknown parameter', code: 'unknown_parameter', param: 'prompt_cache_key' } });
+      const error = adapter.parseError({ status: 400, headers: new Headers(), text, durationMs: 1 });
+      expect(error).toMatchObject({ kind: 'bad-parameter', parameter: 'prompt_cache_key' });
+    });
+
+    it('comes back as cache reads and writes in the usage, whole or at the end of a stream', () => {
+      const usage = { input_tokens: 1000, output_tokens: 20, input_tokens_details: { cached_tokens: 400, cache_write_tokens: 300 } };
+      const response = { model: 'm', status: 'completed', output: [], usage };
+      const expected = { input: 1000, output: 20, reasoning: 0, cached: 400, cacheWrite: 300 };
+      expect(adapter.parseResponse({ status: 200, headers: new Headers(), text: JSON.stringify(response), durationMs: 1 })?.usage).toEqual(expected);
+      const event = { event: 'response.completed', data: JSON.stringify({ type: 'response.completed', response }) };
+      expect(adapter.parseStreamEvent(event)?.usage).toEqual(expected);
+    });
+  });
+
   describe('parseResponse', () => {
     it('reads the output text from the message items, skipping reasoning items', () => {
       expect(adapter.parseResponse(fixture('success'))).toEqual({

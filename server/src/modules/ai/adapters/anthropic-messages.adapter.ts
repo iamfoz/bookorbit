@@ -16,6 +16,7 @@ import type {
 } from './ai-adapter.interface';
 import { AiProviderFailure } from './ai-adapter.interface';
 import {
+  CACHE_MARKER,
   finishReason,
   isLengthFinish,
   isRecord,
@@ -30,6 +31,7 @@ import {
   refusesEffort,
   rejectedParameter,
   retryAfterSeconds,
+  splitAtPrefix,
   streamedError,
   strictSchema,
   throttledWithout429,
@@ -43,6 +45,16 @@ const MODEL_PAGE_LIMIT = 1000;
 const MAX_MODEL_PAGES = 10;
 /** The omit key for `output_config.effort`, which a model can refuse while it takes `output_config.format`. */
 const EFFORT_PARAMETER = 'output_config.effort';
+/**
+ * The shortest prefix each model caches, by its name; a shorter one is processed uncached, with no
+ * error. Models not listed here take the lowest, which newer ones share.
+ */
+const CACHE_MINIMUMS: ReadonlyArray<[RegExp, number]> = [
+  [/opus-4-[56]|haiku-4-5/, 4096],
+  [/opus-4-7|mythos-preview|haiku-3-5|3-5-haiku/, 2048],
+  [/opus-4-[18]|opus-4(?!-\d(?!\d))|sonnet-4|sonnet-5(?!-\d(?!\d))/, 1024],
+];
+const CACHE_MINIMUM_DEFAULT = 512;
 
 /**
  * Anthropic Messages: Anthropic, and Claude behind Bedrock, OpenRouter, CLIProxyAPI, DeepSeek's
@@ -56,12 +68,18 @@ export class AnthropicMessagesAdapter implements AiAdapter {
     const instruct = request.json !== 'none' && !enforce;
     const system = [request.system, instruct ? jsonInstructions(request.schema) : null].filter(Boolean).join('\n\n');
 
+    // One breakpoint, where the part other requests repeat ends; the API allows four.
+    const mark = request.omit.has('cache_control') ? undefined : request.cachePrefix;
+
     const body: Record<string, unknown> = {
       model: request.model,
       max_tokens: request.maxOutputTokens,
-      messages: request.messages.map((message) => ({ role: message.role, content: anthropicContent(message.content) })),
+      messages: request.messages.map((message, index) => ({
+        role: message.role,
+        content: index === 0 && typeof mark === 'number' ? markedContent(message.content, mark) : anthropicContent(message.content),
+      })),
     };
-    if (system) body.system = system;
+    if (system) body.system = mark === 'system' && system.trim() ? [{ type: 'text', text: system, cache_control: CACHE_MARKER }] : system;
     if (request.stream) body.stream = true;
     const outputConfig: Record<string, unknown> = {};
     if (enforce && request.schema) {
@@ -123,6 +141,15 @@ export class AnthropicMessagesAdapter implements AiAdapter {
       default:
         return isRecord(body.error) ? { error: streamedError(body.error, (response) => this.parseError(response)) } : null;
     }
+  }
+
+  cacheHintsKnown(target: AiAdapterTarget): boolean {
+    return isAnthropic(target.baseUrl);
+  }
+
+  cacheMinimumTokens(model: string): number {
+    const name = model.toLowerCase().replace(/[._]/g, '-');
+    return CACHE_MINIMUMS.find(([pattern]) => pattern.test(name))?.[1] ?? CACHE_MINIMUM_DEFAULT;
   }
 
   parseError(response: AiHttpResponse): AiProviderError {
@@ -229,4 +256,19 @@ function anthropicContent(content: AiMessage['content']): unknown {
       ? { type: 'text', text: part.text }
       : { type: 'image', source: { type: 'base64', media_type: part.mediaType, data: part.data } },
   );
+}
+
+/** The content with its text cut after `chars` characters and a cache breakpoint on the part before the cut. */
+function markedContent(content: AiMessage['content'], chars: number): unknown {
+  const parts = typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content;
+  const at = parts.findIndex((part) => part.type === 'text');
+  const blocks = anthropicContent(parts) as unknown[];
+  const text = parts[at];
+  if (text?.type !== 'text') return anthropicContent(content);
+  // The API refuses a text block of nothing but white space, so a cut that would leave one is not made.
+  const [start, rest] = splitAtPrefix(text.text, chars);
+  if (start.trim() === '') return anthropicContent(content);
+  const [head, tail] = rest === undefined || rest.trim() === '' ? [text.text, undefined] : [start, rest];
+  blocks.splice(at, 1, { type: 'text', text: head, cache_control: CACHE_MARKER }, ...(tail === undefined ? [] : [{ type: 'text', text: tail }]));
+  return blocks;
 }

@@ -17,6 +17,7 @@ import { AiProviderFailure } from './ai-adapter.interface';
 import {
   bearerHeaders,
   finishReason,
+  hostIs,
   isLengthFinish,
   isRecord,
   isStrictCompatible,
@@ -87,6 +88,8 @@ export class OpenAiChatAdapter implements AiAdapter {
       body.reasoning_effort = request.effort;
     }
     if (openRouter && !omit.has('usage')) body.usage = { include: true };
+    // Not beside OpenRouter's `require_parameters`, which might rule out providers that do not list the key.
+    if (request.cacheKey && !omit.has('prompt_cache_key') && !routerFilters) body.prompt_cache_key = request.cacheKey;
 
     return {
       method: 'POST',
@@ -94,6 +97,10 @@ export class OpenAiChatAdapter implements AiAdapter {
       headers: bearerHeaders(target.key, target.headers),
       body: JSON.stringify(body),
     };
+  }
+
+  cacheHintsKnown(target: AiAdapterTarget): boolean {
+    return hostIs(target.baseUrl, 'api.openai.com');
   }
 
   parseResponse(response: AiHttpResponse): AiAdapterResult | null {

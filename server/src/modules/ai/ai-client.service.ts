@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import type { AiFailureCode, AiJsonSupport, AiModelPrices, AiSlot, AiUsageOutcome } from '@bookorbit/types';
 
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import type { AiAdapter, AiAdapterResult, AiAdapterTarget, AiAdapterUsage, AiMessage, AiProviderError } from './adapters/ai-adapter.interface';
-import { EFFORT_PARAMETERS, isRecord, isWebPage, parseJson } from './adapters/ai-adapter-common';
+import { CACHE_MINIMUM_TOKENS, CACHE_PARAMETERS, EFFORT_PARAMETERS, isRecord, isWebPage, parseJson } from './adapters/ai-adapter-common';
 import { AI_ADAPTERS } from './adapters';
 import { AiBudgetService, toMicros } from './ai-budget.service';
 import { AiError, type AiErrorDetails, type AiRequest, type AiResult, type AiSlotChoice, type AiUsage } from './ai-client.types';
@@ -71,6 +72,13 @@ const JOB_STREAM_MAX_BYTES = 8 * AI_MAX_RESPONSE_BYTES;
 const STREAM_WORDS = /\bstream(?:ing|ed|_options)?\b/i;
 /** A body that is server-sent events, whatever content type it was sent with. */
 const SSE_START = /^\uFEFF?\s*(?:data|event|id|retry)?:/;
+/** How long a prefix stays warm after a request that shares it: under the five minutes the shortest provider cache lives. */
+export const AI_CACHE_WARM_MS = 4 * 60_000;
+/** The longest a request waits on the first of its prefix, which a slow or unstreamed reply may not hold the rest behind. */
+export const AI_CACHE_LEAD_MS = 30_000;
+/** Prefixes remembered as warm before the cold ones are forgotten. */
+const WARM_PREFIXES_KEPT = 256;
+const NOT_WARMING = (): void => undefined;
 
 export interface AiCompleteOptions {
   /** For the admin's Try it, which runs before a feature is on. */
@@ -104,6 +112,14 @@ interface Attempt {
 /** Everything one `complete` call carries between attempts. */
 interface Run {
   request: AiRequest;
+  /** What the adapter is told of the request's cache hint, and the name of the prefix its requests wait on. */
+  cache: { prefix?: 'system' | number; key?: string; group?: string; known: boolean };
+  /** The cache hints the newest request carried, by their omit keys. */
+  hintsSent: string[];
+  /** A refusal that named nothing was answered by leaving these hints out; kept out for good once a reply comes. */
+  hintsDropped: string[];
+  /** Tells the requests waiting on this one's prefix that the provider began to answer. */
+  started?: () => void;
   choice: AiSlotChoice;
   connection: ResolvedAiConnection & { id: number };
   adapter: AiAdapter;
@@ -176,7 +192,10 @@ export class AiClient {
   private readonly unstreamed = new Map<string, 'refused' | 'no-usage'>();
   /** Where an unstreamed reply counts no tokens either, so a stream loses nothing. */
   private readonly uncounted = new Set<string>();
+  /** Prefixes by connection and model: `first` while one request goes ahead of the rest, then warm until `until`. */
+  private readonly warming = new Map<string, { until: number; first?: Promise<void> }>();
   /** Overridden in tests. */
+  cacheLeadMs = AI_CACHE_LEAD_MS;
   retryDelaysMs: readonly number[] = AI_RETRY_DELAYS_MS;
   streamRetryDelaysMs: readonly number[] = AI_STREAM_RETRY_DELAYS_MS;
   random: () => number = Math.random;
@@ -260,11 +279,15 @@ export class AiClient {
     const connection = (await this.connections.resolve(choice.connectionId)) as ResolvedAiConnection & { id: number };
     const target = aiProviderTarget(connection);
     const quotaWait = (await this.quota.find(connection.id, choice.model)) !== null;
+    const adapter = AI_ADAPTERS[connection.apiType];
     return {
       request,
+      cache: cacheOf(request, adapter, target, connection.id, choice.model),
+      hintsSent: [],
+      hintsDropped: [],
       choice,
       connection,
-      adapter: AI_ADAPTERS[connection.apiType],
+      adapter,
       target,
       settings,
       json: !request.schema ? 'none' : choice.jsonMode === 'auto' ? (connection.jsonSupport ?? 'schema') : choice.jsonMode,
@@ -317,8 +340,11 @@ export class AiClient {
       effortChosen: choice.effort !== undefined,
       omit: this.omitFor(run),
       stream: true,
+      ...(run.cache.prefix !== undefined ? { cachePrefix: run.cache.prefix } : {}),
+      ...(run.cache.key ? { cacheKey: run.cache.key } : {}),
     });
     run.effortSent = carriesEffort(httpRequest.body);
+    run.hintsSent = hintsIn(httpRequest.body);
 
     const release = await this.acquire(run);
     const attempt: Attempt = { number, startedAt: new Date() };
@@ -429,6 +455,7 @@ export class AiClient {
 
   /** Records a streamed reply and turns it into a result. A reply cut short is kept as it is. */
   private async streamed(run: Run, attempt: Attempt, reply: AiAdapterResult, durationMs: number): Promise<AiResult> {
+    if (run.hintsDropped.length > 0) this.keepHintless(run);
     const usage = reply.usageReported ? reply.usage : this.estimatedUsage(run, reply.text);
     const cost = costOf(usage, run.choice.prices);
     const outcome: AiUsageOutcome = reply.finish === 'stop' ? 'ok' : reply.finish;
@@ -459,6 +486,41 @@ export class AiClient {
     };
   }
 
+  /**
+   * Requests that declare the same prefix: the first goes alone until the provider begins to answer
+   * it, or it fails, and the rest follow together. A provider's cache entry can be read only once the
+   * reply that writes it has begun, so requests sent side by side would each pay for the prefix. A
+   * request that declares none passes straight through.
+   */
+  private async aheadOfItsPrefix(run: Run): Promise<(answered?: boolean) => void> {
+    const group = run.cache.group;
+    if (!group) return NOT_WARMING;
+    const now = Date.now();
+    const state = this.warming.get(group);
+    if (state?.first) {
+      await orCancelled(state.first, this.cacheLeadMs, run.request.signal);
+      return NOT_WARMING;
+    }
+    if (state && state.until > now) {
+      state.until = now + AI_CACHE_WARM_MS;
+      return NOT_WARMING;
+    }
+    if (this.warming.size >= WARM_PREFIXES_KEPT) {
+      for (const [key, kept] of this.warming) if (!kept.first && kept.until <= now) this.warming.delete(key);
+    }
+    let open: () => void = NOT_WARMING;
+    const mine: { until: number; first?: Promise<void> } = { until: 0, first: new Promise<void>((resolve) => (open = resolve)) };
+    this.warming.set(group, mine);
+    return (answered = false) => {
+      if (!mine.first) return;
+      mine.first = undefined;
+      // Unanswered, nothing was cached: the requests already waiting go on, and the next to come goes first again.
+      if (answered) mine.until = Date.now() + AI_CACHE_WARM_MS;
+      else this.warming.delete(group);
+      open();
+    };
+  }
+
   private async acquire(run: Run): Promise<() => void> {
     const { connection, request } = run;
     try {
@@ -479,23 +541,36 @@ export class AiClient {
     const { request, choice, connection, adapter } = run;
     await this.budget.checkRequest({ feature: request.feature, jobId: request.jobId, worstCaseMicros: this.worstCase(run) });
 
-    // Without the usage a stream is asked to end with, the unstreamed reply is the one that counts tokens.
-    const streaming = run.streaming && !this.omitted(connection.id, choice.model).has('stream_options');
-    const httpRequest = adapter.buildRequest(run.target, {
-      model: choice.model,
-      system: request.system,
-      messages: run.messages,
-      json: run.json,
-      schema: request.schema,
-      maxOutputTokens: run.maxOutputTokens,
-      effort: choice.effort ?? request.effort,
-      effortChosen: choice.effort !== undefined,
-      omit: this.omitFor(run),
-      ...(streaming ? { stream: true } : {}),
-    });
-    run.effortSent = carriesEffort(httpRequest.body);
-
-    const release = await this.acquire(run);
+    // After the wait, so a hint the first request was refused over is already left out of this one.
+    const opened = await this.aheadOfItsPrefix(run);
+    run.started = () => opened(true);
+    let streaming: boolean;
+    let httpRequest: AiHttpRequest;
+    let release: () => void;
+    try {
+      // Without the usage a stream is asked to end with, the unstreamed reply is the one that counts tokens.
+      streaming = run.streaming && !this.omitted(connection.id, choice.model).has('stream_options');
+      httpRequest = adapter.buildRequest(run.target, {
+        model: choice.model,
+        system: request.system,
+        messages: run.messages,
+        json: run.json,
+        schema: request.schema,
+        maxOutputTokens: run.maxOutputTokens,
+        effort: choice.effort ?? request.effort,
+        effortChosen: choice.effort !== undefined,
+        omit: this.omitFor(run),
+        ...(streaming ? { stream: true } : {}),
+        ...(run.cache.prefix !== undefined ? { cachePrefix: run.cache.prefix } : {}),
+        ...(run.cache.key ? { cacheKey: run.cache.key } : {}),
+      });
+      run.effortSent = carriesEffort(httpRequest.body);
+      run.hintsSent = hintsIn(httpRequest.body);
+      release = await this.acquire(run);
+    } catch (err) {
+      opened();
+      throw err;
+    }
     const attempt: Attempt = { number, startedAt: new Date() };
     const options = { networkProfile: connection.networkProfile, timeoutMs: connection.timeoutMs, signal: request.signal };
     let response: AiHttpResponse;
@@ -506,10 +581,12 @@ export class AiClient {
       else response = await this.http.send(httpRequest, options);
     } catch (err) {
       release();
+      opened();
       if (!(err instanceof AiNetworkError)) throw err;
       return this.onNetworkError(run, attempt, err);
     }
     release();
+    opened(response.status >= 200 && response.status < 300);
 
     if (streamed) {
       return 'error' in streamed ? this.onProviderError(run, attempt, streamed.error, response) : this.onReply(run, attempt, streamed, response);
@@ -618,6 +695,7 @@ export class AiClient {
         }
         understood = true;
         if (piece.error) return { error: piece.error };
+        run.started?.();
         if (piece.model) reply.model = piece.model;
         if (piece.usage) {
           reply.usageReported = true;
@@ -679,6 +757,7 @@ export class AiClient {
 
   private async onReply(run: Run, attempt: Attempt, reply: AiAdapterResult, response: AiHttpResponse): Promise<Step> {
     const { request, choice } = run;
+    if (run.hintsDropped.length > 0) this.keepHintless(run);
     const cost = costOf(reply.usage, choice.prices);
     const result = (text: string, json?: unknown): AiResult => ({
       text,
@@ -760,6 +839,7 @@ export class AiClient {
           );
           return { retry: true, cause: 'parameter' };
         }
+        if (dropsHints(run, error)) return { retry: true, cause: 'parameter' };
         throw new AiError('bad-request', `The provider refused the request: ${message}`, details);
       }
       case 'rate-limited': {
@@ -820,6 +900,7 @@ export class AiClient {
       }
       default:
         await record('error:bad-request');
+        if (dropsHints(run, error)) return { retry: true, cause: 'parameter' };
         throw new AiError('bad-request', `The provider refused the request: ${message}`, details);
     }
   }
@@ -941,7 +1022,8 @@ export class AiClient {
    * level was refused before, so a refusal reaches the admin instead of being skipped.
    */
   private omitFor(run: Run): ReadonlySet<string> {
-    const omitted = this.omitted(run.connection.id, run.choice.model);
+    const remembered = this.omitted(run.connection.id, run.choice.model);
+    const omitted = run.hintsDropped.length > 0 ? new Set([...remembered, ...run.hintsDropped]) : remembered;
     if (!run.choice.effort) {
       const effortless = run.effortDropped || this.effortless.has(streamKey(run.connection, run.choice.model));
       return effortless ? new Set([...omitted, ...EFFORT_PARAMETERS]) : omitted;
@@ -956,6 +1038,17 @@ export class AiClient {
     this.effortless.add(key);
     this.logger.log(
       `[ai-client] [effort] host=${sanitizeLogValue(run.host)} connection=${run.connection.id} model=${sanitizeLogValue(run.choice.model)} effort=${sanitizeLogValue(run.request.effort ?? '')} - An empty reply used the whole output allowance, so requests are sent without an effort level`,
+    );
+  }
+
+  /** The request was taken once its cache hints were left out, so the connection and model go without them until the server restarts. */
+  private keepHintless(run: Run): void {
+    const omitted = this.omitted(run.connection.id, run.choice.model);
+    const dropped = run.hintsDropped.filter((hint) => !omitted.has(hint));
+    if (dropped.length === 0) return;
+    for (const hint of dropped) omitted.add(hint);
+    this.logger.log(
+      `[ai-client] [parameter] host=${sanitizeLogValue(run.host)} model=${sanitizeLogValue(run.choice.model)} parameter=${dropped.join(',')} - A request refused with its cache hints was taken without them, so they are left out`,
     );
   }
 
@@ -999,12 +1092,14 @@ export class AiClient {
     providerMessage?: string,
   ): Promise<void> {
     const { request, choice, connection } = run;
+    const written = run.spent.usage.cacheWrite;
     run.spent.usage = {
       input: run.spent.usage.input + usage.input,
       output: run.spent.usage.output + usage.output,
       reasoning: run.spent.usage.reasoning + usage.reasoning,
       cached: run.spent.usage.cached + usage.cached,
     };
+    if (written !== undefined || usage.cacheWrite !== undefined) run.spent.usage.cacheWrite = (written ?? 0) + (usage.cacheWrite ?? 0);
     if (cost !== null) run.spent.cost = (run.spent.cost ?? 0) + cost;
     try {
       await this.ledger.insert({
@@ -1018,10 +1113,12 @@ export class AiClient {
         outputTokens: usage.output,
         reasoningTokens: usage.reasoning,
         cachedTokens: usage.cached,
+        cacheWriteTokens: usage.cacheWrite ?? null,
         costMicros: cost === null ? null : toMicros(cost),
         durationMs: Math.max(0, Math.round(durationMs)),
         outcome,
         jobId: request.jobId ?? null,
+        step: request.step ?? null,
         attempt: attempt.number,
         userId: request.userId ?? null,
       });
@@ -1042,7 +1139,7 @@ export class AiClient {
     }
     if (ANSWERED.has(outcome)) await this.connectionAnswered(run);
     const error = providerMessage ? ` error="${sanitizeLogValue(providerMessage, PROVIDER_MESSAGE_LOG_LENGTH)}"` : '';
-    const line = `[ai-client] [attempt] host=${sanitizeLogValue(run.host)} model=${sanitizeLogValue(choice.model)} attempt=${attempt.number} outcome=${outcome}${status ? ` status=${status}` : ''} input=${usage.input} output=${usage.output} durationMs=${Math.round(durationMs)}${error} - Request finished`;
+    const line = `[ai-client] [attempt] host=${sanitizeLogValue(run.host)} model=${sanitizeLogValue(choice.model)} attempt=${attempt.number} outcome=${outcome}${status ? ` status=${status}` : ''} input=${usage.input} cached=${usage.cached} cacheWrite=${usage.cacheWrite ?? 'unreported'} output=${usage.output} durationMs=${Math.round(durationMs)}${error} - Request finished`;
     if (outcome === 'ok') this.logger.debug(line);
     else this.logger.warn(line);
   }
@@ -1114,6 +1211,7 @@ function toUsage(usage: AiAdapterUsage, cost: number | null): AiUsage {
     output: usage.output,
     ...(usage.reasoning ? { reasoning: usage.reasoning } : {}),
     ...(usage.cached ? { cached: usage.cached } : {}),
+    ...(usage.cacheWrite !== undefined ? { cacheWrite: usage.cacheWrite } : {}),
     ...(cost !== null ? { cost } : {}),
   };
 }
@@ -1126,6 +1224,9 @@ function largest(current: AiAdapterUsage, next: AiAdapterUsage): AiAdapterUsage 
     reasoning: Math.max(current.reasoning, next.reasoning),
     cached: Math.max(current.cached, next.cached),
   };
+  if (current.cacheWrite !== undefined || next.cacheWrite !== undefined) {
+    merged.cacheWrite = Math.max(current.cacheWrite ?? 0, next.cacheWrite ?? 0);
+  }
   const cost = next.cost ?? current.cost;
   if (cost !== undefined) merged.cost = cost;
   return merged;
@@ -1150,6 +1251,73 @@ function carriesEffort(body: unknown): boolean {
     return isRecord(value) ? value.effort : undefined;
   };
   return sent.reasoning_effort !== undefined || nested('reasoning') !== undefined || nested('output_config') !== undefined;
+}
+
+/** The cache hints a built request carries, by their omit keys. A key of the body is never escaped, so text that names one does not count. */
+function hintsIn(body: unknown): string[] {
+  return typeof body === 'string' ? CACHE_PARAMETERS.filter((name) => body.includes(`"${name}":`)) : [];
+}
+
+/**
+ * True when a refusal that names no parameter is to be asked again without the cache hints it
+ * carried: a hint must never be why a request fails, and some servers refuse a field without naming it.
+ */
+function dropsHints(run: Run, error: AiProviderError): boolean {
+  if (run.cache.known || run.hintsSent.length === 0 || (error.status !== 400 && error.status !== 422)) return false;
+  run.hintsDropped = [...run.hintsDropped, ...run.hintsSent];
+  return true;
+}
+
+function digest(parts: readonly string[]): string {
+  const hash = createHash('sha256');
+  for (const part of parts) hash.update(part).update('\u0000');
+  return hash.digest('hex');
+}
+
+/**
+ * What a request's cache hint comes to on this connection and model. The requests that share a
+ * prefix are named by job and by the hint's key or, without one, the system prompt, which is one
+ * name a step; hashed, so no title or reader is ever sent. The name is sent only where the provider
+ * documents it, and there a build's requests are named unasked. A prefix shorter than the provider caches is not
+ * declared at all.
+ */
+function cacheOf(request: AiRequest, adapter: AiAdapter, target: AiAdapterTarget, connectionId: number, model: string): Run['cache'] {
+  const hint = request.cache;
+  const known = adapter.cacheHintsKnown?.(target) ?? false;
+  const name = known ? (hint?.key ?? (request.jobId ? (request.system ?? '') : undefined)) : undefined;
+  const named = { known, ...(name === undefined ? {} : { key: digest([request.jobId ?? '', name]).slice(0, 32) }) };
+  if (hint?.prefix === undefined) return named;
+  const chars = typeof hint.prefix === 'number' && Number.isFinite(hint.prefix) ? Math.max(0, Math.floor(hint.prefix)) : 0;
+  const system = request.system ?? '';
+  const head = request.user.slice(0, chars);
+  if (chars === 0 && system === '') return named;
+  const tokens = (Buffer.byteLength(system, 'utf8') + Buffer.byteLength(head, 'utf8')) / BYTES_PER_TOKEN;
+  if (tokens < (adapter.cacheMinimumTokens?.(model) ?? CACHE_MINIMUM_TOKENS)) return named;
+  const images = (request.images ?? []).map((image) => image.data);
+  return {
+    ...named,
+    prefix: chars > 0 ? chars : 'system',
+    group: digest([String(connectionId), target.baseUrl, model, system, ...images, head]),
+  };
+}
+
+/** Resolves with the promise or after `limitMs`, whichever is first, or rejects as cancelled when the signal aborts before both. */
+function orCancelled(promise: Promise<void>, limitMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(cancelled());
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(cancelled());
+    };
+    const timer = setTimeout(done, limitMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    void promise.then(done);
+  });
 }
 
 function streamKey(connection: ResolvedAiConnection & { id: number }, model: string): string {

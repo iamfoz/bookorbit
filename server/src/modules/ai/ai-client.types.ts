@@ -1,5 +1,7 @@
 import type { AiEffort, AiErrorCode, AiFailureCode, AiJsonMode, AiModelPrices, AiSlot } from '@bookorbit/types';
 
+import type { AiCacheHint } from './adapters/ai-adapter.interface';
+
 /** The subset of JSON Schema the adapters send and the local validator enforces. */
 export type JsonSchema = Record<string, unknown>;
 
@@ -53,6 +55,10 @@ export interface AiRequest {
   use?: AiSlotChoice;
   /** The reader the request is for, recorded in the ledger for per-reader caps. */
   userId?: number;
+  /** The job step the request is for, recorded in the ledger. */
+  step?: string;
+  /** What the request repeats of other requests, for a provider's prompt cache. */
+  cache?: AiCacheHint;
 }
 
 export interface AiUsage {
@@ -60,6 +66,8 @@ export interface AiUsage {
   output: number;
   reasoning?: number;
   cached?: number;
+  /** Input tokens written to the provider's prompt cache, counted in `input`: 0 when it says none were, absent when it does not say. */
+  cacheWrite?: number;
   /** Estimated dollars: the provider's own figure when it reports one, else from the slot's prices. */
   cost?: number;
 }

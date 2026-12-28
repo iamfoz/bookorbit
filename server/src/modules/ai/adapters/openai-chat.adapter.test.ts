@@ -98,6 +98,34 @@ describe('OpenAiChatAdapter', () => {
       expect(bodyOf(adapter.buildRequest(target, request())).reasoning_effort).toBeUndefined();
     });
 
+    it('sends a cache key only when given one, and not once it was rejected', () => {
+      expect('prompt_cache_key' in bodyOf(adapter.buildRequest(target, request()))).toBe(false);
+      expect(bodyOf(adapter.buildRequest(target, request({ cacheKey: 'k1' }))).prompt_cache_key).toBe('k1');
+      const omit = new Set(['prompt_cache_key']);
+      expect('prompt_cache_key' in bodyOf(adapter.buildRequest(target, request({ cacheKey: 'k1', omit })))).toBe(false);
+    });
+
+    it('sends no cache key where OpenRouter must match every parameter, and no cache marker anywhere', () => {
+      const router = { ...target, baseUrl: 'https://openrouter.ai/api/v1' };
+      const filtered = bodyOf(adapter.buildRequest(router, request({ cacheKey: 'k1', cachePrefix: 'system' })));
+      expect(filtered.provider).toEqual({ require_parameters: true });
+      expect('prompt_cache_key' in filtered).toBe(false);
+      expect(JSON.stringify(filtered)).not.toContain('cache_control');
+      expect(bodyOf(adapter.buildRequest(router, request({ json: 'none', cacheKey: 'k1' }))).prompt_cache_key).toBe('k1');
+    });
+
+    it('documents the cache key on api.openai.com only', () => {
+      expect(adapter.cacheHintsKnown({ ...target, baseUrl: 'https://api.openai.com/v1' })).toBe(true);
+      expect(adapter.cacheHintsKnown(target)).toBe(false);
+      expect(adapter.cacheHintsKnown({ ...target, baseUrl: 'https://openrouter.ai/api/v1' })).toBe(false);
+    });
+
+    it('reads a refused cache key as a parameter to leave out', () => {
+      const refused = (body: unknown) => ({ status: 400, headers: new Headers(), text: JSON.stringify(body), durationMs: 1 });
+      const bare = { error: { message: 'Unrecognized request argument supplied: prompt_cache_key', type: 'invalid_request_error' } };
+      expect(adapter.parseError(refused(bare))).toMatchObject({ kind: 'bad-parameter', parameter: 'prompt_cache_key' });
+    });
+
     it('leaves effort out where OpenRouter must match every parameter', () => {
       const router = { ...target, baseUrl: 'https://openrouter.ai/api/v1' };
       expect(bodyOf(adapter.buildRequest(router, request({ effort: 'medium' }))).reasoning_effort).toBeUndefined();

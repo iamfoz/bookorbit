@@ -83,12 +83,17 @@ export function normaliseUsage(raw: unknown): AiAdapterUsage | null {
     num(raw.reasoning_tokens) +
     num(raw.thinking_tokens) +
     num(raw.thoughtsTokenCount);
-  const cached =
-    num(details('prompt_tokens_details').cached_tokens) +
-    num(details('input_tokens_details').cached_tokens) +
-    cacheRead +
-    num(raw.cachedContentTokenCount);
+  // DeepSeek counts hits in a field of its own, beside the OpenAI one where it sends both.
+  const detailed = num(details('prompt_tokens_details').cached_tokens) + num(details('input_tokens_details').cached_tokens);
+  const cached = (detailed || num(raw.prompt_cache_hit_tokens)) + cacheRead + num(raw.cachedContentTokenCount);
+  const writes = [
+    raw.cache_creation_input_tokens,
+    details('prompt_tokens_details').cache_write_tokens,
+    details('input_tokens_details').cache_write_tokens,
+  ];
   const usage: AiAdapterUsage = { input, output, reasoning, cached };
+  // Present even at 0, which says nothing was written; absent where the provider does not say.
+  if (writes.some((value) => typeof value === 'number')) usage.cacheWrite = writes.reduce<number>((total, value) => total + num(value), 0);
   if (typeof raw.cost === 'number' && Number.isFinite(raw.cost)) usage.cost = raw.cost;
   return usage;
 }
@@ -184,20 +189,53 @@ const OPTIONAL_PARAMETERS = [
   // Effort shares `output_config` with the schema on Messages, so it can be left out on its own.
   'output_config.effort',
   'output_config',
+  'prompt_cache_key',
+  'cache_control',
 ];
+
+/** The omit keys of the prompt cache hints, which no reply depends on. */
+export const CACHE_PARAMETERS: readonly string[] = ['cache_control', 'prompt_cache_key'];
+/** The provider's default lifetime, which costs the least to write. */
+export const CACHE_MARKER = { type: 'ephemeral' } as const;
+/** OpenAI's minimum, and the one most servers that cache by themselves share. */
+export const CACHE_MINIMUM_TOKENS = 1024;
 
 const REFUSAL_WORDS = /unsupported|not supported|unknown|unrecognized|extra inputs|not permitted|does not support|not allowed/i;
 
 /** The optional parameter a 400 names, where it names one this client may leave out. */
 export function rejectedParameter(param: string | undefined, code: string, message: string): string | undefined {
-  const fromParam = param?.split(/[.[]/)[0];
-  if (fromParam && OPTIONAL_PARAMETERS.includes(fromParam)) return fromParam;
+  const path = param?.split(/[.[\]]/) ?? [];
+  if (path[0] && OPTIONAL_PARAMETERS.includes(path[0])) return path[0];
+  // A cache marker sits inside a content block, so it is the end of a path: `messages[0].content[0].cache_control`.
+  const nested = CACHE_PARAMETERS.find((name) => path.includes(name));
+  if (nested) return nested;
   if (!REFUSAL_WORDS.test(`${code} ${message}`)) return undefined;
   // Named in quotes ("Unsupported parameter: 'max_tokens'") or as a field ("temperature: Extra inputs").
-  return OPTIONAL_PARAMETERS.find((name) => {
+  const named = OPTIONAL_PARAMETERS.find((name) => {
     const escaped = name.replace(/\./g, '\\.');
     return new RegExp(`['"\`]${escaped}['"\`]|(^|\\s)${escaped}:`).test(message);
   });
+  // Or bare, or after a path ("messages.0.content.0.cache_control: Extra inputs are not permitted").
+  return named ?? CACHE_PARAMETERS.find((name) => new RegExp(`(^|[^a-z_])${name}([^a-z_]|$)`, 'i').test(message));
+}
+
+export function hostIs(baseUrl: string, ...hosts: string[]): boolean {
+  try {
+    return hosts.includes(new URL(baseUrl).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A text cut where a cached prefix ends, never inside a character. One piece when the cut falls at
+ * either end.
+ */
+export function splitAtPrefix(text: string, chars: number): string[] {
+  let at = Math.max(0, Math.min(Math.floor(chars), text.length));
+  const before = text.charCodeAt(at - 1);
+  if (at < text.length && before >= 0xd800 && before <= 0xdbff) at--;
+  return at <= 0 || at >= text.length ? [text] : [text.slice(0, at), text.slice(at)];
 }
 
 /** True when an error says a field matching `field` is not taken, however the server words it. */

@@ -123,12 +123,130 @@ describe('AnthropicMessagesAdapter', () => {
     });
   });
 
+  describe('the cache breakpoint', () => {
+    const marker = { type: 'ephemeral' };
+    const count = (body: unknown) => JSON.stringify(body).split('"cache_control"').length - 1;
+
+    it('sends none unless a prefix is declared', () => {
+      const body = bodyOf(adapter.buildRequest(target, request({ json: 'none' })));
+      expect(body.system).toBe('Find the names.');
+      expect(body.messages[0].content).toBe('It is a truth universally acknowledged...');
+    });
+
+    it('marks the system prompt as one block, with the JSON instructions that are part of it', () => {
+      const plain = bodyOf(adapter.buildRequest(target, request({ json: 'none', cachePrefix: 'system' })));
+      expect(plain.system).toEqual([{ type: 'text', text: 'Find the names.', cache_control: marker }]);
+      expect(plain.messages[0].content).toBe('It is a truth universally acknowledged...');
+
+      const instructed = bodyOf(adapter.buildRequest(target, request({ json: 'instructions', cachePrefix: 'system' })));
+      expect(instructed.system).toHaveLength(1);
+      expect(instructed.system[0].text).toContain('JSON schema');
+      expect(count(instructed)).toBe(1);
+    });
+
+    it('cuts the first user text at the prefix, marks the part before it, and changes none of the text', () => {
+      const body = bodyOf(adapter.buildRequest(target, request({ cachePrefix: 10 })));
+      expect(body.system).toBe('Find the names.');
+      expect(body.messages[0].content).toEqual([
+        { type: 'text', text: 'It is a tr', cache_control: marker },
+        { type: 'text', text: 'uth universally acknowledged...' },
+      ]);
+    });
+
+    it('marks the whole text when the prefix reaches its end, and the text after any pictures', () => {
+      const whole = bodyOf(adapter.buildRequest(target, request({ cachePrefix: 500 })));
+      expect(whole.messages[0].content).toEqual([{ type: 'text', text: 'It is a truth universally acknowledged...', cache_control: marker }]);
+
+      const content = [
+        { type: 'image' as const, mediaType: 'image/png' as const, data: 'AAAA' },
+        { type: 'text' as const, text: 'What is on this page?' },
+      ];
+      const pictured = bodyOf(adapter.buildRequest(target, request({ messages: [{ role: 'user', content }], cachePrefix: 4 })));
+      expect(pictured.messages[0].content).toEqual([
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+        { type: 'text', text: 'What', cache_control: marker },
+        { type: 'text', text: ' is on this page?' },
+      ]);
+    });
+
+    it('never cuts off a block of nothing but white space, which the API refuses', () => {
+      const text = 'It is a truth universally acknowledged...';
+      const user = (content: string, cachePrefix: number) =>
+        bodyOf(adapter.buildRequest(target, request({ messages: [{ role: 'user', content }], cachePrefix }))).messages[0].content;
+      expect(user(`${text}\n\n`, text.length)).toEqual([{ type: 'text', text: `${text}\n\n`, cache_control: marker }]);
+      expect(user(`\n\n${text}`, 2)).toBe(`\n\n${text}`);
+      expect(user('', 4)).toBe('');
+      expect(count(bodyOf(adapter.buildRequest(target, request({ system: ' \n', json: 'none', cachePrefix: 'system' }))))).toBe(0);
+    });
+
+    it('keeps to one breakpoint when a repair turn follows', () => {
+      const messages = [
+        { role: 'user' as const, content: 'It is a truth universally acknowledged...' },
+        { role: 'assistant' as const, content: '{' },
+        { role: 'user' as const, content: 'That was not JSON.' },
+      ];
+      const body = bodyOf(adapter.buildRequest(target, request({ messages, cachePrefix: 10 })));
+      expect(count(body)).toBe(1);
+      expect(body.messages[2].content).toBe('That was not JSON.');
+    });
+
+    it('sends none once the marker was rejected', () => {
+      const omit = new Set(['cache_control']);
+      expect(count(bodyOf(adapter.buildRequest(target, request({ cachePrefix: 'system', omit }))))).toBe(0);
+      expect(bodyOf(adapter.buildRequest(target, request({ cachePrefix: 10, omit }))).messages[0].content).toBe(
+        'It is a truth universally acknowledged...',
+      );
+    });
+
+    it('knows the shortest prefix each model caches, however a gateway spells its name', () => {
+      const minimum = (model: string) => adapter.cacheMinimumTokens(model);
+      expect(['claude-opus-4-6', 'claude-opus-4-5-20251101', 'anthropic/claude-haiku-4.5'].map(minimum)).toEqual([4096, 4096, 4096]);
+      expect(['claude-opus-4-7', 'claude-mythos-preview'].map(minimum)).toEqual([2048, 2048]);
+      expect(['claude-3-5-haiku-20241022', 'claude-opus-4-20250514', 'claude-sonnet-4-5', 'claude-sonnet-4-20250514'].map(minimum)).toEqual([
+        2048, 1024, 1024, 1024,
+      ]);
+      expect(['claude-opus-4-8', 'claude-opus-4-1', 'claude-sonnet-4-6', 'claude-sonnet-5', 'claude-sonnet-5-20260301'].map(minimum)).toEqual([
+        1024, 1024, 1024, 1024, 1024,
+      ]);
+      expect(['claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-opus-5-6', 'model-x'].map(minimum)).toEqual([
+        512, 512, 512, 512, 512, 512,
+      ]);
+    });
+
+    it('documents the marker on api.anthropic.com only', () => {
+      expect(adapter.cacheHintsKnown(target)).toBe(true);
+      expect(adapter.cacheHintsKnown({ ...target, baseUrl: 'https://gateway.example/anthropic' })).toBe(false);
+    });
+
+    it('reads a refused marker as a parameter to leave out', () => {
+      const refused = {
+        status: 400,
+        headers: new Headers(),
+        text: JSON.stringify({
+          type: 'error',
+          error: { type: 'invalid_request_error', message: 'messages.0.content.0.cache_control: Extra inputs are not permitted' },
+        }),
+        durationMs: 1,
+      };
+      expect(adapter.parseError(refused)).toMatchObject({ kind: 'bad-parameter', parameter: 'cache_control' });
+    });
+
+    it('reads cache writes and reads from the start of a stream', () => {
+      const usage = { input_tokens: 300, cache_read_input_tokens: 400, cache_creation_input_tokens: 300, output_tokens: 1 };
+      const piece = adapter.parseStreamEvent({
+        event: 'message_start',
+        data: JSON.stringify({ type: 'message_start', message: { model: 'm', usage } }),
+      });
+      expect(piece?.usage).toEqual({ input: 1000, output: 1, reasoning: 0, cached: 400, cacheWrite: 300 });
+    });
+  });
+
   describe('parseResponse', () => {
     it('reads text blocks and usage with cache reads counted as cached input', () => {
       expect(adapter.parseResponse(fixture('success'))).toEqual({
         text: 'Elizabeth Bennet is the second of five daughters.',
         finish: 'stop',
-        usage: { input: 518, output: 44, reasoning: 0, cached: 120 },
+        usage: { input: 518, output: 44, reasoning: 0, cached: 120, cacheWrite: 0 },
         usageReported: true,
         model: 'claude-sonnet-5-5',
       });

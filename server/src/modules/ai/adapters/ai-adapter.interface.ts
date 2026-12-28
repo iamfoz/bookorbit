@@ -19,6 +19,21 @@ export interface AiAdapterTarget {
   headers: Array<{ name: string; value: string }>;
 }
 
+/**
+ * What a request says about the part of it that other requests repeat, for a provider's prompt
+ * cache. It changes nothing the model is asked, and a server that refuses it is asked again without.
+ */
+export interface AiCacheHint {
+  /**
+   * The part other requests sent within minutes start with, byte for byte: the system prompt, or
+   * the system prompt and this many leading characters of the user text. Requests that share it
+   * wait for the first of them to be answered, since a cache entry can be read only from then.
+   */
+  prefix?: 'system' | number;
+  /** Names the requests that share a prefix, such as a step. Only a hash of it is sent. */
+  key?: string;
+}
+
 export interface AiAdapterRequest {
   model: string;
   system?: string;
@@ -35,13 +50,20 @@ export interface AiAdapterRequest {
   omit: ReadonlySet<string>;
   /** Ask for the reply as server-sent events. */
   stream?: boolean;
+  /** Where the part other requests repeat ends, when it is long enough for the provider to cache. */
+  cachePrefix?: 'system' | number;
+  /** An opaque name for the requests that share a prefix, ready to send. */
+  cacheKey?: string;
 }
 
 export interface AiAdapterUsage {
   input: number;
   output: number;
   reasoning: number;
+  /** Input tokens read from the provider's prompt cache; counted in `input`. */
   cached: number;
+  /** Input tokens written to the provider's prompt cache, counted in `input`; absent where the provider does not say. */
+  cacheWrite?: number;
   /** The provider's own dollar figure, when it reports one. */
   cost?: number;
 }
@@ -123,6 +145,13 @@ export interface AiAdapter {
   parseError(response: AiHttpResponse): AiProviderError;
   /** One event of a streamed reply; null for an event that says nothing the client uses. */
   parseStreamEvent(event: AiSseEvent): AiStreamPiece | null;
+  /** The shortest prefix, in tokens, the provider caches for a model; unset where the API type has no rule of its own. */
+  cacheMinimumTokens?(model: string): number;
+  /**
+   * True where the provider at this address documents the cache hints this adapter sends. There a
+   * build's requests are named without being asked to, and a refusal is never put down to a hint.
+   */
+  cacheHintsKnown?(target: AiAdapterTarget): boolean;
   /** `listed: false` when the provider has no model list. Throws `AiProviderError` as an `AiProviderFailure`. */
   listModels(target: AiAdapterTarget, send: AiSend): Promise<AiModelList>;
   /**
