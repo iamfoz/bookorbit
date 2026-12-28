@@ -7,10 +7,13 @@ import {
   type StoryGuideName,
   type StoryGuidePayloadV1,
   type StoryGuideSectionInfo,
+  type StoryGuideSeen,
   type StoryGuideTie,
 } from '@bookorbit/types';
 
 import { StoryAnchors } from './anchors';
+import { linesUnits } from './lines-step';
+import { nameKey } from './name-text';
 import type {
   PassageSpan,
   StoryCastEntity,
@@ -18,6 +21,7 @@ import type {
   StoryLinesResult,
   StoryLinesThrough,
   StoryMergeResult,
+  StoryNamesResult,
   StoryProfilesResult,
   StoryReviewResult,
   StorySummaryResult,
@@ -29,6 +33,9 @@ import type { TextStepResult } from './text-step';
 
 /** A tie keeps this many of its quotes; `count` says how many there were. */
 export const TIE_QUOTES = 3;
+
+/** A passage counts as this many mentions of the one who tells it as "I", who is in all of it and seldom named. */
+export const NARRATED_MENTIONS = 10;
 
 /**
  * A name's key: folded like the app index's names (case, diacritics, width, curly apostrophes and a
@@ -70,6 +77,8 @@ export interface AssembleInput {
   text: TextStepResult;
   /** Each story section's raw text, by spine index. */
   raw: ReadonlyMap<number, string>;
+  /** Each passage's names, by passage id. With them every entry carries how often each chapter or part names it. */
+  names?: ReadonlyMap<string, StoryNamesResult>;
   merge: StoryMergeResult;
   review: StoryReviewResult;
   ties: Iterable<StoryTiesResult>;
@@ -188,6 +197,31 @@ export function assembleStoryGuide(input: AssembleInput): { payload: StoryGuideP
     'profiles',
   );
 
+  // Mentions stay with the merged entity the passage placed the name on, stamped as lines are.
+  const counts = new Map<number, Map<number, number>>();
+  const { units, unitOf } = linesUnits(text);
+  const count = (passage: string, name: string, n: number) => {
+    const id = merge.placement[passage]?.[nameKey(name)];
+    const unit = unitOf.get(passage);
+    if (id === undefined || unit === undefined) return;
+    const byUnit = counts.get(id) ?? new Map<number, number>();
+    byUnit.set(unit, (byUnit.get(unit) ?? 0) + n);
+    counts.set(id, byUnit);
+  };
+  for (const [passage, result] of input.names ?? []) {
+    for (const entry of result.entries) count(passage, entry.name, entry.mentions ?? 1);
+    if (result.narrator) count(passage, result.narrator, NARRATED_MENTIONS);
+  }
+  const seen = (id: number): { seen?: StoryGuideSeen[] } => {
+    if (!input.names) return {};
+    const list: StoryGuideSeen[] = [];
+    for (const [unit, n] of [...(counts.get(id) ?? [])].sort((a, b) => a[0] - b[0])) {
+      const through = anchors.through(units[unit].through);
+      if (through) list.push({ through, n });
+    }
+    return { seen: list };
+  };
+
   const entities: { first: Place; entity: StoryGuideEntity }[] = [];
   for (const cast of review.cast) {
     if (!shown.has(cast.id)) continue;
@@ -201,6 +235,7 @@ export function assembleStoryGuide(input: AssembleInput): { payload: StoryGuideP
           names: names(id),
           lines: lineLists.get(id) ?? [],
           profiles: profileLists.get(id) ?? [],
+          ...seen(id),
           at: joinAt.get(id)!,
         },
       }))
@@ -215,6 +250,7 @@ export function assembleStoryGuide(input: AssembleInput): { payload: StoryGuideP
         joins: joins.map((item) => item.join),
         lines: lineLists.get(cast.id) ?? [],
         profiles: profileLists.get(cast.id) ?? [],
+        ...seen(cast.id),
         fixed: false,
       },
     });

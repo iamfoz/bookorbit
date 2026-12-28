@@ -324,7 +324,15 @@ function applyOne(guide: FixedGuide, fix: StoryGuideFixInput): Applied {
       const floor = firstAnchor(entry);
       if (!floor) return null;
       const joins: StoryGuideJoin[] = [
-        { key: entry.key, name: entry.name, names: entry.names, lines: entry.lines, profiles: entry.profiles, at: guide.startAt(fix.from, floor) },
+        {
+          key: entry.key,
+          name: entry.name,
+          names: entry.names,
+          lines: entry.lines,
+          profiles: entry.profiles,
+          ...(entry.seen ? { seen: entry.seen } : {}),
+          at: guide.startAt(fix.from, floor),
+        },
       ];
       if (source.join) {
         source.entity.joins = source.entity.joins.filter((join) => join !== source.join);
@@ -358,6 +366,7 @@ function applyOne(guide: FixedGuide, fix: StoryGuideFixInput): Applied {
           joins: [],
           lines: join.lines,
           profiles: join.profiles,
+          ...(join.seen ? { seen: join.seen } : {}),
           fixed: true,
         });
         return { key: entryOf(found).key, via: found.via };

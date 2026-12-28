@@ -177,6 +177,19 @@ describe('applyStoryGuideFixes', () => {
     ]);
   });
 
+  it('moves mention counts with an entry merged into another and with a join split off', () => {
+    const counted = guide();
+    const violetta = counted.entities.find((item) => item.key === 'violetta')!;
+    counted.entities.find((item) => item.key === 'tom-2')!.seen = [{ through: { s: 3, end: true }, n: 2 }];
+    violetta.joins[0].seen = [{ through: { s: 3, end: true }, n: 1 }];
+    const merged = applyStoryGuideFixes(counted, [fix('merge', 'tom-2', { into: { key: 'violetta', names: [] } })]).payload;
+    expect(entity(merged, 'violetta')?.joins.find((join) => join.key === 'tom-2')?.seen).toEqual([{ through: { s: 3, end: true }, n: 2 }]);
+    const split = applyStoryGuideFixes(counted, [fix('split', 'violetta', { name: 'the masked girl' })]).payload;
+    expect(entity(split, 'the-masked-girl')?.seen).toEqual([{ through: { s: 3, end: true }, n: 1 }]);
+    const uncounted = apply(fix('split', 'violetta', { name: 'the masked girl' })).payload;
+    expect('seen' in entity(uncounted, 'the-masked-girl')!).toBe(false);
+  });
+
   it('removes a line, and orphans the removal of a line that is gone', () => {
     const { payload, outcomes } = apply(
       fix('line-hide', 'violetta', { through: { s: 4, end: true } }),

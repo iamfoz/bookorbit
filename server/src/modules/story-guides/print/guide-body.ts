@@ -5,6 +5,7 @@ import type {
   StoryGuideLine,
   StoryGuideName,
   StoryGuidePayloadV1,
+  StoryGuideSeen,
   StoryGuideTie,
 } from '@bookorbit/types';
 
@@ -17,14 +18,17 @@ export interface GuideBody<A> {
 
 export type GuideName<A> = Omit<StoryGuideName, 'at'> & { at: A };
 export type GuideLine<A> = Omit<StoryGuideLine, 'through'> & { through: A };
-export type GuideJoin<A> = Omit<StoryGuideJoin, 'names' | 'lines' | 'profiles' | 'at'> & GuideEntryLists<A> & { at: A };
-export type GuideEntity<A> = Omit<StoryGuideEntity, 'names' | 'joins' | 'lines' | 'profiles'> & GuideEntryLists<A> & { joins: GuideJoin<A>[] };
+export type GuideSeen<A> = Omit<StoryGuideSeen, 'through'> & { through: A };
+export type GuideJoin<A> = Omit<StoryGuideJoin, 'names' | 'lines' | 'profiles' | 'seen' | 'at'> & GuideEntryLists<A> & { at: A };
+export type GuideEntity<A> = Omit<StoryGuideEntity, 'names' | 'joins' | 'lines' | 'profiles' | 'seen'> &
+  GuideEntryLists<A> & { joins: GuideJoin<A>[] };
 export type GuideTie<A> = Omit<StoryGuideTie, 'at' | 'quotes'> & { at: A; quotes: A[] };
 
 interface GuideEntryLists<A> {
   names: GuideName<A>[];
   lines: GuideLine<A>[];
   profiles?: GuideLine<A>[];
+  seen?: GuideSeen<A>[];
 }
 
 /** What a guide lost because its place could not be given. */
@@ -71,10 +75,23 @@ export function mapGuideBody<A, B>(
     }
     return placed;
   };
+  // Counts of chapters that end at one place add up; a count without a place is left out and is no loss a reader sees.
+  const seen = (list: readonly GuideSeen<A>[]): GuideSeen<B>[] => {
+    const placed: GuideSeen<B>[] = [];
+    for (const item of list) {
+      const through = place(item.through);
+      const previous = placed[placed.length - 1];
+      if (through === null) continue;
+      if (previous && same(previous.through, through)) previous.n += item.n;
+      else placed.push({ through, n: item.n });
+    }
+    return placed;
+  };
   const lists = (entry: GuideEntryLists<A>): GuideEntryLists<B> => ({
     names: names(entry.names),
     lines: lines(entry.lines, 'lines'),
     ...(entry.profiles ? { profiles: lines(entry.profiles, 'lines') } : {}),
+    ...(entry.seen ? { seen: seen(entry.seen) } : {}),
   });
 
   const keys = new Set<string>();

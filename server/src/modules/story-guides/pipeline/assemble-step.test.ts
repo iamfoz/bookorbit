@@ -5,11 +5,14 @@ import { FIXTURES_DIR } from '../testing/story-guide-fixtures';
 import { sectionHash } from '../text/section-text';
 import { StoryAnchors } from './anchors';
 import { labReplay } from './lab-replay.testing';
-import { assembleStoryGuide, storyGuideKey, type AssembleInput } from './assemble-step';
+import { storyGuideMentions, storyGuideMinorKeys, type StoryGuideAnchor, type StoryGuideEntity, type StoryGuideSeen } from '@bookorbit/types';
+
+import { NARRATED_MENTIONS, assembleStoryGuide, storyGuideKey, type AssembleInput } from './assemble-step';
 import type {
   PassageSpan,
   StoryLinesResult,
   StoryMergeResult,
+  StoryNamesResult,
   StoryProfilesResult,
   StoryReviewResult,
   StorySummaryResult,
@@ -350,5 +353,134 @@ describe('assembleStoryGuide', () => {
         expect(name.at.q.replace(/\s+/g, ' ')).toBe(name.text.replace(/\s+/g, ' '));
       }
     }
+  });
+});
+
+describe('mention counts', () => {
+  const { input } = book();
+  const entry = (name: string, mentions?: number) => ({
+    name,
+    aliases: [],
+    kind: 'character' as const,
+    what: '',
+    at: {},
+    ...(mentions ? { mentions } : {}),
+  });
+  const names = new Map<string, StoryNamesResult>([
+    ['c2p1', { passage: 'c2p1', chapter: 2, part: 1, narrator: null, entries: [entry('the masked girl', 1), entry('Violetta', 4), entry('Tom', 1)] }],
+    [
+      'c1p1',
+      {
+        passage: 'c1p1',
+        chapter: 1,
+        part: 1,
+        narrator: 'Tom',
+        entries: [entry('the masked girl', 1), entry('Lord Leverance', 1), entry('Violetta'), entry('Tom', 2), entry('Nobody', 7)],
+      },
+    ],
+  ]);
+  const placement = {
+    c1p1: { 'the masked girl': 0, 'lord leverance': 1, violetta: 2, tom: 3 },
+    c2p1: { 'the masked girl': 0, violetta: 2, tom: 3 },
+  };
+  const counted = assembleStoryGuide({ ...input, names, merge: { ...input.merge, placement } }).payload;
+  const seenOf = (key: string) => counted.entities.find((entity) => entity.key === key)!.seen;
+  const end = (s: number): StoryGuideAnchor => ({ s, end: true });
+
+  it('leaves a guide assembled without the names as it was, with no count on any entry', () => {
+    const { payload } = assembleStoryGuide(input);
+    expect(payload.entities.some((entity) => 'seen' in entity || entity.joins.some((join) => 'seen' in join))).toBe(false);
+    expect(JSON.parse(JSON.stringify(counted, (key, value: unknown) => (key === 'seen' ? undefined : value)))).toEqual(payload);
+  });
+
+  it('stamps each entry with how often each chapter names it, a join keeping its own', () => {
+    expect(seenOf('violetta')).toEqual([
+      { through: end(3), n: 1 },
+      { through: end(4), n: 4 },
+    ]);
+    expect(counted.entities.find((entity) => entity.key === 'violetta')!.joins[0].seen).toEqual([
+      { through: end(3), n: 1 },
+      { through: end(4), n: 1 },
+    ]);
+    expect(seenOf('lord-leverance')).toEqual([{ through: end(3), n: 1 }]);
+  });
+
+  it('counts a passage for the one who tells it, and nothing for a name the merge did not place', () => {
+    expect(seenOf('tom')).toEqual([
+      { through: end(3), n: 2 + NARRATED_MENTIONS },
+      { through: end(4), n: 1 },
+    ]);
+    expect(seenOf('tom-2')).toEqual([]);
+  });
+
+  describe('storyGuideMinorKeys', () => {
+    const entity = (key: string, seen?: StoryGuideSeen[], joins: StoryGuideEntity['joins'] = []): StoryGuideEntity => ({
+      key,
+      name: key,
+      kind: 'character',
+      names: [],
+      joins,
+      lines: [],
+      ...(seen ? { seen } : {}),
+      fixed: false,
+    });
+    const at = (s: number): StoryGuideAnchor => ({ s, o: 10, q: 'word' });
+    const guide = {
+      entities: [
+        entity('darwin', [{ through: end(4), n: 1 }]),
+        entity('holmes', [{ through: end(4), n: 9 }]),
+        entity('kemball', [
+          { through: end(4), n: 1 },
+          { through: end(6), n: 1 },
+        ]),
+        entity('murray', [{ through: end(4), n: 1 }]),
+        entity('orderly', [{ through: end(4), n: 1 }]),
+        entity('built-before-counts'),
+        entity('made-by-a-fix', []),
+        entity(
+          'hope',
+          [{ through: end(8), n: 20 }],
+          [{ key: 'cabman', name: 'cabman', names: [], lines: [], seen: [{ through: end(5), n: 2 }], at: at(8) }],
+        ),
+      ],
+      ties: [
+        {
+          key: 'murray|serves|orderly',
+          a: 'murray',
+          type: 'serves',
+          b: 'orderly',
+          label: 'serves',
+          at: at(4),
+          quotes: [at(4)],
+          count: 1,
+          fixed: false,
+        },
+      ],
+    };
+
+    it('folds an entry named a few times in one chapter and in no tie, and nothing else', () => {
+      expect([...storyGuideMinorKeys(guide)]).toEqual(['darwin']);
+    });
+
+    it('counts only what the reader is past, a join not yet reached as its own entry', () => {
+      const read = (anchor: StoryGuideAnchor) => anchor.s < 7;
+      expect([...storyGuideMinorKeys(guide, read)].sort()).toEqual(['cabman', 'darwin']);
+      expect([...storyGuideMinorKeys(guide, (anchor) => anchor.s < 4)]).toEqual([]);
+      const hope = guide.entities.find((item) => item.key === 'hope')!;
+      expect([storyGuideMentions(hope, read), storyGuideMentions(hope)]).toEqual([0, 22]);
+    });
+
+    it('keeps an entry named in the last chapter read, which the book has not yet gone on without', () => {
+      expect([...storyGuideMinorKeys(guide, (anchor) => anchor.s < 5)]).toEqual([]);
+      expect([...storyGuideMinorKeys(guide, (anchor) => anchor.s < 6)].sort()).toEqual(['darwin', 'kemball']);
+      const ending = { entities: [...guide.entities, { ...guide.entities[0], key: 'echo', seen: [{ through: end(8), n: 1 }] }], ties: [] };
+      expect(storyGuideMinorKeys(ending).has('echo')).toBe(false);
+    });
+
+    it('finds nothing minor in a guide built before mention counts', () => {
+      const old = JSON.parse(readFileSync(PAYLOAD_FIXTURE, 'utf8')) as Parameters<typeof storyGuideMinorKeys>[0];
+      expect(storyGuideMinorKeys(old).size).toBe(0);
+      expect(storyGuideMentions(old.entities[0])).toBe(0);
+    });
   });
 });

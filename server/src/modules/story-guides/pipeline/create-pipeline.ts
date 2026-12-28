@@ -9,7 +9,7 @@ import { mergeAiStep } from './merge-step';
 import { namesAiStep } from './names-step';
 import { profilesAiStep } from './profiles-step';
 import { reviewAiStep } from './review-step';
-import { mergeResult, reviewResult, textResult } from './step-context';
+import { mergeResult, namesResults, reviewResult, textResult } from './step-context';
 import type { StoryLinesResult, StoryProfilesResult, StorySummaryResult, StoryTiesResult } from './story-guide.types';
 import type { StoryGuidePipeline } from './story-guide-pipeline';
 import type { StoryGuideSubject } from './story-guide-subject';
@@ -17,7 +17,7 @@ import { summariesAiStep } from './summaries-step';
 import { textAiStep, type StoryTextSource } from './text-step';
 import { tiesAiStep } from './ties-step';
 
-const ASSEMBLE_VERSION = 3;
+const ASSEMBLE_VERSION = 4;
 
 /**
  * The pipeline name: the extraction version and every step's version, so a change to the text
@@ -55,6 +55,7 @@ export function createStoryGuidePipeline(source: StoryTextSource): StoryGuidePip
       sections: ctx.subject.text.sections,
       text: textResult(ctx),
       raw: new Map(read.book.sections.map((section) => [section.index, section.text])),
+      names: namesResults(ctx),
       merge: mergeResult(ctx),
       review: reviewResult(ctx),
       ties: ctx.results('ties').values() as Iterable<StoryTiesResult>,

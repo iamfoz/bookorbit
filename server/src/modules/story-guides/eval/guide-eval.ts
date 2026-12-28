@@ -1,4 +1,5 @@
 import {
+  storyGuideMinorKeys,
   storyGuideTieType,
   type StoryGuideAnchor,
   type StoryGuideEntity,
@@ -687,6 +688,57 @@ export function noiseSuspects(index: GuideIndex, lexicon: StoryLexicon): Measure
   return { id: 'cast.noise.character', label: 'Suspected noise among characters', value: items.length, of: characters, items, keys };
 }
 
+/**
+ * What the fold of passing mentions holds once the whole book is read; nothing for a guide without mention counts.
+ * `noise` is the suspected noise, whose shown rest the fold should make small; a reference name in the fold is right
+ * content a reader has to open the fold to see.
+ */
+export function minorMeasures(index: GuideIndex, lexicon: StoryLexicon, noise: ReadonlySet<string>, reference?: readonly ReferenceTie[]): Measure[] {
+  const { guide } = index;
+  if (!guide.entities.some((entity) => entity.seen)) return [];
+  const minor = storyGuideMinorKeys(guide);
+  const kinds = new Map<string, [number, number]>();
+  for (const entity of guide.entities) {
+    const [folded, all] = kinds.get(entity.kind) ?? [0, 0];
+    kinds.set(entity.kind, [folded + Number(minor.has(entity.key)), all + 1]);
+  }
+  const characters = guide.entities.filter((entity) => entity.kind === 'character');
+  const folded = characters.filter((entity) => minor.has(entity.key));
+  const shownNoise = characters.filter((entity) => noise.has(entity.key) && !minor.has(entity.key));
+  const measures: Measure[] = [
+    {
+      id: 'cast.minor',
+      label: 'Entries folded as passing mentions, whole book read',
+      value: guide.entities.filter((entity) => minor.has(entity.key)).length,
+      of: guide.entities.length,
+      items: [[...kinds].map(([kind, [inFold, all]]) => `${kind} ${inFold}/${all}`).join(', ')],
+    },
+    {
+      id: 'cast.minor.character',
+      label: '  characters in the fold',
+      value: folded.length,
+      of: characters.length,
+      items: folded.map((entity) => entity.key),
+    },
+    {
+      id: 'cast.noise.character.shown',
+      label: '  suspected noise among characters left outside the fold',
+      value: shownNoise.length,
+      of: characters.length - folded.length,
+      items: shownNoise.map((entity) => entity.key),
+    },
+  ];
+  if (reference) {
+    const names = [...new Set(reference.flatMap((tie) => [tie.a, tie.b]))];
+    const hidden = names.flatMap((name) => {
+      const found = [...resolveReferenceName(name, index, lexicon).exact];
+      return found.length > 0 && found.every((key) => minor.has(key)) ? [`"${name}": ${found.join(', ')}`] : [];
+    });
+    measures.push({ id: 'cast.minor.reference', label: '  reference entities in the fold', value: hidden.length, of: names.length, items: hidden });
+  }
+  return measures;
+}
+
 interface NormalTie {
   a: string;
   type: string;
@@ -1201,6 +1253,7 @@ export function structureMeasures(index: GuideIndex): Measure[] {
         check(`line of ${holder.key}`, line.through);
         if (!line.text.trim()) empty.push(`line of ${holder.key} at s${line.through.s}`);
       }
+      for (const seen of holder.seen ?? []) check(`mention count of ${holder.key}`, seen.through);
       for (const profile of holder.profiles ?? []) {
         check(`profile of ${holder.key}`, profile.through);
         if (!profile.text.trim()) empty.push(`profile of ${holder.key} at s${profile.through.s}`);
@@ -1312,6 +1365,7 @@ export function scoreGuide(input: ScoreInput): ScoreCard {
     ...joinMeasures(index, lexicon, patterns),
     fusionSuspects(index, patterns),
     noise,
+    ...minorMeasures(index, lexicon, noiseKeys, input.reference),
     ...(input.reference ? referenceMeasures(index, lexicon, input.reference) : []),
     { id: 'ties.count', label: 'Ties', value: guide.ties.length, items: [] },
     ...tieProximity(index, lexicon),

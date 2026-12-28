@@ -43,6 +43,7 @@ function visitEntry(entry: Entry, visit: (anchor: StoryGuideAnchor) => void): vo
   for (const name of entry.names) visit(name.at);
   for (const line of entry.lines) visit(line.through);
   for (const line of entry.profiles ?? []) visit(line.through);
+  for (const item of entry.seen ?? []) visit(item.through);
 }
 
 /**

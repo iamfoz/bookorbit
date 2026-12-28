@@ -1,4 +1,4 @@
-import type { StoryGuideAnchor } from '@bookorbit/types';
+import type { StoryGuideAnchor, StoryGuideEntity } from '@bookorbit/types';
 
 import { guideBody, mapGuideBody, type GuideBody } from './guide-body';
 import { publicDomainGuide } from './public-domain-guide.testing';
@@ -56,6 +56,10 @@ function body(): GuideBody<number> {
   };
 }
 
+function entityAt(): StoryGuideEntity {
+  return { key: 'a', name: 'A', kind: 'character', names: [{ text: 'A', at: { s: 1, o: 0, q: 'A' } }], joins: [], lines: [], fixed: false };
+}
+
 const without = (...gone: number[]) => mapGuideBody(body(), (at) => (gone.includes(at) ? null : at), same);
 
 describe('mapGuideBody', () => {
@@ -65,6 +69,27 @@ describe('mapGuideBody', () => {
     expect(mapped).toEqual(input);
     expect(mapped.entities[0]).not.toBe(input.entities[0]);
     expect(losses).toEqual({ entries: 0, names: 0, lines: 0, ties: 0, summaries: 0 });
+  });
+
+  it('carries mention counts, adds up those that end at one place and leaves out one without a place', () => {
+    const counted = body();
+    counted.entities[0].seen = [
+      { through: 4, n: 2 },
+      { through: 8, n: 5 },
+    ];
+    counted.entities[0].joins[0].seen = [{ through: 4, n: 1 }];
+    const kept = mapGuideBody(counted, (at) => at, same);
+    expect(kept.body).toEqual(counted);
+    expect('seen' in kept.body.entities[1]).toBe(false);
+    const one = mapGuideBody(counted, (at) => (at === 4 ? 8 : at), same);
+    expect(one.body.entities[0].seen).toEqual([{ through: 8, n: 7 }]);
+    const gone = mapGuideBody(counted, (at) => (at === 4 ? null : at), same);
+    expect(gone.body.entities[0].seen).toEqual([{ through: 8, n: 5 }]);
+    expect(gone.body.entities[0].joins[0].seen).toEqual([]);
+    expect(guideAnchors({ entities: [{ ...entityAt(), seen: [{ through: { s: 9, end: true }, n: 1 }] }], ties: [] })).toContainEqual({
+      s: 9,
+      end: true,
+    });
   });
 
   it('leaves out a name, a line and a summary without a place', () => {

@@ -23,6 +23,13 @@ export interface StoryGuideLine {
   text: string;
 }
 
+/** How often one chapter, or part of a long chapter, names an entry. */
+export interface StoryGuideSeen {
+  /** The end of that chapter or part, as a line's `through`. */
+  through: StoryGuideAnchor;
+  n: number;
+}
+
 /** An entry merged into an entity from `at` on. Before `at` it is its own entry. */
 export interface StoryGuideJoin {
   key: string;
@@ -31,6 +38,8 @@ export interface StoryGuideJoin {
   lines: StoryGuideLine[];
   /** Absent from guides built before profiles. */
   profiles?: StoryGuideLine[];
+  /** Its own mentions, as the entity's. Absent from guides built before mention counts. */
+  seen?: StoryGuideSeen[];
   at: StoryGuideAnchor;
 }
 
@@ -48,6 +57,11 @@ export interface StoryGuideEntity {
    * chapter's end on. Absent from guides built before profiles.
    */
   profiles?: StoryGuideLine[];
+  /**
+   * How often the book names it under its own names, by chapter or part in reading order; a join
+   * keeps its own. Absent from guides built before mention counts, and from an entry made by a fix.
+   */
+  seen?: StoryGuideSeen[];
   /** Shared fixes changed this entity. */
   fixed: boolean;
 }
@@ -96,4 +110,63 @@ export interface StoryGuidePayloadV1 {
    * that stretch alone, holding from its end on. Absent from guides built before summaries.
    */
   summaries?: StoryGuideLine[];
+}
+
+/** An entry named no more often than this, in one chapter or part and in no tie, is a passing mention. */
+export const STORY_GUIDE_MINOR_MENTIONS = 3;
+
+type StoryGuideRead = (anchor: StoryGuideAnchor) => boolean;
+
+function readSeen(entity: StoryGuideEntity, read: StoryGuideRead): StoryGuideSeen[] {
+  const entries = [entity, ...entity.joins.filter((join) => read(join.at))];
+  return entries.flatMap((entry) => entry.seen ?? []).filter((seen) => read(seen.through));
+}
+
+function seenEnd({ through }: StoryGuideSeen): [number, number] {
+  return [through.s, "end" in through ? Infinity : through.o];
+}
+
+/**
+ * How often the book has named an entity so far, its joined entries included, to order entries by.
+ * `read` says whether the reader is past an anchor; without it the whole book counts.
+ */
+export function storyGuideMentions(entity: StoryGuideEntity, read: StoryGuideRead = () => true): number {
+  return readSeen(entity, read).reduce((sum, seen) => sum + seen.n, 0);
+}
+
+/**
+ * The keys of the entries a client may fold away as passing mentions, never drop. Only what the
+ * reader is past counts, so nothing shows that an entry matters later, and an entry with no count
+ * read yet is never minor: one first named in the chapter being read, or any entry of a guide
+ * built before mention counts. Nor is one named in the last chapter or part read, which the book
+ * has not yet gone on without. A join the reader has not reached is judged as its own entry.
+ */
+export function storyGuideMinorKeys(guide: Pick<StoryGuidePayloadV1, "entities" | "ties">, read: StoryGuideRead = () => true): Set<string> {
+  const tied = new Set<string>();
+  for (const tie of guide.ties) {
+    if (read(tie.at)) tied.add(tie.a).add(tie.b);
+  }
+  let last = [-1, -1];
+  for (const entry of guide.entities.flatMap((entity) => [entity, ...entity.joins])) {
+    for (const seen of entry.seen ?? []) {
+      const end = seenEnd(seen);
+      if (read(seen.through) && (end[0] > last[0] || (end[0] === last[0] && end[1] > last[1]))) last = end;
+    }
+  }
+  const passing = (keys: string[], seen: StoryGuideSeen[]): boolean => {
+    const ends = new Set(seen.map((item) => seenEnd(item).join(":")));
+    const mentions = seen.reduce((sum, item) => sum + item.n, 0);
+    return ends.size === 1 && !ends.has(last.join(":")) && mentions <= STORY_GUIDE_MINOR_MENTIONS && !keys.some((key) => tied.has(key));
+  };
+  const minor = new Set<string>();
+  for (const entity of guide.entities) {
+    const joined = entity.joins.filter((join) => read(join.at));
+    if (passing([entity.key, ...joined.map((join) => join.key)], readSeen(entity, read))) minor.add(entity.key);
+    for (const join of entity.joins) {
+      if (read(join.at)) continue;
+      const own = (join.seen ?? []).filter((seen) => read(seen.through));
+      if (passing([join.key], own)) minor.add(join.key);
+    }
+  }
+  return minor;
 }

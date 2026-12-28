@@ -117,6 +117,30 @@ describe('cast', () => {
     for (const key of leads.split(' ')) expect(keys, key).not.toContain(key);
     expect(noise.of).toBe(71);
   });
+
+  it('reports the fold of passing mentions only for a guide with mention counts, with the reference entities in it', () => {
+    expect(card.measures.some((entry) => entry.id.startsWith('cast.minor'))).toBe(false);
+    const counted = copy();
+    const last = counted.sections[counted.sections.length - 1].s;
+    const first = counted.sections[0].s;
+    for (const entity of counted.entities) entity.seen = [{ through: { s: last, end: true }, n: 9 }];
+    const fold = (key: string) => {
+      counted.entities.find((entity) => entity.key === key)!.seen = [{ through: { s: first, end: true }, n: 1 }];
+    };
+    fold('euclid');
+    fold('stamford');
+    counted.ties = counted.ties.filter((tie) => tie.a !== 'stamford' && tie.b !== 'stamford');
+    const scored = score(counted);
+    expect(measure(scored, 'cast.minor').value).toBe(2);
+    expect(measure(scored, 'cast.minor.character').items).toEqual(expect.arrayContaining(['euclid', 'stamford']));
+    expect(measure(scored, 'cast.noise.character.shown').items).not.toContain('euclid');
+    expect(measure(scored, 'cast.noise.character.shown').items).toContain('chopin');
+    expect(measure(scored, 'cast.minor.reference').items).toEqual(['"Stamford": stamford']);
+    const uncounted = structuredClone(counted);
+    for (const entity of uncounted.entities) delete entity.seen;
+    const anchors = measure(score(uncounted), 'structure.anchors-lost');
+    expect(measure(scored, 'structure.anchors-lost')).toMatchObject({ value: anchors.value, of: anchors.of! + counted.entities.length });
+  });
 });
 
 /**
