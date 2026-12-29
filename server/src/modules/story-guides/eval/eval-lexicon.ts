@@ -20,6 +20,8 @@ export interface EvalLexicon {
   genericNameWords: ReadonlySet<string>;
   /** The words between two names make them two items: "A and B", "from A to B", "A in B". */
   listLink: RegExp;
+  /** Words written with a full stop that does not end a sentence ("cf.", "vol."), beside titles and initials. Read for non-fiction links. */
+  abbreviations: ReadonlySet<string>;
 }
 
 function words(list: string): ReadonlySet<string> {
@@ -44,6 +46,7 @@ const ENGLISH_EVAL_LEXICON: EvalLexicon = {
       'river lake sea bay island mountain mountains mount hill hills valley plain plains forest wood bridge station ' +
       'house hall inn hotel castle church chapel abbey school college university hospital company co club society council band party army',
   ),
+  abbreviations: words('st cf ibid viz vol vols pp ch chap sec no nos ed eds trans etc vs'),
   listLink: /^,?\s*(?:and|nor|to|in|at|near|from|than|against|versus|with|as well as)\s+(?:the\s+)?$/iu,
 };
 

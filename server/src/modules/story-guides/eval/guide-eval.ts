@@ -11,6 +11,7 @@ import {
 import { escapeRegExp, nameKey, WORD_CHAR } from '../pipeline/name-text';
 import { storyLexicon, type StoryLexicon } from '../pipeline/story-lexicon';
 import { evalLexicon, type EvalLexicon } from './eval-lexicon';
+import { matterSections, nonFictionMeasures, type NonFictionReference } from './nonfiction-eval';
 
 /**
  * An offline score of a stored story guide against the book's text and, where there is one, a hand
@@ -23,6 +24,10 @@ export interface EvalSection {
   index: number;
   /** The raw section text a guide anchor's `o` is an offset into. */
   text: string;
+  /** Where each block starts in `text`, when the input has the reader's block list. Only the non-fiction measures read it. */
+  blocks?: number[];
+  /** The contents titles that point into the section, when the input has them. Only the non-fiction measures read them. */
+  titles?: string[];
 }
 
 export interface ReferenceTie {
@@ -87,6 +92,8 @@ export class EvalBook {
   private readonly raw = new Map<number, string>();
   private readonly folded = new Map<number, string>();
   private readonly starts = new Map<number, number>();
+  private readonly blockStarts = new Map<number, number[]>();
+  private readonly contentsTitles = new Map<number, string[]>();
   private readonly paragraphCache = new Map<number, [number, number][]>();
   private readonly dialogueCache = new Map<number, [number, number][]>();
   private readonly firstCache = new Map<string, number | null>();
@@ -98,6 +105,8 @@ export class EvalBook {
       this.raw.set(section.index, section.text);
       this.folded.set(section.index, foldApostrophes(section.text));
       this.starts.set(section.index, at);
+      if (section.blocks) this.blockStarts.set(section.index, section.blocks);
+      if (section.titles) this.contentsTitles.set(section.index, section.titles);
       at += section.text.length;
     }
     this.order = sorted.map((section) => section.index);
@@ -114,6 +123,15 @@ export class EvalBook {
 
   start(s: number): number {
     return this.starts.get(s) ?? this.length;
+  }
+
+  /** The section's block starts; empty when the input has no block list. */
+  blocks(s: number): number[] {
+    return this.blockStarts.get(s) ?? [];
+  }
+
+  titles(s: number): string[] {
+    return this.contentsTitles.get(s) ?? [];
   }
 
   end(s: number): number {
@@ -1229,8 +1247,11 @@ function anchorState(book: EvalBook, anchor: StoryGuideAnchor): 'ok' | 'moved' |
   return text.includes(anchor.q) ? 'moved' : 'lost';
 }
 
-/** Anchors, tie ends, keys, empty texts, summaries per section, and where each character's profiles fall behind. */
-export function structureMeasures(index: GuideIndex): Measure[] {
+/**
+ * Anchors, tie ends, keys, empty texts, summaries per section, and where each character's profiles fall behind.
+ * A section in `noSummary` is one no summary is expected for.
+ */
+export function structureMeasures(index: GuideIndex, noSummary: ReadonlySet<number> = new Set()): Measure[] {
   const { guide, book } = index;
   const lost: string[] = [];
   const moved: string[] = [];
@@ -1277,7 +1298,7 @@ export function structureMeasures(index: GuideIndex): Measure[] {
   const summaryIssues: string[] = [];
   for (const section of guide.sections) {
     const count = perSection.get(section.s) ?? 0;
-    if (count === 0) summaryIssues.push(`s${section.s} "${clip(section.title ?? '', 40)}" has no summary`);
+    if (count === 0 && !noSummary.has(section.s)) summaryIssues.push(`s${section.s} "${clip(section.title ?? '', 40)}" has no summary`);
   }
   for (const s of perSection.keys())
     if (!guide.sections.some((section) => section.s === s)) summaryIssues.push(`a summary at s${s}, which is not a section of the guide`);
@@ -1346,14 +1367,52 @@ export interface ScoreInput {
   /** The whole book; only the sections the guide lists are read, so a contents page cannot count as a first mention. */
   sections: readonly EvalSection[];
   reference?: readonly ReferenceTie[];
+  /** A non-fiction hand reference, read only for a non-fiction guide; its ties stand in for `reference` when that is not given. */
+  nonFiction?: NonFictionReference;
 }
+
+/** Measures that read a story's shape (speech, family, a narrator) and say nothing about a non-fiction guide. */
+const FICTION_ONLY_MEASURES: ReadonlySet<string> = new Set([
+  'cast.parent-child-fusion',
+  'cast.noise.character',
+  'cast.noise.character.shown',
+  'ties.end-by-pronoun',
+  'ties.place-or-thing-as-employer-or-relative',
+  'ties.owns-a-person',
+  'ties.clashing-pair',
+  'ties.with-noise-end',
+  'ties.direction-against-possessive',
+  'structure.characters-without-profile',
+]);
 
 export function scoreGuide(input: ScoreInput): ScoreCard {
   const { guide } = input;
+  if (guide.variant === 'nonfiction') return scoreNonFictionGuide(input);
+  return scoreStoryGuide(input);
+}
+
+function scoreNonFictionGuide(input: ScoreInput): ScoreCard {
+  const reference = input.reference ?? input.nonFiction?.ties;
+  const book = evalBook(input);
+  const index = new GuideIndex(input.guide, book);
+  const matter = new Set(matterSections(index, book).keys());
+  const story = scoreStoryGuide({ ...input, reference: reference && reference.length > 0 ? reference : undefined }, matter);
+  return {
+    title: story.title.replace(/^Story guide score card/u, 'Non-fiction guide score card'),
+    measures: [...story.measures.filter((measure) => !FICTION_ONLY_MEASURES.has(measure.id)), ...nonFictionMeasures(index, book, input.nonFiction)],
+  };
+}
+
+function evalBook(input: ScoreInput): EvalBook {
+  const covered = new Set(input.guide.sections.map((section) => section.s));
+  return new EvalBook(covered.size > 0 ? input.sections.filter((section) => covered.has(section.index)) : input.sections);
+}
+
+function scoreStoryGuide(input: ScoreInput, noSummary: ReadonlySet<number> = new Set()): ScoreCard {
+  const { guide } = input;
   const lexicon = storyLexicon(guide.language);
   const patterns = evalLexicon(guide.language);
-  const covered = new Set(guide.sections.map((section) => section.s));
-  const book = new EvalBook(covered.size > 0 ? input.sections.filter((section) => covered.has(section.index)) : input.sections);
+  const book = evalBook(input);
   const index = new GuideIndex(guide, book);
   const models = Object.entries(guide.models ?? {})
     .map(([slot, model]) => `${slot} ${model}`)
@@ -1372,7 +1431,7 @@ export function scoreGuide(input: ScoreInput): ScoreCard {
     ...tieKindMeasures(index, noiseKeys),
     tieDirection(index, patterns),
     ...statementMeasures(index, lexicon),
-    ...structureMeasures(index),
+    ...structureMeasures(index, noSummary),
   ];
   const notes = patterns ? '' : ` (no evaluation patterns for "${guide.language}": the fusion, possessive and list checks are skipped)`;
   return { title: `Story guide score card: pipeline ${guide.pipeline}, language ${guide.language}, models ${models || 'unknown'}${notes}`, measures };

@@ -471,3 +471,40 @@ describe('the pieces', () => {
     );
   });
 });
+
+describe('a story guide beside the non-fiction measures', () => {
+  it('is scored the same whatever non-fiction input comes with it', async () => {
+    const withBlocks = await readSections(join(FIXTURES_DIR, 'a-study-in-scarlet.epub'));
+    expect(withBlocks[1].blocks?.length).toBeGreaterThan(1);
+    const plain = withBlocks.map(({ index, text }) => ({ index, text }));
+    const nonFiction = { entities: [{ name: 'Sherlock Holmes', subkind: 'person' }], citedOnly: ['Murray'], links: [], definitions: [] };
+    const before = renderScoreCard(scoreGuide({ guide, sections: plain, reference }), Number.POSITIVE_INFINITY);
+    const after = renderScoreCard(scoreGuide({ guide, sections: withBlocks, reference, nonFiction }), Number.POSITIVE_INFINITY);
+    expect(after).toBe(before);
+  });
+
+  it('has no measure of a non-fiction guide', () => {
+    const ids = card.measures.map((entry) => entry.id);
+    expect(ids.filter((id) => /^(?:links|definitions|summaries|terms)\.|subkind|cited-only|nonfiction/u.test(id))).toEqual([]);
+    expect(ids).toContain('cast.parent-child-fusion');
+    expect(ids).toContain('structure.characters-without-profile');
+    expect(card.title).toMatch(/^Story guide score card: pipeline x1\./u);
+  });
+
+  it('scored as non-fiction, loses the story-only measures and gains the others', () => {
+    const marked = score({ ...copy(), variant: 'nonfiction' });
+    const ids = marked.measures.map((entry) => entry.id);
+    for (const id of [
+      'cast.parent-child-fusion',
+      'cast.noise.character',
+      'ties.owns-a-person',
+      'ties.end-by-pronoun',
+      'structure.characters-without-profile',
+    ])
+      expect(ids).not.toContain(id);
+    expect(measure(marked, 'cast.entities').value).toBe(268);
+    expect(measure(marked, 'ties.off-nonfiction-list').value).toBeGreaterThan(0);
+    expect(measure(marked, 'cast.subkinds').value).toBe(0);
+    expect(measure(marked, 'summaries.without-claim').value).toBe(measure(marked, 'summaries.without-claim').of);
+  });
+});

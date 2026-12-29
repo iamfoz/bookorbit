@@ -1,6 +1,6 @@
 import { writeFileSync } from 'fs';
 
-import { readGuide, readReference, readSections } from './eval-inputs';
+import { readGuide, readReferences, readSections } from './eval-inputs';
 import { renderScoreCard, scoreGuide } from './guide-eval';
 
 /**
@@ -12,8 +12,13 @@ const bookPath = process.env.STORY_GUIDE_BOOK;
 
 describe.skipIf(!guidePath || !bookPath)('story guide score card', () => {
   it('scores the guide', async () => {
-    const reference = process.env.STORY_GUIDE_REFERENCE ? readReference(process.env.STORY_GUIDE_REFERENCE) : undefined;
-    const card = scoreGuide({ guide: readGuide(guidePath as string), sections: await readSections(bookPath as string), reference });
+    const referencePath = process.env.STORY_GUIDE_REFERENCE;
+    const references = referencePath ? readReferences(referencePath) : {};
+    const card = scoreGuide({
+      guide: readGuide(guidePath as string),
+      sections: await readSections(bookPath as string),
+      ...references,
+    });
     const items = process.env.STORY_GUIDE_ITEMS;
     const text = renderScoreCard(card, items === 'all' ? Number.POSITIVE_INFINITY : Number(items) || 12);
     if (process.env.STORY_GUIDE_SCORE_OUT) writeFileSync(process.env.STORY_GUIDE_SCORE_OUT, text);
