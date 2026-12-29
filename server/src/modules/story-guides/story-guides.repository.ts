@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { and, asc, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { unionAll } from 'drizzle-orm/pg-core';
 import {
   STORY_GUIDE_FEATURE,
   STORY_GUIDE_TEXT_FORMATS,
@@ -21,13 +22,20 @@ import {
   bookAuthors,
   bookFiles,
   bookFileTexts,
+  bookGenres,
   bookMetadata,
   books,
+  bookTags,
+  genres,
   libraries,
   storyGuidePrevious,
+  tags,
 } from '../../db/schema';
 
 type Db = NodePgDatabase<typeof schema>;
+
+/** Genres and tags read per book to tell a story from non-fiction. */
+const VARIANT_EVIDENCE_LIMIT = 100;
 
 export interface StoryGuideBookFile {
   id: number;
@@ -164,6 +172,27 @@ export class StoryGuidesRepository {
       .from(bookFiles)
       .where(eq(bookFiles.bookId, bookId))
       .orderBy(asc(bookFiles.sortOrder), asc(bookFiles.id));
+  }
+
+  /** The book's genre and tag names, which say whether it is a story. A book has a handful; the cap keeps a broken one from being read whole. */
+  async variantEvidence(bookId: number): Promise<{ genres: string[]; tags: string[] }> {
+    const genreRows = this.db
+      .select({ kind: sql<string>`'genre'`, name: genres.name })
+      .from(bookGenres)
+      .innerJoin(genres, eq(bookGenres.genreId, genres.id))
+      .where(eq(bookGenres.bookId, bookId))
+      .limit(VARIANT_EVIDENCE_LIMIT);
+    const tagRows = this.db
+      .select({ kind: sql<string>`'tag'`, name: tags.name })
+      .from(bookTags)
+      .innerJoin(tags, eq(bookTags.tagId, tags.id))
+      .where(eq(bookTags.bookId, bookId))
+      .limit(VARIANT_EVIDENCE_LIMIT);
+    const rows = await unionAll(genreRows, tagRows);
+    return {
+      genres: rows.filter((row) => row.kind === 'genre').map((row) => row.name),
+      tags: rows.filter((row) => row.kind === 'tag').map((row) => row.name),
+    };
   }
 
   async authorNames(bookId: number): Promise<string[]> {

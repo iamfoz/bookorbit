@@ -307,3 +307,94 @@ describe('compareAnchors', () => {
     expect([...anchors].sort(compareAnchors)).toEqual([anchors[2], anchors[1], anchors[0], anchors[3]]);
   });
 });
+
+describe('applyStoryGuideFixes and what only a non-fiction guide has', () => {
+  function nonFiction(): StoryGuidePayloadV1 {
+    const payload = guide();
+    const quote = payload.ties[0].at;
+    const link = (a: string, type: string, b: string) => ({
+      key: `${a}|${type}|${b}`,
+      a,
+      type,
+      b,
+      label: type.replace('_', ' '),
+      at: quote,
+      quotes: [quote],
+      count: 1,
+    });
+    payload.variant = 'nonfiction';
+    payload.entities.find((item) => item.key === 'violetta')!.subkind = 'person';
+    Object.assign(
+      payload.entities.find((item) => item.key === 'tom')!,
+      { kind: 'idea', subkind: 'concept', defined: [quote] },
+    );
+    Object.assign(
+      payload.entities.find((item) => item.key === 'tom-2')!,
+      { kind: 'idea', subkind: 'term' },
+    );
+    payload.summaries![0].claim = 'The egg is taken.';
+    payload.links = [
+      link('violetta', 'defines', 'tom'),
+      link('the-masked-girl', 'argues_against', 'lord-leverance'),
+      link('tom', 'contrasts_with', 'tom-2'),
+    ];
+    return payload;
+  }
+  const keys = (payload: StoryGuidePayloadV1) => payload.links!.map((item) => item.key);
+
+  it('changes no byte of a guide with no fix to apply, story or not', () => {
+    expect(JSON.stringify(applyStoryGuideFixes(guide(), []).payload)).toBe(JSON.stringify(guide()));
+    expect(applyStoryGuideFixes(guide(), []).payload).not.toHaveProperty('links');
+    expect(JSON.stringify(applyStoryGuideFixes(nonFiction(), []).payload)).toBe(JSON.stringify(nonFiction()));
+  });
+
+  it('keeps the variant, subkinds, definitions, claims and links through a fix that does not touch them', () => {
+    const { payload } = applyStoryGuideFixes(nonFiction(), [fix('rename', 'lord-leverance', { name: 'The Lord' })]);
+    const before = nonFiction();
+    expect(payload.variant).toBe('nonfiction');
+    expect(payload.links).toEqual(before.links);
+    expect(entity(payload, 'tom')).toMatchObject({ subkind: 'concept', defined: before.entities.find((item) => item.key === 'tom')!.defined });
+    expect(payload.summaries![0].claim).toBe('The egg is taken.');
+  });
+
+  it('drops the links of a hidden entry or join, and no others', () => {
+    expect(keys(applyStoryGuideFixes(nonFiction(), [fix('hide', 'nobody')]).payload)).toEqual(keys(nonFiction()));
+    expect(keys(applyStoryGuideFixes(nonFiction(), [fix('hide', 'violetta')]).payload)).toEqual(['tom|contrasts_with|tom-2']);
+    expect(keys(applyStoryGuideFixes(nonFiction(), [fix('hide', 'the-masked-girl')]).payload)).toEqual([
+      'violetta|defines|tom',
+      'tom|contrasts_with|tom-2',
+    ]);
+  });
+
+  it('drops a link whose two ends a merge made one entry, and keeps one to the merged entry from outside', () => {
+    const { payload } = applyStoryGuideFixes(nonFiction(), [fix('merge', 'tom-2', { into: { key: 'tom', names: [] } })]);
+    expect(keys(payload)).toEqual(['violetta|defines|tom', 'the-masked-girl|argues_against|lord-leverance']);
+    const other = applyStoryGuideFixes(nonFiction(), [fix('merge', 'tom', { into: { key: 'lord-leverance', names: [] } })]).payload;
+    expect(keys(other)).toEqual(keys(nonFiction()));
+  });
+
+  it('drops a link that names a key the guide does not have', () => {
+    const payload = nonFiction();
+    payload.links![0].b = 'nobody';
+    expect(keys(applyStoryGuideFixes(payload, []).payload)).toEqual(['the-masked-girl|argues_against|lord-leverance', 'tom|contrasts_with|tom-2']);
+  });
+
+  it('drops a subkind the fixed kind contradicts, and keeps one it agrees with', () => {
+    const person = applyStoryGuideFixes(nonFiction(), [fix('kind', 'tom', { kind: 'person' })]).payload;
+    expect(entity(person, 'tom')).toMatchObject({ kind: 'character', fixed: true });
+    expect(entity(person, 'tom')).not.toHaveProperty('subkind');
+    expect(entity(person, 'tom-2')?.subkind).toBe('term');
+
+    const term = applyStoryGuideFixes(nonFiction(), [fix('kind', 'tom', { kind: 'term' })]).payload;
+    expect(entity(term, 'tom')).toMatchObject({ kind: 'idea', subkind: 'concept' });
+
+    const group = applyStoryGuideFixes(nonFiction(), [fix('guide-kind', 'violetta', { kind: 'group' })]).payload;
+    expect(entity(group, 'violetta')).not.toHaveProperty('subkind');
+    const same = applyStoryGuideFixes(nonFiction(), [fix('guide-kind', 'violetta', { kind: 'character' })]).payload;
+    expect(entity(same, 'violetta')?.subkind).toBe('person');
+
+    const unknown = nonFiction();
+    unknown.entities[0].subkind = 'theorem';
+    expect(applyStoryGuideFixes(unknown, [fix('guide-kind', 'violetta', { kind: 'character' })]).payload.entities[0]).not.toHaveProperty('subkind');
+  });
+});

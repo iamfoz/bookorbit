@@ -3,6 +3,7 @@ import type {
   StoryGuideEntity,
   StoryGuideJoin,
   StoryGuideLine,
+  StoryGuideLink,
   StoryGuideName,
   StoryGuidePayloadV1,
   StoryGuideSeen,
@@ -14,15 +15,18 @@ export interface GuideBody<A> {
   entities: GuideEntity<A>[];
   ties: GuideTie<A>[];
   summaries?: GuideLine<A>[];
+  /** Non-fiction only. */
+  links?: GuideLink<A>[];
 }
 
 export type GuideName<A> = Omit<StoryGuideName, 'at'> & { at: A };
 export type GuideLine<A> = Omit<StoryGuideLine, 'through'> & { through: A };
 export type GuideSeen<A> = Omit<StoryGuideSeen, 'through'> & { through: A };
 export type GuideJoin<A> = Omit<StoryGuideJoin, 'names' | 'lines' | 'profiles' | 'seen' | 'at'> & GuideEntryLists<A> & { at: A };
-export type GuideEntity<A> = Omit<StoryGuideEntity, 'names' | 'joins' | 'lines' | 'profiles' | 'seen'> &
-  GuideEntryLists<A> & { joins: GuideJoin<A>[] };
+export type GuideEntity<A> = Omit<StoryGuideEntity, 'names' | 'joins' | 'lines' | 'profiles' | 'seen' | 'defined'> &
+  GuideEntryLists<A> & { joins: GuideJoin<A>[]; defined?: A[] };
 export type GuideTie<A> = Omit<StoryGuideTie, 'at' | 'quotes'> & { at: A; quotes: A[] };
+export type GuideLink<A> = Omit<StoryGuideLink, 'at' | 'quotes'> & { at: A; quotes: A[] };
 
 interface GuideEntryLists<A> {
   names: GuideName<A>[];
@@ -42,13 +46,20 @@ export interface GuideLosses {
 }
 
 export function guideBody(payload: StoryGuidePayloadV1): GuideBody<StoryGuideAnchor> {
-  return { entities: payload.entities, ties: payload.ties, ...(payload.summaries ? { summaries: payload.summaries } : {}) };
+  return {
+    entities: payload.entities,
+    ties: payload.ties,
+    ...(payload.summaries ? { summaries: payload.summaries } : {}),
+    ...(payload.links ? { links: payload.links } : {}),
+  };
 }
 
 /**
  * A guide with every anchor given anew, in new objects. An anchor that comes back null takes with it
  * everything that hangs on it: a name, a line, a quote, an entry without names, a tie without quotes
- * or with a side that is gone. Lines that end at the same place are one line, the last of them.
+ * or with a side that is gone. Lines that end at the same place are one line, the last of them. What
+ * only a non-fiction guide has comes along the same way, and a link or a definition that goes is no
+ * loss a reader of today's apps sees.
  */
 export function mapGuideBody<A, B>(
   body: GuideBody<A>,
@@ -70,8 +81,11 @@ export function mapGuideBody<A, B>(
       const through = place(line.through);
       const previous = placed[placed.length - 1];
       if (through === null) losses[kind]++;
-      else if (previous && same(previous.through, through)) previous.text = line.text;
-      else placed.push({ through, text: line.text });
+      else if (previous && same(previous.through, through)) {
+        previous.text = line.text;
+        if (line.claim === undefined) delete previous.claim;
+        else previous.claim = line.claim;
+      } else placed.push({ through, text: line.text, ...(line.claim === undefined ? {} : { claim: line.claim }) });
     }
     return placed;
   };
@@ -115,7 +129,18 @@ export function mapGuideBody<A, B>(
     }
     keys.add(entity.key);
     const { names: entityNames, ...rest } = own;
-    entities.push({ key: entity.key, name: entity.name, kind: entity.kind, names: entityNames, joins, ...rest, fixed: entity.fixed });
+    const defined = (entity.defined ?? []).map(place).filter((anchor): anchor is B => anchor !== null);
+    entities.push({
+      key: entity.key,
+      name: entity.name,
+      kind: entity.kind,
+      names: entityNames,
+      joins,
+      ...rest,
+      ...(entity.subkind === undefined ? {} : { subkind: entity.subkind }),
+      ...(defined.length > 0 ? { defined } : {}),
+      fixed: entity.fixed,
+    });
   }
 
   const ties: GuideTie<B>[] = [];
@@ -129,6 +154,14 @@ export function mapGuideBody<A, B>(
     ties.push({ key: tie.key, a: tie.a, type: tie.type, b: tie.b, label: tie.label, at: quotes[0], quotes, count, fixed: tie.fixed });
   }
 
+  const links: GuideLink<B>[] = [];
+  for (const link of body.links ?? []) {
+    const quotes = link.quotes.map(place).filter((quote): quote is B => quote !== null);
+    if (quotes.length === 0 || !keys.has(link.a) || !keys.has(link.b)) continue;
+    const count = Math.max(quotes.length, link.count - (link.quotes.length - quotes.length));
+    links.push({ key: link.key, a: link.a, type: link.type, b: link.b, label: link.label, at: quotes[0], quotes, count });
+  }
+
   const summaries = body.summaries ? { summaries: lines(body.summaries, 'summaries') } : {};
-  return { body: { entities, ties, ...summaries }, losses };
+  return { body: { entities, ties, ...summaries, ...(body.links ? { links } : {}) }, losses };
 }

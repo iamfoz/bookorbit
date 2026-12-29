@@ -97,6 +97,15 @@ export interface AssembleDropped {
   quotes: number;
 }
 
+/** How the payload placed the steps' entities, for what a caller adds beside it. */
+export interface AssemblePlaced {
+  anchors: StoryAnchors;
+  /** The key an entity is shown under as its own entry; undefined when it is not shown. */
+  keyOf(entity: number): string | undefined;
+  /** The key a tie's side has at a quote: the member's own before its join, its cast entity's from then on. */
+  sideKey(entity: number, quote: PassageSpan): string | undefined;
+}
+
 interface Place {
   passage: number;
   offset: number;
@@ -116,7 +125,7 @@ function throughOrder(a: { through: StoryLinesThrough }, b: { through: StoryLine
  * other member joins it at its dated join, and before that is an entry of its own. A tie names a
  * member by its own key before its join and the shown entity after, so a tie never reveals a join.
  */
-export function assembleStoryGuide(input: AssembleInput): { payload: StoryGuidePayloadV1; dropped: AssembleDropped } {
+export function assembleStoryGuide(input: AssembleInput): { payload: StoryGuidePayloadV1; dropped: AssembleDropped; placed: AssemblePlaced } {
   const { merge, review, text } = input;
   const dropped: AssembleDropped = { names: 0, entries: 0, lines: 0, profiles: 0, summaries: 0, quotes: 0 };
   const anchors = new StoryAnchors(text, input.raw);
@@ -316,5 +325,6 @@ export function assembleStoryGuide(input: AssembleInput): { payload: StoryGuideP
       summaries,
     },
     dropped,
+    placed: { anchors, keyOf: (entity) => keyOf.get(entity), sideKey },
   };
 }

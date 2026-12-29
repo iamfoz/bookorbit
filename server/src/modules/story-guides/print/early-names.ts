@@ -150,6 +150,7 @@ export function withoutEarlyLines(
       entities: body.entities.map((entity) => ({ ...lists(entity), joins: entity.joins.map(lists) })),
       ties: body.ties,
       ...(body.summaries ? { summaries: kept(body.summaries) } : {}),
+      ...(body.links ? { links: body.links } : {}),
     },
     checked,
   };

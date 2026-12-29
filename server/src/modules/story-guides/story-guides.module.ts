@@ -21,7 +21,9 @@ import { StoryGuideFixesController } from './fixes/story-guide-fixes.controller'
 import { StoryGuideFixesRepository } from './fixes/story-guide-fixes.repository';
 import { StoryGuideFixesService } from './fixes/story-guide-fixes.service';
 import { createStoryGuidePipeline } from './pipeline/create-pipeline';
+import { createNonFictionGuidePipeline } from './pipeline/nonfiction/create-nonfiction-pipeline';
 import { STORY_GUIDE_PIPELINE } from './pipeline/story-guide-pipeline';
+import { createVariantPipeline } from './pipeline/variant-pipeline';
 import { StoryGuideContentController } from './story-guide-content.controller';
 import { StoryGuideEstimator } from './story-guide-estimator.service';
 import { StoryGuideFeature } from './story-guide.feature';
@@ -65,7 +67,11 @@ import { STORY_TEXT_KEY_MOVES, type StoryTextKeyMoves } from './story-text.types
     StoryGuideFeature,
     StoryGuidesService,
     StoryGuidesGateway,
-    { provide: STORY_GUIDE_PIPELINE, useFactory: (texts: StoryTextService) => createStoryGuidePipeline(texts), inject: [StoryTextService] },
+    {
+      provide: STORY_GUIDE_PIPELINE,
+      useFactory: (texts: StoryTextService) => createVariantPipeline(createStoryGuidePipeline(texts), createNonFictionGuidePipeline(texts)),
+      inject: [StoryTextService],
+    },
     {
       provide: STORY_TEXT_KEY_MOVES,
       useFactory: (jobs: AiJobsService, fixes: StoryGuideFixesRepository, copies: StoryGuideCopiesRepository): StoryTextKeyMoves => ({

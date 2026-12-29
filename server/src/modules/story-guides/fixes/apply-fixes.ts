@@ -1,5 +1,6 @@
 import {
   STORY_GUIDE_ENTITY_KINDS,
+  STORY_GUIDE_SUBKIND_KINDS,
   storyGuideTieType,
   type StoryGuideAnchor,
   type StoryGuideEntity,
@@ -263,6 +264,17 @@ function isPayloadV1(payload: unknown): payload is StoryGuidePayloadV1 {
   return Array.isArray(sections) && Array.isArray(entities) && Array.isArray(ties);
 }
 
+/** A non-fiction guide's links that still join two different entries of the guide. */
+function standingLinks(payload: StoryGuidePayloadV1): StoryGuidePayloadV1['links'] {
+  const entityOf = new Map<string, StoryGuideEntity>();
+  for (const entity of payload.entities) for (const key of keysOf(entity)) entityOf.set(key, entity);
+  return payload.links?.filter((link) => {
+    const a = entityOf.get(link.a);
+    const b = entityOf.get(link.b);
+    return a !== undefined && b !== undefined && a !== b;
+  });
+}
+
 function applyOne(guide: FixedGuide, fix: StoryGuideFixInput): Applied {
   const data = fix.data;
   switch (fix.kind) {
@@ -309,6 +321,10 @@ function applyOne(guide: FixedGuide, fix: StoryGuideFixInput): Applied {
       else if (wanted === 'term') kind = TERM_KINDS.has(entity.kind) ? entity.kind : 'idea';
       else return null;
       entity.kind = kind;
+      // What it is more finely was said of the kind it had.
+      if (entity.subkind !== undefined && (STORY_GUIDE_SUBKIND_KINDS as Record<string, StoryGuideEntityKind>)[entity.subkind] !== kind) {
+        delete entity.subkind;
+      }
       entity.fixed = true;
       return { key: entryOf(found).key, via: found.via };
     }
@@ -478,5 +494,6 @@ export function applyStoryGuideFixes(payload: StoryGuidePayloadV1, fixes: readon
     const applied = applyOne(guide, fix);
     outcomes.set(fix.id, applied ? { applied: true, ...applied } : { applied: false });
   }
+  if (guide.payload.links) guide.payload.links = standingLinks(guide.payload);
   return { payload: guide.payload, outcomes };
 }

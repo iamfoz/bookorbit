@@ -9,6 +9,7 @@ import {
   type AiJobEstimate,
   type AiJobFailureReason,
   type AiJobSubjectRef,
+  type StoryGuideVariant,
 } from '@bookorbit/types';
 
 import type { RequestUser } from '../../common/types/request-user';
@@ -29,16 +30,21 @@ import { AI_JOBS_STEP_ORDER } from '../ai-jobs/ai-jobs.constants';
 import { stepGates } from '../ai-jobs/ai-step-plan';
 import { BookService } from '../book/book.service';
 import { storyGuidePipelineName } from './pipeline/create-pipeline';
+import { nonFictionPipelineName } from './pipeline/nonfiction/create-nonfiction-pipeline';
 import { STORY_GUIDE_PIPELINE, type StoryGuidePipeline } from './pipeline/story-guide-pipeline';
 import type { StoryGuideSubject } from './pipeline/story-guide-subject';
+import { isVariantPipeline } from './pipeline/variant-pipeline';
 import type { StoryGuidePlanStep } from './story-guide-estimate';
 import { StoryGuideEstimator } from './story-guide-estimator.service';
+import { nonFictionChangedSteps, variantOfRef } from './story-guide-variant';
 import { StoryGuidesRepository } from './story-guides.repository';
 import { StoryTextService, storyTextRefusal } from './story-text.service';
 import { isStoryTextFormat } from './story-text.types';
 import { STORY_TEXT_EXTRACTION_VERSION } from './text/extraction-version';
 
 const DEFINITION = AI_FEATURE_DEFINITIONS[STORY_GUIDE_FEATURE];
+/** What a job row and an artifact row hold. */
+const PIPELINE_NAME_MAX = 40;
 
 export { storyGuidePipelineName };
 
@@ -65,7 +71,10 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
   readonly formats = [...STORY_GUIDE_FORMATS];
   readonly permission = Permission.LibraryGenerateStoryGuide;
   readonly steps: AiStep<StoryGuideSubject>[];
+  /** The story pipeline's name, which every guide without a variant has. */
   readonly pipeline: string;
+  /** Null when the pipeline it was given builds stories only. */
+  private readonly nonFiction: { name: string; parts: StoryGuidePipeline } | null;
   /** Each step with the steps the runner finishes before it, for timing steps that run side by side. */
   readonly plan: StoryGuidePlanStep[];
 
@@ -79,6 +88,11 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
   ) {
     this.steps = parts.steps;
     this.pipeline = storyGuidePipelineName(parts.steps, parts.assembleVersion);
+    const own = isVariantPipeline(parts) ? parts.of('nonfiction') : null;
+    this.nonFiction = own ? { name: nonFictionPipelineName(own.steps, own.assembleVersion), parts: own } : null;
+    for (const name of [this.pipeline, ...(this.nonFiction ? [this.nonFiction.name] : [])]) {
+      if (name.length > PIPELINE_NAME_MAX) throw new Error(`The story guide pipeline name ${name} is longer than ${PIPELINE_NAME_MAX} characters`);
+    }
     const gates = stepGates(parts.steps, AI_JOBS_STEP_ORDER);
     this.plan = parts.steps.map((step) => ({ id: step.id, after: gates.get(step.id) ?? [] }));
   }
@@ -90,7 +104,23 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
     const text = await this.texts.current(file);
     if (!text?.textKey) throw new AiJobFailure('unreadable', "The book file's text could not be read");
     const [book, authors] = await Promise.all([this.repository.findBook(bookId), this.repository.authorNames(bookId)]);
-    return { key: text.textKey, bookId, file, text, title: book?.title ?? '', authors };
+    const subject: StoryGuideSubject = { key: text.textKey, bookId, file, text, title: book?.title ?? '', authors };
+    if (this.nonFiction && variantOfRef(ref) === 'nonfiction') subject.variant = 'nonfiction';
+    return subject;
+  }
+
+  pipelineFor(subject: StoryGuideSubject): string {
+    return this.pipelineOfVariant(subject.variant ?? 'fiction');
+  }
+
+  /** The name guides of a variant are built under now. */
+  pipelineOfVariant(variant: StoryGuideVariant): string {
+    return variant === 'nonfiction' && this.nonFiction ? this.nonFiction.name : this.pipeline;
+  }
+
+  /** Whether a non-fiction guide can be built here. */
+  get buildsNonFiction(): boolean {
+    return this.nonFiction !== null;
   }
 
   async check(subject: StoryGuideSubject): Promise<AiRefusal | null> {
@@ -103,14 +133,18 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
   }
 
   estimate(subject: StoryGuideSubject, reuse: AiEstimateReuse): Promise<AiJobEstimate> {
-    return this.estimator.estimate(subject.text, this.stepsToRun(reuse), reuse.models, this.plan);
+    return this.estimator.estimate(subject.text, this.stepsToRun(reuse, subject.variant), reuse.models, this.plan);
   }
 
   /** What a build runs: everything, except an update, which runs the steps whose version or model changed. */
-  stepsToRun(reuse: Pick<AiEstimateReuse, 'kind' | 'models' | 'artifact'>): string[] {
+  stepsToRun(reuse: Pick<AiEstimateReuse, 'kind' | 'models' | 'artifact'>, variant: StoryGuideVariant = 'fiction'): string[] {
     const all = this.steps.map((step) => step.id);
     if (reuse.kind !== 'update' || !reuse.artifact) return all;
-    const changed = new Set(changedSteps(this.steps, reuse.artifact.pipeline, this.pipeline));
+    const changed = new Set(
+      variant === 'nonfiction' && this.nonFiction
+        ? nonFictionChangedSteps(this.nonFiction.parts.steps, reuse.artifact.pipeline, this.nonFiction.name)
+        : changedSteps(this.steps, reuse.artifact.pipeline, this.pipeline),
+    );
     for (const step of this.steps) {
       const built = step.slot ? reuse.artifact.models?.[step.slot] : null;
       const now = step.slot ? reuse.models[step.slot] : null;

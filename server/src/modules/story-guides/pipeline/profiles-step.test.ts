@@ -6,9 +6,11 @@ import {
   PROFILES_SCHEMA,
   PROFILES_SYSTEM,
   PROFILES_REWRITE_SYSTEM,
+  STORY_PROFILES_WORDING,
   profileProblem,
   profilesAiStep,
   profilesRequest,
+  profilesRewriteRequest,
   profilesRows,
   profilesState,
   readProfilesAnswer,
@@ -357,5 +359,44 @@ describe('French canonical profile response keys', () => {
     const later = { lexicon: storyLexicon(language), visible: [], later: [] };
     const ctx = fakeStepContext({}, () => replyWith({ name: 'Élodie', profile: 'Elle veille au port.' }));
     expect((await writeProfiles(ctx, through, '', [row], later)).profiles).toEqual([]);
+  });
+});
+
+describe('the optional kinds and wording', () => {
+  const { text, merge, review, rows } = cabman();
+  const through = { chapter: 2, part: null };
+  const chapter = 'Jefferson Hope sat in the cell.';
+
+  it('lists only characters unless other kinds are asked for', () => {
+    expect(rows(1).map((item) => item.name)).toEqual(['Holmes', 'Jefferson Hope']);
+    expect(profilesRows(1, text, merge, review, new Map(), new Set(['character']))).toEqual(rows(1));
+    const all = profilesRows(1, text, merge, review, new Map(), new Set(['character', 'place']));
+    expect(all.map((item) => item.name)).toEqual(['Holmes', 'Jefferson Hope', 'Baker Street']);
+  });
+
+  it('writes the same requests and result with the story wording as with none given', async () => {
+    const answers = [reply({ 'Jefferson Hope': 'A prisoner who is really Jeff.' }), reply({ 'Jefferson Hope': 'A prisoner.' })];
+    const later = laterNames(1, text, merge);
+    const plain = fakeStepContext({}, (_, index) => answers[index]);
+    const worded = fakeStepContext({}, (_, index) => answers[index]);
+    const result = await writeProfiles(plain, through, chapter, rows(1), later);
+    expect(await writeProfiles(worded, through, chapter, rows(1), later, STORY_PROFILES_WORDING)).toEqual(result);
+    expect(worded.requests).toEqual(plain.requests);
+    expect(plain.requests[0]).toEqual(profilesRequest(chapter, rows(1)));
+    expect(STORY_PROFILES_WORDING).toEqual({ request: profilesRequest, rewriteRequest: profilesRewriteRequest, problem: profileProblem });
+  });
+
+  it('asks, checks and rewrites through another wording when one is given', async () => {
+    const wording = {
+      request: (...args: Parameters<typeof profilesRequest>) => ({ ...profilesRequest(...args), system: 'other system' }),
+      rewriteRequest: (...args: Parameters<typeof profilesRewriteRequest>) => ({ ...profilesRewriteRequest(...args), system: 'other rewrite' }),
+      problem: (profile: string) => (profile.includes('cell') ? { reason: 'too-long' as const, detail: 'names a cell' } : null),
+    };
+    const answers = [reply({ 'Jefferson Hope': 'A prisoner in a cell, really Jeff.' }), reply({ 'Jefferson Hope': 'A prisoner, really Jeff.' })];
+    const ctx = fakeStepContext({}, (_, index) => answers[index]);
+    const result = await writeProfiles(ctx, through, chapter, rows(1), laterNames(1, text, merge), wording);
+    expect(ctx.requests.map((request) => request.system)).toEqual(['other system', 'other rewrite']);
+    expect(ctx.requests[1].user).toContain('(names a cell)');
+    expect(result.profiles.map((item) => item.text)).toEqual(['A prisoner, really Jeff.']);
   });
 });

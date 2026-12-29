@@ -8,6 +8,7 @@ import {
   STORY_GUIDE_LIST_MAX_LIMIT,
   STORY_GUIDE_LIST_MAX_QUERY,
   STORY_GUIDE_LIST_SORTS,
+  STORY_GUIDE_VARIANTS,
   type AiSlotEffort,
   type StoryGuideListDirection,
   type StoryGuideListSort,
@@ -19,6 +20,7 @@ import {
   type StoryGuideFixesChoice,
   type StoryGuideMatchRequest,
   type StoryGuideSpeedResetRequest,
+  type StoryGuideVariant,
 } from '@bookorbit/types';
 
 const MAX_ID = 2_147_483_647;
@@ -59,6 +61,11 @@ export class StoryGuideFileDto implements StoryGuideFileRequest {
 export class StoryGuideBuildDto extends StoryGuideFileDto implements StoryGuideBuildRequest {
   @IsIn(AI_JOB_KINDS)
   kind!: StoryGuideBuildKind;
+
+  /** Left out, the guide keeps its variant, and a first build is a story. */
+  @IsOptional()
+  @IsIn(STORY_GUIDE_VARIANTS)
+  variant?: StoryGuideVariant;
 }
 
 /** The answer to a guide the status offers. */

@@ -1,6 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import type { BookChangesService } from '../../common/book-changes/book-changes.service';
-import { Permission, type AiDailyHours } from '@bookorbit/types';
+import { Permission, STORY_GUIDE_NONFICTION_PIPELINE_PREFIX, type AiDailyHours, type StoryGuideVariant } from '@bookorbit/types';
 
 import type { RequestUser } from '../../common/types/request-user';
 import type { BookFileTextRow } from '../../db/schema';
@@ -69,7 +69,20 @@ const steps = [
   { id: 'lines', version: 1, slot: 'fast', dependsOn: ['review'] },
 ];
 
-function setup(options: { text?: BookFileTextRow | null; enabled?: boolean; artifact?: Record<string, unknown> | null; rates?: AiStepRates } = {}) {
+const NON_FICTION_PIPELINE = `${STORY_GUIDE_NONFICTION_PIPELINE_PREFIX}x1te1na1re1li1as1`;
+
+function setup(
+  options: {
+    text?: BookFileTextRow | null;
+    enabled?: boolean;
+    artifact?: Record<string, unknown> | null;
+    rates?: AiStepRates;
+    /** Left out, the feature builds stories only, as it did before variants. */
+    nonFiction?: boolean;
+    genres?: string[];
+    tags?: string[];
+  } = {},
+) {
   const text = options.text === undefined ? textRow() : options.text;
   const texts = {
     cached: vi.fn().mockResolvedValue(text),
@@ -97,6 +110,7 @@ function setup(options: { text?: BookFileTextRow | null; enabled?: boolean; arti
       { id: 11, bookId: 3, format: 'epub', role: 'content', sizeBytes: 5, mediaOverlayAvailable: false },
     ]),
     titles: vi.fn((ids: number[]) => Promise.resolve(new Map(ids.map((id) => [id, `Book ${id}`])))),
+    variantEvidence: vi.fn().mockResolvedValue({ genres: options.genres ?? [], tags: options.tags ?? [] }),
   };
   const copies = {
     notice: vi.fn(),
@@ -126,6 +140,8 @@ function setup(options: { text?: BookFileTextRow | null; enabled?: boolean; arti
     pipeline: storyGuidePipelineName(steps, 1),
     steps,
     stepsToRun: vi.fn().mockReturnValue(steps.map((step) => step.id)),
+    buildsNonFiction: options.nonFiction ?? false,
+    pipelineOfVariant: (variant: StoryGuideVariant) => (variant === 'nonfiction' && options.nonFiction ? NON_FICTION_PIPELINE : feature.pipeline),
   };
   const fixes = {
     state: vi.fn().mockResolvedValue({ revision: 0, live: 0 }),
@@ -154,7 +170,7 @@ function setup(options: { text?: BookFileTextRow | null; enabled?: boolean; arti
     copies as unknown as StoryGuideCopiesService,
     copiesRepository as unknown as StoryGuideCopiesRepository,
   );
-  return { service, texts, jobs, books, settings, fixes, connections, bookChanges, copies, copiesRepository };
+  return { service, texts, jobs, books, settings, fixes, connections, bookChanges, copies, copiesRepository, repository, feature };
 }
 
 describe('StoryGuidesService.status', () => {
@@ -845,5 +861,178 @@ describe('StoryGuidesService with an API key', () => {
   it('still serves the same operations to a session', async () => {
     const { service } = setup();
     await expect(service.status(3, undefined, user())).resolves.toBeDefined();
+  });
+});
+
+describe('StoryGuidesService and the non-fiction variant', () => {
+  const builder = () => user({ permissions: [Permission.LibraryGenerateStoryGuide] });
+  const PHILOSOPHY = ['Philosophy / Political'];
+  const guide = (pipeline: string) => ({
+    builtAt: new Date('2026-11-01T10:00:00Z'),
+    models: { fast: { connectionId: 1, model: 'm' }, careful: { connectionId: 1, model: 'c' } },
+    coverage: 1,
+    format: 1,
+    pipeline,
+    generation: 1,
+    sha256: 'e'.repeat(64),
+    copyOf: null,
+    origin: null,
+  });
+
+  function building(options: Parameters<typeof setup>[0] = {}) {
+    const all = setup(options);
+    all.texts.current.mockResolvedValue(textRow());
+    all.jobs.request.mockResolvedValue({ kind: 'created' });
+    return all;
+  }
+
+  const refOf = (jobs: ReturnType<typeof setup>['jobs']) =>
+    (jobs.request.mock.calls.at(-1)![0] as { subjectRef: Record<string, unknown> }).subjectRef;
+
+  it('gives a story the status it always had, to the byte, and never reads its genres where no non-fiction guide can be built', async () => {
+    const plain = setup();
+    const before = await plain.service.status(3, undefined, builder());
+    expect(plain.repository.variantEvidence).not.toHaveBeenCalled();
+
+    const withVariants = setup({ nonFiction: true, genres: ['Fiction'] });
+    const after = await withVariants.service.status(3, undefined, builder());
+    expect(JSON.stringify(after.status)).toBe(JSON.stringify(before.status));
+    expect(after.etag).toBe(before.etag);
+    expect(after.status).not.toHaveProperty('variant');
+
+    const built = setup({ nonFiction: true, artifact: guide(withVariants.feature.pipeline) });
+    const builtBefore = setup({ artifact: guide(plain.feature.pipeline) });
+    const one = await built.service.status(3, undefined, builder());
+    expect(one.etag).toBe((await builtBefore.service.status(3, undefined, builder())).etag);
+    expect(one.status.guide).toMatchObject({ outdated: false });
+    expect(one.status.guide).not.toHaveProperty('variant');
+    expect(built.repository.variantEvidence).not.toHaveBeenCalled();
+  });
+
+  it('stores a story reference with no variant in it, asked for or not', async () => {
+    const { service, jobs } = building({ nonFiction: true, genres: ['Fiction'] });
+    await service.build(3, undefined, 'build', builder());
+    expect(refOf(jobs)).toEqual({ bookId: 3, fileId: 11 });
+    expect(Object.keys(refOf(jobs))).toEqual(['bookId', 'fileId']);
+    await service.build(3, undefined, 'build', builder(), 'fiction');
+    expect(Object.keys(refOf(jobs))).toEqual(['bookId', 'fileId']);
+  });
+
+  it('builds non-fiction when asked, without reading the genres, and a story when asked on a non-fiction book', async () => {
+    const { service, jobs, repository } = building({ nonFiction: true, genres: PHILOSOPHY });
+    await service.build(3, undefined, 'build', builder(), 'nonfiction');
+    expect(refOf(jobs)).toEqual({ bookId: 3, fileId: 11, variant: 'nonfiction' });
+    await service.build(3, undefined, 'build', builder(), 'fiction');
+    expect(refOf(jobs)).toEqual({ bookId: 3, fileId: 11 });
+    // Once per build, for the status it answers with; the choice itself read nothing.
+    expect(repository.variantEvidence).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['build', 'rebuild'] as const)('makes a %s that names no variant a story, whatever the genres and tags suggest', async (kind) => {
+    const { service, jobs } = building({ nonFiction: true, genres: PHILOSOPHY });
+    const result = await service.build(3, undefined, kind, builder());
+    expect(refOf(jobs)).toEqual({ bookId: 3, fileId: 11 });
+    expect(result.status.variant).toEqual({ suggested: 'nonfiction' });
+  });
+
+  it("keeps the guide's variant on an update whatever is asked, and on a rebuild that names none", async () => {
+    const nonFiction = building({ nonFiction: true, genres: ['Fiction'], artifact: guide(NON_FICTION_PIPELINE) });
+    await nonFiction.service.build(3, undefined, 'update', builder(), 'fiction');
+    expect(refOf(nonFiction.jobs)).toEqual({ bookId: 3, fileId: 11, variant: 'nonfiction' });
+    await nonFiction.service.build(3, undefined, 'rebuild', builder());
+    expect(refOf(nonFiction.jobs)).toEqual({ bookId: 3, fileId: 11, variant: 'nonfiction' });
+    await nonFiction.service.build(3, undefined, 'rebuild', builder(), 'fiction');
+    expect(refOf(nonFiction.jobs)).toEqual({ bookId: 3, fileId: 11 });
+
+    const story = building({ nonFiction: true, genres: PHILOSOPHY, artifact: guide('x1.te1') });
+    await story.service.build(3, undefined, 'update', builder(), 'nonfiction');
+    expect(refOf(story.jobs)).toEqual({ bookId: 3, fileId: 11 });
+    await story.service.build(3, undefined, 'rebuild', builder());
+    expect(refOf(story.jobs)).toEqual({ bookId: 3, fileId: 11 });
+    await story.service.build(3, undefined, 'rebuild', builder(), 'nonfiction');
+    expect(refOf(story.jobs)).toEqual({ bookId: 3, fileId: 11, variant: 'nonfiction' });
+    expect(story.repository.variantEvidence).not.toHaveBeenCalled();
+    expect(nonFiction.repository.variantEvidence).not.toHaveBeenCalled();
+  });
+
+  it('builds a story whatever is asked where no non-fiction guide can be built', async () => {
+    const { service, jobs, repository } = building({ genres: PHILOSOPHY });
+    await service.build(3, undefined, 'build', builder(), 'nonfiction');
+    expect(refOf(jobs)).toEqual({ bookId: 3, fileId: 11 });
+    await service.build(3, undefined, 'build', builder());
+    expect(refOf(jobs)).toEqual({ bookId: 3, fileId: 11 });
+    expect(repository.variantEvidence).not.toHaveBeenCalled();
+  });
+
+  it('suggests to a manager what to build first, and a reader nothing', async () => {
+    const { service, feature } = setup({ nonFiction: true, genres: PHILOSOPHY });
+    const { status } = await service.status(3, undefined, builder());
+    expect(status.variant).toEqual({ suggested: 'nonfiction' });
+    expect(feature.stepsToRun).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'build' }), 'nonfiction');
+
+    const reader = setup({ nonFiction: true, genres: PHILOSOPHY });
+    expect((await reader.service.status(3, undefined, user())).status).not.toHaveProperty('variant');
+    expect(reader.repository.variantEvidence).not.toHaveBeenCalled();
+  });
+
+  it('marks a non-fiction guide, judges it outdated by its own pipeline, and suggests nothing beside it', async () => {
+    const current = setup({ nonFiction: true, genres: PHILOSOPHY, artifact: guide(NON_FICTION_PIPELINE) });
+    const { status } = await current.service.status(3, undefined, builder());
+    expect(status.guide).toMatchObject({ variant: 'nonfiction', outdated: false });
+    expect(status).not.toHaveProperty('variant');
+    expect(current.repository.variantEvidence).not.toHaveBeenCalled();
+    expect((await current.service.status(3, undefined, user())).status.guide).toMatchObject({ variant: 'nonfiction' });
+
+    const older = setup({ nonFiction: true, artifact: guide(`${STORY_GUIDE_NONFICTION_PIPELINE_PREFIX}x1te1na0re1li1as1`) });
+    const old = (await older.service.status(3, undefined, builder())).status;
+    expect(old.guide).toMatchObject({ variant: 'nonfiction', outdated: true });
+    expect(old.updateEstimate).toBeDefined();
+    expect(older.feature.stepsToRun).toHaveBeenCalledWith(expect.objectContaining({ kind: 'update' }), 'nonfiction');
+    expect(older.feature.stepsToRun).toHaveBeenCalledWith(expect.objectContaining({ kind: 'build' }), 'nonfiction');
+
+    const story = setup({ nonFiction: true, artifact: guide('x0.old') });
+    expect((await story.service.status(3, undefined, builder())).status.guide).toMatchObject({ outdated: true });
+    expect(story.feature.stepsToRun).toHaveBeenCalledWith(expect.objectContaining({ kind: 'update' }), 'fiction');
+  });
+
+  it('marks a job that builds non-fiction, and times it by its own steps', async () => {
+    const { service, jobs, feature } = setup({ nonFiction: true });
+    const row = { kind: 'build', status: 'running', phase: 'names', done: 1, total: 4, costMicros: null, models: {} };
+    jobs.status.mockResolvedValue({ job: { ...row, subjectRef: { bookId: 3, fileId: 11, variant: 'nonfiction' } }, ahead: null, artifact: null });
+    const { status } = await service.status(3, undefined, builder());
+    expect(status.job).toMatchObject({ variant: 'nonfiction', state: 'running' });
+    expect(feature.stepsToRun).toHaveBeenCalledWith(expect.objectContaining({ kind: 'build' }), 'nonfiction');
+    expect((await service.status(3, undefined, user())).status.job).toEqual({
+      kind: 'build',
+      state: 'running',
+      phase: 'names',
+      variant: 'nonfiction',
+    });
+
+    jobs.status.mockResolvedValue({ job: { ...row, subjectRef: { bookId: 3, fileId: 11 } }, ahead: null, artifact: null });
+    expect((await service.status(3, undefined, user())).status.job).toEqual({ kind: 'build', state: 'running', phase: 'names' });
+  });
+
+  it('suggests a variant beside a failed story build, and nothing beside one still on its way', async () => {
+    const { service, jobs, repository } = setup({ nonFiction: true, genres: PHILOSOPHY });
+    const row = { kind: 'build', phase: 'names', done: 1, total: 4, costMicros: null, models: {}, subjectRef: { bookId: 3, fileId: 11 } };
+    jobs.status.mockResolvedValue({ job: { ...row, status: 'running' }, ahead: null, artifact: null });
+    expect((await service.status(3, undefined, builder())).status).not.toHaveProperty('variant');
+    expect(repository.variantEvidence).not.toHaveBeenCalled();
+
+    jobs.status.mockResolvedValue({ job: { ...row, status: 'failed', reason: 'provider-down' }, ahead: null, artifact: null });
+    const { status } = await service.status(3, undefined, builder());
+    expect(status.job).toMatchObject({ state: 'failed' });
+    expect(status.variant).toEqual({ suggested: 'nonfiction' });
+  });
+
+  it('queues every batch item as a story, without reading the genres and tags', async () => {
+    const all = building({ nonFiction: true, genres: PHILOSOPHY });
+    Object.assign(all.jobs, { hasRequestedBuild: vi.fn().mockResolvedValue(false), isUnfinished: vi.fn().mockResolvedValue(false) });
+    expect(await all.service.queueBatchItem(3, 'job-1', builder())).toBeNull();
+    expect(all.jobs.request).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'build', firstBuildId: 'job-1', subjectRef: { bookId: 3, fileId: 11 } }),
+    );
+    expect(all.repository.variantEvidence).not.toHaveBeenCalled();
   });
 });

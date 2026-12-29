@@ -1,0 +1,481 @@
+import { createHash } from 'crypto';
+
+import { LINES_SCHEMA, LINES_SYSTEM, laterNames, lineProblem, linesRows, namedLater } from '../lines-step';
+import { fakeStepContext } from '../step-context.testing';
+import { ENGLISH_STORY_LEXICON, SPANISH_STORY_LEXICON } from '../story-lexicon';
+import { ESSAY_NAMES, essayCast } from './nonfiction-book.testing';
+import {
+  NON_FICTION_LINES_BATCH,
+  NON_FICTION_LINES_SYSTEM,
+  NON_FICTION_LINE_MAX_WORDS,
+  NON_FICTION_LINE_WORDS,
+  cleanNonFictionLine,
+  givesDefinition,
+  nonFictionLaterNames,
+  nonFictionLineProblem,
+  nonFictionLinesAiStep,
+  nonFictionLinesRequest,
+  nonFictionLinesRows,
+  salvageNonFictionLine,
+  trimNonFictionLine,
+  unquotedLine,
+  vagueLineWords,
+  writeNonFictionLines,
+  type NonFictionLinesResult,
+} from './nonfiction-lines-step';
+
+const reply = (lines: Record<string, string>) => JSON.stringify({ lines: Object.entries(lines).map(([name, line]) => ({ name, line })) });
+const through = { chapter: 1, part: null };
+
+describe('non-fiction lines prompt', () => {
+  it('is the pinned prompt: a change to it bumps the step version', () => {
+    expect(createHash('sha256').update(NON_FICTION_LINES_SYSTEM).digest('hex').slice(0, 16)).toBe('7e552b1a09385725');
+  });
+
+  it('is not the story prompt, and asks for a definition of a term and for why anything else matters', () => {
+    expect(NON_FICTION_LINES_SYSTEM).not.toBe(LINES_SYSTEM);
+    expect(NON_FICTION_LINES_SYSTEM).toContain(`at most ${NON_FICTION_LINE_WORDS} words`);
+    expect(NON_FICTION_LINES_SYSTEM).toContain("it is the book's own definition so far");
+    expect(NON_FICTION_LINES_SYSTEM).toContain("why it matters to the book's argument");
+    expect(NON_FICTION_LINES_SYSTEM).not.toContain('novel');
+  });
+
+  it('asks for the definition of a defined entry as a sentence, and for no note marker or bare quotation in a line', () => {
+    expect(NON_FICTION_LINES_SYSTEM).toContain('When an entry has a "defined:" note, its line states that definition as one plain sentence');
+    expect(NON_FICTION_LINES_SYSTEM).toContain('never write them in a line, and never answer with a quotation alone');
+  });
+
+  it('sends each entry with what it is, its line and its notes, under the story lines schema', () => {
+    const cast = essayCast();
+    const rows = nonFictionLinesRows(0, cast.text, cast.merge, cast.review, new Map([[cast.id('Stoics'), 'An ancient school.']]));
+    const request = nonFictionLinesRequest(rows);
+    expect(request).toMatchObject({ system: NON_FICTION_LINES_SYSTEM, schema: LINES_SCHEMA, maxOutputTokens: 8000, effort: 'medium' });
+    expect(request.user.split('\n')).toEqual([
+      '- habit loop | term | current: none | notes: new: cue, routine and reward in sequence; new: defined: "a cue, a routine and a reward that follow one another"',
+      '- Clara Dunmore | person | current: none | notes: new: first described the habit loop',
+      '- The Quiet Engine | work | current: none | notes: new: essay by Dunmore',
+      '- Harrow College | organisation | current: none | notes: new: where Dunmore studied',
+      '- Peter Vance | person | current: none | notes: new: teacher of Dunmore',
+      '- willpower | concept | current: none | notes: new: acting against a present wish; new: defined: "the capacity to act against a present wish"',
+      '- Stoics | school | current: An ancient school. | notes: new: taught the doctrine of willpower',
+    ]);
+  });
+
+  it('tells the model which language to write in for a book that is not in English', () => {
+    expect(nonFictionLinesRequest([], SPANISH_STORY_LEXICON).system).toContain('Write every line in Spanish.');
+    expect(nonFictionLinesRequest([], ENGLISH_STORY_LEXICON).system).toBe(NON_FICTION_LINES_SYSTEM);
+  });
+});
+
+describe('nonFictionLinesRows', () => {
+  it('lists entries of every kind where the story step lists only characters', () => {
+    const cast = essayCast();
+    const story = linesRows(1, cast.text, cast.merge, cast.review, new Map());
+    const rows = nonFictionLinesRows(1, cast.text, cast.merge, cast.review, new Map());
+    expect(story.map((row) => row.name)).toEqual(['Clara Dunmore', 'Peter Vance']);
+    expect(rows.map((row) => [row.name, row.subkind])).toEqual([
+      ['habit loop', 'term'],
+      ['Clara Dunmore', 'person'],
+      ['Peter Vance', 'person'],
+      ['keystone habit', 'term'],
+      ['Reform Society', 'organisation'],
+      ['Leeds', 'place'],
+    ]);
+  });
+
+  it('gives an earlier definition as a note and marks only the ones of the unit as new', () => {
+    const cast = essayCast({ c1p1: ESSAY_NAMES.c1p1, c2p1: [{ name: 'habit loop', subkind: 'term', what: 'the wider notion' }] });
+    cast.merge.definitions[cast.id('habit loop')].push(cast.span('c2p1', 'A keystone habit is an example of a habit loop'));
+    const [row] = nonFictionLinesRows(1, cast.text, cast.merge, cast.review, new Map());
+    expect(row.notes).toEqual([
+      'cue, routine and reward in sequence',
+      'new: the wider notion',
+      'defined: "a cue, a routine and a reward that follow one another"',
+      'new: defined: "A keystone habit is an example of a habit loop"',
+    ]);
+    const first = nonFictionLinesRows(0, cast.text, cast.merge, cast.review, new Map())[0];
+    expect(first.notes.join(' ')).not.toContain('keystone');
+  });
+
+  it('adds the glossary wording as a hint for an entry the text itself produced, and makes no entry of a glossary term', () => {
+    const cast = essayCast();
+    const text = {
+      ...cast.text,
+      glossary: [
+        { term: 'Habit loop', definition: 'A cycle of cue, routine and reward.', s: 9 },
+        { term: 'Akrasia', definition: 'Weakness of will.', s: 9 },
+      ],
+    };
+    const rows = nonFictionLinesRows(0, text, cast.merge, cast.review, new Map());
+    expect(rows.find((row) => row.name === 'habit loop')!.notes.at(-1)).toBe('glossary: A cycle of cue, routine and reward.');
+    expect(rows.some((row) => row.name === 'Akrasia')).toBe(false);
+    expect(rows.filter((row) => row.notes.some((note) => note.startsWith('glossary:')))).toHaveLength(1);
+  });
+
+  it("gives each row the book's definitions of its entry read so far", () => {
+    const cast = essayCast();
+    const first = nonFictionLinesRows(0, cast.text, cast.merge, cast.review, new Map());
+    expect(first.find((row) => row.name === 'habit loop')!.definitions).toEqual(['a cue, a routine and a reward that follow one another']);
+    expect(first.find((row) => row.name === 'Stoics')!.definitions).toEqual([]);
+  });
+
+  it('falls back to the plainest subkind of the kind when the merge gave none', () => {
+    const cast = essayCast();
+    const rows = nonFictionLinesRows(0, cast.text, { entities: cast.merge.entities, placement: cast.merge.placement }, cast.review, new Map());
+    expect(rows.map((row) => row.subkind)).toEqual(['concept', 'person', 'work', 'organisation', 'person', 'concept', 'organisation']);
+  });
+});
+
+describe('nonFictionLaterNames and nonFictionLineProblem', () => {
+  const cast = essayCast();
+  const later = nonFictionLaterNames(0, cast.text, cast.merge);
+
+  it('fails a line that names a term or a body first met in a later chapter, in any case', () => {
+    expect(nonFictionLineProblem('A habit that a keystone habit can change.', later)).toMatchObject({ reason: 'names-later-entity' });
+    expect(nonFictionLineProblem('The base of every Keystone Habit.', later)).toMatchObject({ reason: 'names-later-entity' });
+    expect(nonFictionLineProblem('Founder of the Reform Society in Leeds.', later)).toMatchObject({ reason: 'names-later-entity' });
+    expect(namedLater('The base of every Keystone Habit.', laterNames(0, cast.text, cast.merge))).toEqual([]);
+  });
+
+  it('passes a later name that the text read so far already holds', () => {
+    const early = essayCast({
+      c1p1: [{ name: 'habit loop', subkind: 'term' }],
+      c2p1: [
+        { name: 'Willpower', subkind: 'concept' },
+        { name: 'Stoics', subkind: 'school' },
+        { name: 'Leeds', subkind: 'place' },
+      ],
+    });
+    const names = nonFictionLaterNames(0, early.text, early.merge);
+    expect(names.later.map((name) => name.text)).toEqual(['Leeds']);
+    expect(nonFictionLineProblem('What the Stoics taught: willpower without effort.', names)).toBeNull();
+    expect(nonFictionLineProblem('A town like Leeds.', names)).toMatchObject({ reason: 'names-later-entity' });
+  });
+
+  it('asks for sixteen words and fails only a line over the slack, telling the model its length', () => {
+    const words = (count: number) => Array.from({ length: count }, (_, index) => `word${index}`).join(' ');
+    expect(nonFictionLineProblem(words(NON_FICTION_LINE_WORDS + 1), later)).toBeNull();
+    expect(nonFictionLineProblem(words(NON_FICTION_LINE_MAX_WORDS), later)).toBeNull();
+    expect(nonFictionLineProblem(words(NON_FICTION_LINE_MAX_WORDS + 1), later)).toEqual({
+      reason: 'too-long',
+      detail: 'is 23 words: cut it to at most 16 words',
+    });
+  });
+
+  it('fails a bare quotation, a line that only repeats the name, and one that breaks off', () => {
+    expect(nonFictionLineProblem('"a cue, a routine and a reward"', later)).toMatchObject({ reason: 'malformed' });
+    expect(nonFictionLineProblem('\u201Ca cue and a reward\u201D.', later)).toMatchObject({ reason: 'malformed' });
+    expect(nonFictionLineProblem('What Dunmore called "the loop" in her essay.', later)).toBeNull();
+    expect(nonFictionLineProblem('Habit loop.', later, { row: { name: 'habit loop' } })).toMatchObject({ reason: 'malformed' });
+    expect(nonFictionLineProblem('Habit loop.', later)).toBeNull();
+    expect(nonFictionLineProblem('A cue, a routine and', later)).toBeNull();
+    expect(nonFictionLineProblem('A cue, a routine,', later)).toMatchObject({ reason: 'malformed', detail: 'breaks off: write one complete line' });
+  });
+
+  it('fails a line with a word that points at nothing, in English only', () => {
+    const vague = vagueLineWords('en');
+    expect(vagueLineWords(null)).toBe(vague);
+    expect(vagueLineWords('de')).toBeNull();
+    expect(nonFictionLineProblem('A law already touched upon.', later, { vague })).toMatchObject({
+      reason: 'vague',
+      detail: 'says "already", which tells a reader nothing: say what the notes state instead, or leave it out',
+    });
+    expect(nonFictionLineProblem('A region where a specific sentiment rules.', later, { vague })).toMatchObject({ reason: 'vague' });
+    expect(nonFictionLineProblem('A region where a certain sentiment rules.', later, { vague })).toMatchObject({ reason: 'vague' });
+    expect(nonFictionLineProblem('A law with certain immunities.', later, { vague })).toBeNull();
+    expect(nonFictionLineProblem('A law already touched upon.', later, { vague: vagueLineWords('de') })).toBeNull();
+    expect(nonFictionLineProblem('A law already touched upon.', later)).toBeNull();
+  });
+
+  it('fails the line of a defined entry that holds too little of any of its definitions', () => {
+    const row = { name: 'willpower', definitions: ['the capacity to act against a present wish', 'effort'] };
+    expect(
+      nonFictionLineProblem('An essay written under encouragement.', later, { row: { ...row, definitions: [row.definitions[0]] } }),
+    ).toMatchObject({
+      reason: 'not-the-definition',
+    });
+    expect(nonFictionLineProblem('Acting against what one presently wishes.', later, { row })).toBeNull();
+    expect(nonFictionLineProblem('An essay written under encouragement.', later, { row: { name: 'willpower', definitions: [] } })).toBeNull();
+    expect(givesDefinition('An essay.', ['effort'])).toBe(true);
+    expect(givesDefinition('The capacities one has.', ['the capacity to act'])).toBe(true);
+  });
+
+  it('does not use the story checks on hedging and on the narrator', () => {
+    const line = 'A cue or a reward, as the narrator says.';
+    expect(lineProblem(line, laterNames(0, cast.text, cast.merge))).toMatchObject({ reason: 'hedged' });
+    expect(nonFictionLineProblem(line, later)).toBeNull();
+  });
+});
+
+describe('writeNonFictionLines', () => {
+  const cast = essayCast();
+  const rows = nonFictionLinesRows(0, cast.text, cast.merge, cast.review, new Map());
+  const only = (...names: string[]) => rows.filter((row) => names.includes(row.name));
+  const later = nonFictionLaterNames(0, cast.text, cast.merge);
+
+  it('asks for a chapter dense with entries in batches, so no reply is cut short, and keeps every line', async () => {
+    const many = Array.from({ length: NON_FICTION_LINES_BATCH * 2 + 10 }, (_, index) => ({
+      entity: 1000 + index,
+      name: `Entry ${index}`,
+      current: null,
+      notes: ['new: a note'],
+    }));
+    const listed = (user: string) => user.split('\n').map((line) => line.slice(2, line.indexOf(' | ')));
+    const ctx = fakeStepContext({}, (request) => reply(Object.fromEntries(listed(request.user).map((name) => [name, `What ${name} is.`]))));
+    const result = await writeNonFictionLines(ctx, through, many, later);
+    expect(ctx.requests.map((request) => listed(request.user).length)).toEqual([NON_FICTION_LINES_BATCH, NON_FICTION_LINES_BATCH, 10]);
+    expect(result.lines.map((line) => line.entity)).toEqual(many.map((row) => row.entity));
+    expect(result.lines.at(-1)).toEqual({ entity: many.at(-1)!.entity, name: many.at(-1)!.name, text: `What ${many.at(-1)!.name} is.` });
+    expect(result).toMatchObject({ through, dropped: [], rewritten: 0 });
+  });
+
+  it('keeps a good line under its entity, a term included', async () => {
+    const ctx = fakeStepContext({}, () =>
+      reply({
+        'habit loop': 'A cue, a routine and a reward in sequence.',
+        willpower: 'The capacity to act against what one wishes now.',
+        Stoics: 'School that taught the doctrine of willpower.',
+      }),
+    );
+    const result = await writeNonFictionLines(ctx, through, only('habit loop', 'willpower', 'Stoics'), later);
+    expect(result.lines).toEqual([
+      { entity: cast.id('habit loop'), name: 'habit loop', text: 'A cue, a routine and a reward in sequence.' },
+      { entity: cast.id('willpower'), name: 'willpower', text: 'The capacity to act against what one wishes now.' },
+      { entity: cast.id('Stoics'), name: 'Stoics', text: 'School that taught the doctrine of willpower.' },
+    ]);
+    expect(result.dropped).toEqual([]);
+    expect(ctx.requests).toHaveLength(1);
+    expect(ctx.requests[0].system).toBe(NON_FICTION_LINES_SYSTEM);
+  });
+
+  it('gives an over-long line and a line that names a later term one rewrite, and keeps the rewrites that pass', async () => {
+    const long = 'A sequence of a cue and a routine and a reward that follow one another again and again and again and again and again.';
+    const answers = [
+      reply({ 'habit loop': long, Stoics: 'What a keystone habit is one case of.', 'Harrow College': 'none', 'Peter Vance': 'Teacher of Dunmore.' }),
+      reply({ 'habit loop': 'A cue, a routine and a reward.', Stoics: 'School that taught the doctrine of willpower.' }),
+    ];
+    const ctx = fakeStepContext({}, (_request, index) => answers[index]);
+    const result = await writeNonFictionLines(ctx, through, only('habit loop', 'Stoics', 'Peter Vance'), later);
+    expect(result.rewritten).toBe(2);
+    expect(result.lines.map((line) => [line.name, line.text])).toEqual([
+      ['Peter Vance', 'Teacher of Dunmore.'],
+      ['habit loop', 'A cue, a routine and a reward.'],
+      ['Stoics', 'School that taught the doctrine of willpower.'],
+    ]);
+    expect(result.dropped).toEqual([]);
+    expect(ctx.requests).toHaveLength(2);
+    expect(ctx.requests[1].system).toBe(NON_FICTION_LINES_SYSTEM);
+    expect(ctx.requests[1].user).toContain('These lines broke a rule.');
+    expect(ctx.requests[1].user).toContain(`- habit loop: "${long}" (is 24 words: cut it to at most 16 words)`);
+    expect(ctx.requests[1].user).toContain('(names keystone habit, which the notes have not introduced yet)');
+    expect(ctx.requests[1].user).not.toContain('Peter Vance |');
+  });
+
+  it('keeps the clauses that pass of a line still too long or still naming a later term, and records the whole line as dropped', async () => {
+    const long = 'Teacher of Dunmore; rejected the doctrine of willpower: a man who taught at the college for many long years and then left it.';
+    const leak = 'School that taught the doctrine of willpower; unlike any keystone habit.';
+    const ctx = fakeStepContext({}, () => reply({ 'Peter Vance': long, Stoics: leak }));
+    const result = await writeNonFictionLines(ctx, through, only('Peter Vance', 'Stoics'), later);
+    expect(result.rewritten).toBe(2);
+    expect(result.lines.map((line) => [line.name, line.text])).toEqual([
+      ['Peter Vance', 'Teacher of Dunmore; rejected the doctrine of willpower.'],
+      ['Stoics', 'School that taught the doctrine of willpower.'],
+    ]);
+    expect(result.dropped).toEqual([
+      { entity: cast.id('Peter Vance'), name: 'Peter Vance', text: long, reason: 'too-long' },
+      { entity: cast.id('Stoics'), name: 'Stoics', text: leak, reason: 'names-later-entity' },
+    ]);
+  });
+
+  it('takes the note markers out of a line before it is checked or kept', async () => {
+    expect(cleanNonFictionLine('new: defined: A cue; defined: "a routine".')).toBe('A cue; "a routine".');
+    expect(cleanNonFictionLine('  Glossary: a cue.')).toBe('a cue.');
+    expect(cleanNonFictionLine('A newly defined: term.')).toBe('A newly defined: term.');
+    const ctx = fakeStepContext({}, () => reply({ Stoics: 'new: School that taught the doctrine of willpower.' }));
+    const result = await writeNonFictionLines(ctx, through, only('Stoics'), later);
+    expect(result.lines.map((line) => line.text)).toEqual(['School that taught the doctrine of willpower.']);
+    expect(ctx.requests).toHaveLength(1);
+  });
+
+  it('asks for a bare quotation again, and keeps it without its marks when the rewrite is one too', async () => {
+    expect(unquotedLine('"a cue, a routine".')).toBe('A cue, a routine');
+    expect(unquotedLine('A cue and "a routine".')).toBeNull();
+    const quote = 'defined: "a cue, a routine and a reward that follow one another"';
+    const ctx = fakeStepContext({}, () => reply({ 'habit loop': quote }));
+    const result = await writeNonFictionLines(ctx, through, only('habit loop'), later);
+    expect(ctx.requests[1].user).toContain('(is only a quotation: say it as a plain sentence without quotation marks)');
+    expect(result.lines).toEqual([
+      { entity: cast.id('habit loop'), name: 'habit loop', text: 'A cue, a routine and a reward that follow one another' },
+    ]);
+    expect(result.dropped).toEqual([
+      { entity: cast.id('habit loop'), name: 'habit loop', text: '"a cue, a routine and a reward that follow one another"', reason: 'malformed' },
+    ]);
+  });
+
+  it("puts the book's definition in place of a line that still holds no word of it, and keeps a line that holds some", async () => {
+    const off = 'What Dunmore first described in her essay.';
+    const ctx = fakeStepContext({}, () => reply({ 'habit loop': off, willpower: 'A capacity the Stoics taught.' }));
+    const result = await writeNonFictionLines(ctx, through, only('habit loop', 'willpower'), later);
+    expect(result.rewritten).toBe(2);
+    expect(ctx.requests[1].user).toContain('(does not give the definition in its "defined:" note: state that definition as one plain sentence)');
+    expect(result.lines.map((line) => [line.name, line.text])).toEqual([
+      ['habit loop', 'A cue, a routine and a reward that follow one another'],
+      ['willpower', 'A capacity the Stoics taught.'],
+    ]);
+    expect(result.dropped).toEqual([{ entity: cast.id('habit loop'), name: 'habit loop', text: off, reason: 'not-the-definition' }]);
+  });
+
+  it('gives an entry left with no line its definition, or else its first note that passes, and leaves an entry that has a line alone', async () => {
+    const leak = { 'Harrow College': 'Opposed to every keystone habit.', willpower: 'What a keystone habit is one case of.' };
+    const ctx = fakeStepContext({}, () => reply(leak));
+    const result = await writeNonFictionLines(ctx, through, only('habit loop', 'Harrow College', 'willpower', 'Stoics'), later);
+    expect(result.lines.map((line) => [line.name, line.text])).toEqual([
+      ['habit loop', 'A cue, a routine and a reward that follow one another'],
+      ['Stoics', 'Taught the doctrine of willpower'],
+      ['Harrow College', 'Where Dunmore studied'],
+      ['willpower', 'The capacity to act against a present wish'],
+    ]);
+    expect(result.dropped.map((line) => [line.name, line.reason])).toEqual([
+      ['Harrow College', 'names-later-entity'],
+      ['willpower', 'names-later-entity'],
+    ]);
+    const kept = only('habit loop', 'Stoics').map((row) => ({ ...row, current: 'A line.' }));
+    const quiet = fakeStepContext({}, () => reply({}));
+    expect((await writeNonFictionLines(quiet, through, kept, later)).lines).toEqual([]);
+    const early = [{ entity: 9, name: 'Old Hall', current: null, notes: ['new: where the keystone habit was named', 'new: defined: "a hall"'] }];
+    expect(
+      (
+        await writeNonFictionLines(
+          fakeStepContext({}, () => reply({})),
+          through,
+          early,
+          later,
+        )
+      ).lines,
+    ).toEqual([]);
+  });
+
+  it('asks for no definition of an entry whose quote only uses its name, and gives it an ordinary note when it has no line', async () => {
+    const quote = 'All silencing of debate is an assumption of prudence';
+    const { text, merge, review, id } = essayCast(
+      {
+        c1p1: [{ name: 'prudence', subkind: 'concept', what: 'what those who silence others claim', definition: quote }],
+        c2p1: [{ name: 'prudence', subkind: 'concept' }],
+      },
+      undefined,
+      [[`${quote}.`], ['Of prudence he spoke again.']],
+    );
+    const rows = nonFictionLinesRows(0, text, merge, review, new Map());
+    const row = rows.find((item) => item.entity === id('prudence'))!;
+    expect(row.definitions).toEqual([]);
+    const blank = fakeStepContext({}, () => reply({}));
+    const written = await writeNonFictionLines(blank, through, [row], nonFictionLaterNames(0, text, merge));
+    expect(written.lines.map((line) => line.text)).toEqual(['What those who silence others claim']);
+  });
+
+  it('keeps a vague line only where the entry has no line yet, and only checks for one in a language with such words', async () => {
+    const vague = 'A school already touched upon.';
+    const stoics = rows.find((row) => row.name === 'Stoics')!;
+    const first = fakeStepContext({}, () => reply({ Stoics: vague }));
+    expect(await writeNonFictionLines(first, through, [stoics], later)).toMatchObject({ lines: [{ text: vague }], dropped: [], rewritten: 1 });
+    const again = fakeStepContext({}, () => reply({ Stoics: vague }));
+    expect(await writeNonFictionLines(again, through, [{ ...stoics, current: 'An ancient school.' }], later)).toMatchObject({
+      lines: [],
+      dropped: [{ name: 'Stoics', text: vague, reason: 'vague' }],
+    });
+    const other = fakeStepContext({}, () => reply({ Stoics: vague }));
+    expect(await writeNonFictionLines(other, through, [stoics], later, 'de')).toMatchObject({ lines: [{ text: vague }], rewritten: 0 });
+    expect(other.requests).toHaveLength(1);
+  });
+
+  it('leaves a line the model keeps unchecked, unless the unit just read defines its entry', async () => {
+    const tract = 'An essay written under encouragement.';
+    const [loop] = only('habit loop');
+    const settled = fakeStepContext({}, () => reply({ 'habit loop': tract }));
+    expect(await writeNonFictionLines(settled, through, [{ ...loop, current: tract, newlyDefined: false }], later)).toMatchObject({
+      lines: [],
+      dropped: [],
+      rewritten: 0,
+    });
+    const defined = fakeStepContext({}, () => reply({ 'habit loop': tract }));
+    const result = await writeNonFictionLines(defined, through, [{ ...loop, current: tract }], later);
+    expect(loop.newlyDefined).toBe(true);
+    expect(result.lines.map((line) => line.text)).toEqual(['A cue, a routine and a reward that follow one another']);
+    expect(result.dropped).toEqual([{ entity: loop.entity, name: 'habit loop', text: tract, reason: 'not-the-definition' }]);
+  });
+
+  it('keeps the earlier line when the rewrite cannot be read', async () => {
+    const answers = [reply({ Stoics: 'What a keystone habit is one case of.' }), 'not json'];
+    const ctx = fakeStepContext({}, (_request, index) => answers[index]);
+    const stoics = only('Stoics').map((row) => ({ ...row, current: 'An ancient school.' }));
+    const result = await writeNonFictionLines(ctx, through, stoics, later);
+    expect(result.lines).toEqual([]);
+    expect(result.dropped.map((line) => [line.name, line.reason])).toEqual([['Stoics', 'names-later-entity']]);
+  });
+});
+
+describe('trimNonFictionLine and salvageNonFictionLine', () => {
+  const cast = essayCast();
+  const later = nonFictionLaterNames(0, cast.text, cast.merge);
+  const row = { entity: 1, name: 'Stoics', current: null, notes: [] };
+
+  it('cuts at a semicolon, a colon or a dash and never at a comma, keeping the marks between the clauses it keeps', () => {
+    const tail = 'and then a great many more words that go on and on, far past any limit a line may have, to the end';
+    expect(trimNonFictionLine(`A school: taught willpower \u2014 ${tail}.`, later)).toBe('A school: taught willpower.');
+    expect(trimNonFictionLine(`A school; ${tail}; taught willpower.`, later)).toBe('A school.');
+    expect(trimNonFictionLine(`A school, ${tail}.`, later)).toBeNull();
+    expect(trimNonFictionLine('unlike any keystone habit; a school; before the keystone habit', later)).toBe('A school');
+  });
+
+  it('keeps no few words that only led into a clause it cut, and keeps a whole clause before a colon', () => {
+    const tail = 'and then a great many more words that go on and on, far past any limit a line may have, to the end';
+    expect(trimNonFictionLine(`Defined as: ${tail}.`, later)).toBeNull();
+    expect(trimNonFictionLine(`A school; it means: ${tail}.`, later)).toBe('A school.');
+    expect(trimNonFictionLine(`Defined as: the keystone habit; a school.`, later)).toBe('A school.');
+    expect(trimNonFictionLine(`A school of ancient thought: ${tail}.`, later)).toBe('A school of ancient thought.');
+  });
+
+  it('shows nothing of a line that only repeats the name or breaks off, unless the book defines the entry', () => {
+    expect(salvageNonFictionLine('Stoics.', 'malformed', row, later)).toBeNull();
+    expect(salvageNonFictionLine('Stoics.', 'malformed', { ...row, definitions: ['a school of ancient thought'] }, later)).toBe(
+      'A school of ancient thought',
+    );
+    expect(
+      salvageNonFictionLine('Stoics.', 'malformed', { ...row, current: 'A school.', definitions: ['a school of ancient thought'] }, later),
+    ).toBeNull();
+    expect(salvageNonFictionLine('Stoics.', 'malformed', { ...row, definitions: ['what a keystone habit opposes'] }, later)).toBeNull();
+  });
+});
+
+describe('nonFictionLinesAiStep', () => {
+  const step = nonFictionLinesAiStep();
+  const cast = essayCast();
+  const results = (lines: Record<string, NonFictionLinesResult> = {}) => ({
+    text: { book: cast.text },
+    merge: { book: cast.merge },
+    review: { cast: cast.review },
+    lines,
+  });
+
+  it('is the lines step of the story pipeline in id, slot, order and what it reads', () => {
+    expect(step).toMatchObject({ id: 'lines', version: 2, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
+    expect(step.optional).toBeUndefined();
+    expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
+  });
+
+  it('chains the units: a line written for chapter one is the current line in chapter two, and changes its fingerprint', async () => {
+    const first = fakeStepContext(results(), () => reply({ 'habit loop': 'A cue, a routine and a reward.' }));
+    const one = (await step.run(first, { id: 'c1' })) as NonFictionLinesResult;
+    expect(one.through).toEqual({ chapter: 1, part: null });
+    const second = fakeStepContext(results({ c1: one }), () =>
+      reply({ 'habit loop': 'A cue, a routine and a reward.', Leeds: 'Town where the Reform Society was founded.' }),
+    );
+    const two = (await step.run(second, { id: 'c2' })) as NonFictionLinesResult;
+    expect(second.requests[0].user).toContain('- habit loop | term | current: A cue, a routine and a reward. | notes: ');
+    expect(two.lines.find((line) => line.name === 'Leeds')!.text).toBe('Town where the Reform Society was founded.');
+    expect(two.lines.find((line) => line.name === 'habit loop')).toBeUndefined();
+    expect(two.lines.find((line) => line.name === 'keystone habit')!.text).toBe('Habits that change other habits');
+    expect(step.fingerprint(second, { id: 'c2' })).not.toBe(step.fingerprint(fakeStepContext(results()), { id: 'c2' }));
+    expect(step.fingerprint(second, { id: 'c2' })).toBe(step.fingerprint(fakeStepContext(results({ c1: one })), { id: 'c2' }));
+  });
+});

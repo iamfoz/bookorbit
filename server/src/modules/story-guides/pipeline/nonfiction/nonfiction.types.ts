@@ -1,0 +1,63 @@
+import type { StoryGuideLinkType, StoryGuideSubkind } from '@bookorbit/types';
+
+import type {
+  PassageSpan,
+  StoryDroppedTie,
+  StoryMergeResult,
+  StoryNameEntry,
+  StoryNamesResult,
+  StorySummaryResult,
+  StoryTiesResult,
+} from '../story-guide.types';
+
+/** One entry of a passage's cast in a non-fiction guide. Its `kind` is the kind its subkind is filed under. */
+export interface NonFictionNameEntry extends StoryNameEntry {
+  subkind: StoryGuideSubkind;
+  /** The words with which the passage defines it, checked against the passage. */
+  definition?: PassageSpan;
+}
+
+export type NonFictionNameDropReason = 'cited-only' | 'not-in-passage' | 'not-a-term';
+
+/** `names`: one per passage. The narrator is always null. */
+export interface NonFictionNamesResult extends StoryNamesResult {
+  entries: NonFictionNameEntry[];
+  dropped: { name: string; reason: NonFictionNameDropReason }[];
+}
+
+/** `merge`: the story merge, with what each entity is and where the book defines it, in reading order. */
+export interface NonFictionMergeResult extends StoryMergeResult {
+  subkinds: Record<number, StoryGuideSubkind>;
+  definitions: Record<number, PassageSpan[]>;
+}
+
+/** A link that passed the checks. `a` and `b` are entry names of the passage's own cast. */
+export interface NonFictionLink {
+  a: string;
+  type: StoryGuideLinkType;
+  b: string;
+  aEntity: number;
+  bEntity: number;
+  quote: PassageSpan;
+  /** Where both ends are named: in the quote's sentence, or only in its block. */
+  evidence: 'quote' | 'paragraph';
+}
+
+/** What a dropped tie or link failed that the story reasons have no word for. */
+export type NonFictionTieDropDetail = 'quote inside a note' | 'quote too long' | 'ends do not fit the type' | 'no cue words for the language';
+
+export interface NonFictionDroppedTie extends StoryDroppedTie {
+  detail?: NonFictionTieDropDetail;
+}
+
+/** `ties`: one per passage. `kept` holds only tie types every client knows; the rest of the vocabulary is in `links`. */
+export interface NonFictionTiesResult extends StoryTiesResult {
+  dropped: NonFictionDroppedTie[];
+  links: NonFictionLink[];
+  droppedLinks: NonFictionDroppedTie[];
+}
+
+/** `summaries`: the stored text is the claim, its support and its link to earlier chapters, joined. */
+export interface NonFictionSummaryResult extends StorySummaryResult {
+  claim: string | null;
+}

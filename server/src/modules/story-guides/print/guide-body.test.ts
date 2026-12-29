@@ -160,3 +160,117 @@ describe('guideAnchors', () => {
     for (let i = 1; i < anchors.length; i++) expect(place(anchors[i])).toBeGreaterThanOrEqual(place(anchors[i - 1]));
   });
 });
+
+describe('a guide without what only a non-fiction guide has', () => {
+  it('maps to the same bytes, and lists the places it always listed', async () => {
+    const guide = await publicDomainGuide();
+    const { body: mapped } = mapGuideBody(
+      guideBody(guide),
+      (anchor: StoryGuideAnchor) => anchor,
+      (a, b) => anchorKey(a) === anchorKey(b),
+    );
+    expect(JSON.stringify(mapped)).toBe(JSON.stringify(guideBody(guide)));
+    expect(mapped).not.toHaveProperty('links');
+    expect(mapped.entities.some((entity) => 'subkind' in entity || 'defined' in entity)).toBe(false);
+    expect((mapped.summaries ?? []).some((line) => 'claim' in line)).toBe(false);
+
+    const before = guideAnchors(guide).map(anchorKey);
+    const first = guide.entities[0].names[0].at;
+    const known = { ...guide, entities: [{ ...guide.entities[0], defined: [first] }, ...guide.entities.slice(1)] };
+    expect(guideAnchors(known).map(anchorKey)).toEqual(before);
+  });
+});
+
+describe("a non-fiction guide's own fields", () => {
+  function nonFiction(): GuideBody<number> {
+    const base = body();
+    base.entities[0] = { ...base.entities[0], subkind: 'person', defined: [9, 10] };
+    base.entities[1] = { ...base.entities[1], subkind: 'term' };
+    base.summaries = [
+      { through: 4, text: 'Chapter one.', claim: 'The first claim.' },
+      { through: 8, text: 'Chapter two.' },
+    ];
+    base.links = [
+      { key: 'violetta|defines|tom', a: 'violetta', type: 'defines', b: 'tom', label: 'defines', at: 11, quotes: [11, 12], count: 4 },
+      {
+        key: 'the-masked-girl|argues_against|tom',
+        a: 'the-masked-girl',
+        type: 'argues_against',
+        b: 'tom',
+        label: 'argues against',
+        at: 1,
+        quotes: [1],
+        count: 1,
+      },
+    ];
+    return base;
+  }
+
+  it('come along unchanged when every place is kept', () => {
+    const before = nonFiction();
+    const { body: mapped, losses } = mapGuideBody(before, (at) => at, same);
+    expect(mapped).toEqual(before);
+    expect(mapped.links![0]).not.toBe(before.links![0]);
+    expect(losses).toEqual({ entries: 0, names: 0, lines: 0, ties: 0, summaries: 0 });
+    expect(mapped.entities[1]).not.toHaveProperty('defined');
+    expect(mapped.summaries![1]).not.toHaveProperty('claim');
+  });
+
+  it('move with their places', () => {
+    const { body: mapped } = mapGuideBody(
+      nonFiction(),
+      (at) => `p${at}`,
+      (a, b) => a === b,
+    );
+    expect(mapped.entities[0].defined).toEqual(['p9', 'p10']);
+    expect(mapped.links![0]).toMatchObject({ at: 'p11', quotes: ['p11', 'p12'], count: 4 });
+    expect(mapped.summaries![0]).toEqual({ through: 'p4', text: 'Chapter one.', claim: 'The first claim.' });
+  });
+
+  it('lose a definition without a place, a quote without one, and a link with no quote or no end left', () => {
+    const gone = (...lost: number[]) => mapGuideBody(nonFiction(), (at) => (lost.includes(at) ? null : at), same).body;
+    expect(gone(10).entities[0].defined).toEqual([9]);
+    expect(gone(9, 10).entities[0]).not.toHaveProperty('defined');
+    expect(gone(9, 10).entities[0].subkind).toBe('person');
+    expect(gone(11).links![0]).toMatchObject({ at: 12, quotes: [12], count: 3 });
+    expect(gone(6).links!.map((link) => link.key)).toEqual(['violetta|defines|tom']);
+    expect(gone(1).links!.map((link) => link.key)).toEqual(['violetta|defines|tom']);
+    expect(gone(11, 12, 1).links).toEqual([]);
+    expect(gone(3).entities.map((entity) => entity.key)).toEqual(['violetta']);
+    expect(gone(3).links).toEqual([]);
+  });
+
+  it('count no loss for a link or a definition, which no reader of the story fields sees', () => {
+    const { losses } = mapGuideBody(nonFiction(), (at) => ([1, 9].includes(at) ? null : at), same);
+    expect(losses.ties).toBe(1);
+    expect(losses).toEqual({ entries: 1, names: 1, lines: 0, ties: 1, summaries: 0 });
+  });
+
+  it('keep the claim of the last of the lines that now end at one place', () => {
+    const one = nonFiction();
+    one.summaries = [
+      { through: 4, text: 'Chapter one.', claim: 'The first claim.' },
+      { through: 8, text: 'Chapter two.' },
+    ];
+    expect(mapGuideBody(one, () => 1, same).body.summaries).toEqual([{ through: 1, text: 'Chapter two.' }]);
+    one.summaries.reverse();
+    expect(mapGuideBody(one, () => 1, same).body.summaries).toEqual([{ through: 1, text: 'Chapter one.', claim: 'The first claim.' }]);
+  });
+
+  it('add their places to the list of a guide, each once and in reading order', () => {
+    const a: StoryGuideAnchor = { s: 1, o: 0, q: 'A' };
+    const defined: StoryGuideAnchor = { s: 1, o: 40, q: 'a thing is' };
+    const quote: StoryGuideAnchor = { s: 0, o: 9, q: 'A opposes B' };
+    const b: StoryGuideEntity = { ...entityAt(), key: 'b', name: 'B', names: [{ text: 'B', at: { s: 1, o: 20, q: 'B' } }] };
+    const plain = { entities: [entityAt(), b], ties: [] };
+    expect(guideAnchors(plain).map(anchorKey)).toEqual(['1:0:1', '1:20:1']);
+    const rich = {
+      entities: [{ ...entityAt(), defined: [defined, a] }, b],
+      ties: [],
+      links: [
+        { key: 'a|argues_against|b', a: 'a', type: 'argues_against', b: 'b', label: 'argues against', at: quote, quotes: [quote, defined], count: 2 },
+      ],
+    };
+    expect(guideAnchors(rich).map(anchorKey)).toEqual(['0:9:11', '1:0:1', '1:20:1', '1:40:10']);
+  });
+});

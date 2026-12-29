@@ -1,0 +1,404 @@
+{
+  "book": {
+    "title": "On Liberty",
+    "author": "John Stuart Mill",
+    "source": "Project Gutenberg eBook #34901, older EPUB"
+  },
+  "scope": "Entries, definitions and links: mainly Mill's chapters I and II (spine item 1 from 'CHAPTER I. INTRODUCTORY.' on, spine item 2, and spine item 3 up to 'CHAPTER III.', with the epigraph before chapter I), plus the links and definitions of chapters III to V listed last in each list. mustHave covers the whole book: the 25 entries an audit of the first real build named as the ones a reader cannot do without, each with the other names a guide may file it under. ties is empty on purpose: Mill's own text states none of the five literal ties between two things it names. The only literal ties in the file are about Mill himself, in W. L. Courtney's introduction (spine item 1, before chapter I); a build never lists a book's author as an entry, so they are kept apart under authorTies, counted for information and never as a target.",
+  "entities": [
+    {
+      "name": "liberty",
+      "subkind": "concept"
+    },
+    {
+      "name": "Civil, or Social Liberty",
+      "subkind": "concept"
+    },
+    {
+      "name": "Liberty of the Will",
+      "subkind": "concept"
+    },
+    {
+      "name": "Philosophical Necessity",
+      "subkind": "concept"
+    },
+    {
+      "name": "tyranny of the majority",
+      "subkind": "term"
+    },
+    {
+      "name": "social tyranny",
+      "subkind": "term"
+    },
+    {
+      "name": "self-government",
+      "subkind": "term"
+    },
+    {
+      "name": "self-protection",
+      "subkind": "concept"
+    },
+    {
+      "name": "utility",
+      "subkind": "concept"
+    },
+    {
+      "name": "liberty of the press",
+      "subkind": "concept"
+    },
+    {
+      "name": "devil's advocate",
+      "subkind": "term"
+    },
+    {
+      "name": "Socrates",
+      "subkind": "person"
+    },
+    {
+      "name": "Plato",
+      "subkind": "person"
+    },
+    {
+      "name": "Aristotle",
+      "subkind": "person"
+    },
+    {
+      "name": "Marcus Aurelius",
+      "subkind": "person"
+    },
+    {
+      "name": "Constantine",
+      "subkind": "person"
+    },
+    {
+      "name": "Dr. Johnson",
+      "subkind": "person"
+    },
+    {
+      "name": "Luther",
+      "subkind": "person"
+    },
+    {
+      "name": "Savonarola",
+      "subkind": "person"
+    },
+    {
+      "name": "Arnold of Brescia",
+      "subkind": "person"
+    },
+    {
+      "name": "Fra Dolcino",
+      "subkind": "person"
+    },
+    {
+      "name": "M. Comte",
+      "subkind": "person"
+    },
+    {
+      "name": "Akbar",
+      "subkind": "person"
+    },
+    {
+      "name": "Charlemagne",
+      "subkind": "person"
+    },
+    {
+      "name": "Cicero",
+      "subkind": "person"
+    },
+    {
+      "name": "Calvin",
+      "subkind": "person"
+    },
+    {
+      "name": "Knox",
+      "subkind": "person"
+    },
+    {
+      "name": "Rousseau",
+      "subkind": "person"
+    },
+    {
+      "name": "St. Paul",
+      "subkind": "person"
+    },
+    {
+      "name": "Wilhelm Von Humboldt",
+      "subkind": "person"
+    },
+    {
+      "name": "Roman Catholic Church",
+      "subkind": "organisation"
+    },
+    {
+      "name": "Lollards",
+      "subkind": "school"
+    },
+    {
+      "name": "Hussites",
+      "subkind": "school"
+    },
+    {
+      "name": "Albigeois",
+      "subkind": "school"
+    },
+    {
+      "name": "Vaudois",
+      "subkind": "school"
+    },
+    {
+      "name": "Traité de Politique Positive",
+      "subkind": "work"
+    },
+    {
+      "name": "Sphere and Duties of Government",
+      "subkind": "work"
+    },
+    {
+      "name": "Apologia",
+      "subkind": "work"
+    },
+    {
+      "name": "New Testament",
+      "subkind": "work"
+    },
+    {
+      "name": "Old Testament",
+      "subkind": "work"
+    },
+    {
+      "name": "Koran",
+      "subkind": "work"
+    },
+    {
+      "name": "Reformation",
+      "subkind": "event"
+    },
+    {
+      "name": "French Revolution",
+      "subkind": "event"
+    },
+    {
+      "name": "Greece",
+      "subkind": "place"
+    },
+    {
+      "name": "Rome",
+      "subkind": "place"
+    },
+    {
+      "name": "England",
+      "subkind": "place"
+    }
+  ],
+  "definitions": [
+    {
+      "term": "Civil, or Social Liberty",
+      "quote": "Civil, or Social Liberty: the nature and limits of the power which can be legitimately exercised by society over the individual"
+    },
+    {
+      "term": "liberty",
+      "quote": "By liberty, was meant protection against the tyranny of the political rulers"
+    },
+    {
+      "term": "self-government",
+      "quote": "the \"self-government\" spoken of is not the government of each by himself, but of each by all the rest"
+    },
+    {
+      "term": "tyranny of the majority",
+      "quote": "\"the tyranny of the majority\" is now generally included among the evils against which society requires to be on its guard"
+    },
+    {
+      "term": "social tyranny",
+      "quote": "it practises a social tyranny more formidable than many kinds of political oppression"
+    },
+    {
+      "term": "self-protection",
+      "quote": "the sole end for which mankind are warranted, individually or collectively, in interfering with the liberty of action of any of their number, is self-protection"
+    },
+    {
+      "term": "utility",
+      "quote": "utility in the largest sense, grounded on the permanent interests of man as a progressive being"
+    },
+    {
+      "term": "individuality",
+      "quote": "Individuality is the same thing with development"
+    },
+    {
+      "term": "despotism",
+      "quote": "whatever crushes individuality is despotism, by whatever name it may be called"
+    }
+  ],
+  "ties": [],
+  "authorTies": [
+    {
+      "a": "Mill",
+      "type": "works_for",
+      "b": "India House",
+      "quote": "a year before he entered the India House"
+    },
+    {
+      "a": "Mill",
+      "type": "member_of",
+      "b": "Parliament",
+      "quote": "After only three years in Parliament"
+    },
+    {
+      "a": "Mill",
+      "type": "lives_at",
+      "b": "Avignon",
+      "quote": "He retired to Avignon, to the pleasant little house"
+    }
+  ],
+  "links": [
+    {
+      "a": "Wilhelm Von Humboldt",
+      "type": "wrote",
+      "b": "Sphere and Duties of Government",
+      "quote": "Wilhelm Von Humboldt: Sphere and Duties of Government"
+    },
+    {
+      "a": "Civil, or Social Liberty",
+      "type": "contrasts_with",
+      "b": "Liberty of the Will",
+      "quote": "not the so-called Liberty of the Will, so unfortunately opposed to the misnamed doctrine of Philosophical Necessity; but Civil, or Social Liberty"
+    },
+    {
+      "a": "Liberty of the Will",
+      "type": "contrasts_with",
+      "b": "Philosophical Necessity",
+      "quote": "Liberty of the Will, so unfortunately opposed to the misnamed doctrine of Philosophical Necessity"
+    },
+    {
+      "a": "M. Comte",
+      "type": "wrote",
+      "b": "Traité de Politique Positive",
+      "quote": "M. Comte, in particular, whose social system, as unfolded in his Traité de Politique Positive"
+    },
+    {
+      "a": "Socrates",
+      "type": "influenced",
+      "b": "Plato",
+      "quote": "the source equally of the lofty inspiration of Plato"
+    },
+    {
+      "a": "Socrates",
+      "type": "influenced",
+      "b": "Aristotle",
+      "quote": "the source equally of the lofty inspiration of Plato and the judicious utilitarianism of Aristotle"
+    },
+    {
+      "a": "liberty",
+      "type": "contrasts_with",
+      "b": "Authority",
+      "quote": "The struggle between Liberty and Authority"
+    },
+    {
+      "a": "Christian morality",
+      "type": "contrasts_with",
+      "b": "Paganism",
+      "quote": "it is, in great part, a protest against Paganism"
+    },
+    {
+      "a": "despotism of custom",
+      "type": "contrasts_with",
+      "b": "spirit of liberty",
+      "quote": "The despotism of custom is everywhere the standing hindrance to human advancement, being in unceasing antagonism to"
+    },
+    {
+      "a": "China",
+      "type": "example_of",
+      "b": "despotism of custom",
+      "quote": "We have a warning example in China"
+    },
+    {
+      "a": "preventive function",
+      "type": "contrasts_with",
+      "b": "punitory function",
+      "quote": "The preventive function of government, however, is far more liable to be abused, to the prejudice of liberty, than the punitory function"
+    }
+  ],
+  "mustHave": [
+    {
+      "name": "liberty"
+    },
+    {
+      "name": "self-protection"
+    },
+    {
+      "name": "tyranny of the majority"
+    },
+    {
+      "name": "social tyranny"
+    },
+    {
+      "name": "utility"
+    },
+    {
+      "name": "liberty of thought"
+    },
+    {
+      "name": "infallibility"
+    },
+    {
+      "name": "dead dogma"
+    },
+    {
+      "name": "Socrates"
+    },
+    {
+      "name": "Marcus Aurelius"
+    },
+    {
+      "name": "Christian morality"
+    },
+    {
+      "name": "individuality"
+    },
+    {
+      "name": "originality",
+      "also": ["genius"]
+    },
+    {
+      "name": "experiments in living",
+      "also": ["experiments of living"]
+    },
+    {
+      "name": "Wilhelm Von Humboldt"
+    },
+    {
+      "name": "despotism of custom"
+    },
+    {
+      "name": "despotism"
+    },
+    {
+      "name": "public opinion"
+    },
+    {
+      "name": "Calvinistic theory",
+      "also": ["Calvinism"]
+    },
+    {
+      "name": "China"
+    },
+    {
+      "name": "self-regarding conduct"
+    },
+    {
+      "name": "maxims",
+      "also": ["two maxims"]
+    },
+    {
+      "name": "Free Trade",
+      "also": ["doctrine of Free Trade"]
+    },
+    {
+      "name": "State education"
+    },
+    {
+      "name": "bureaucracy"
+    }
+  ],
+  "citedOnly": ["Thomas Pooley", "George Jacob Holyoake", "Edward Truelove", "Baron de Gleichen"]
+}

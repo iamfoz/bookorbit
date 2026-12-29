@@ -484,3 +484,32 @@ describe('mention counts', () => {
     });
   });
 });
+
+describe('what the assembly placed', () => {
+  const { input, raw } = book();
+  const { payload, placed } = assembleStoryGuide(input);
+
+  it('gives the key each shown entity and each joined member got, and none to an entity it left out', () => {
+    expect(placed.keyOf(2)).toBe('violetta');
+    expect(placed.keyOf(0)).toBe('the-masked-girl');
+    expect(placed.keyOf(99)).toBeUndefined();
+    const shown = input.review.cast.map((cast) => placed.keyOf(cast.id)).filter((key) => key !== undefined);
+    expect(shown).toEqual(payload.entities.map((entity) => entity.key));
+  });
+
+  it('names a side by its own key before its join and by the entity it joined after, as ties are keyed', () => {
+    const before: PassageSpan = { passage: 'c1p1', offset: 0, text: 'A' };
+    const after: PassageSpan = { passage: 'c2p1', offset: input.text.passages[1].text.length - 1, text: '.' };
+    expect(placed.sideKey(0, before)).toBe('the-masked-girl');
+    expect(placed.sideKey(0, after)).toBe('violetta');
+    expect(placed.sideKey(2, before)).toBe('violetta');
+    expect(placed.sideKey(99, before)).toBeUndefined();
+  });
+
+  it('anchors a span with the anchors the payload was written with', () => {
+    const offset = input.text.passages[0].text.indexOf('Violetta');
+    const anchor = placed.anchors.span({ passage: 'c1p1', offset, text: 'Violetta' });
+    expect(anchor).toEqual({ s: 3, o: raw.get(3)!.indexOf('Violetta'), q: 'Violetta' });
+    expect(placed.anchors).toBeInstanceOf(StoryAnchors);
+  });
+});

@@ -1,3 +1,5 @@
+import type { StoryGuideEntityKind } from '@bookorbit/types';
+
 import type { AiStep, AiStepContext, AiStepRequest } from '../../ai-jobs/ai-feature';
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
 import { askForJson, parseJsonReply, rewriteReply } from './json-reply';
@@ -90,10 +92,12 @@ export interface LinesRow {
   notes: string[];
 }
 
+const CHARACTERS: ReadonlySet<StoryGuideEntityKind> = new Set(['character']);
+
 /**
  * The characters a reader at the end of unit `index` has met who appear in that unit, each with its
  * current line and notes. A member joins its entity's row from its join on, its notes counting as
- * new there; before that it is a character of its own.
+ * new there; before that it is a character of its own. `include` names the kinds that get a row.
  */
 export function linesRows(
   index: number,
@@ -101,6 +105,7 @@ export function linesRows(
   merge: StoryMergeResult,
   review: StoryReviewResult,
   state: ReadonlyMap<number, string>,
+  include: ReadonlySet<StoryGuideEntityKind> = CHARACTERS,
 ): LinesRow[] {
   const { unitOf } = linesUnits(text);
   const order = passageOrder(text);
@@ -114,7 +119,7 @@ export function linesRows(
     ];
     for (const { head, members } of sets) {
       const kind = head === entity.id ? entity.kind : entityKind(merge.entities[head]);
-      if (kind !== 'character') continue;
+      if (!include.has(kind)) continue;
       if (!members.some((id) => merge.entities[id].passages.some((passage) => unitOf.get(passage) === index))) continue;
       const notes: { order: number; text: string; fresh: boolean }[] = [];
       for (const id of members) {
@@ -449,6 +454,15 @@ export function linesState(results: Iterable<StoryLinesResult>): Map<number, str
   return state;
 }
 
+/** The requests a unit's lines are asked for with, and the check each line must pass. */
+export interface LinesWording {
+  request(rows: readonly LinesRow[], lexicon: StoryLexicon): AiStepRequest;
+  rewriteRequest(rows: readonly LinesRow[], failed: readonly { row: LinesRow; line: string; detail: string }[], lexicon: StoryLexicon): AiStepRequest;
+  problem(line: string, names: LineNames): { reason: StoryLineDropReason; detail: string } | null;
+}
+
+export const STORY_LINES_WORDING: LinesWording = { request: linesRequest, rewriteRequest: linesRewriteRequest, problem: lineProblem };
+
 /**
  * Writes one unit's lines: asks for them, keeps an answer only when it changes a line, and gives any
  * line that fails a check one rewrite before dropping it, which keeps the previous line. A rewrite
@@ -459,6 +473,7 @@ export async function writeLines(
   through: StoryLinesThrough,
   rows: readonly LinesRow[],
   later: LineNames,
+  wording: LinesWording = STORY_LINES_WORDING,
 ): Promise<StoryLinesResult> {
   const result: StoryLinesResult = { through, lines: [], dropped: [], rewritten: 0 };
   if (rows.length === 0) return result;
@@ -476,7 +491,7 @@ export async function writeLines(
     const key = lineKey(row.name, lexicon);
     return ambiguous.has(key) ? undefined : reply.get(key)?.trim();
   };
-  const answer = await askForJson(ctx, linesRequest(rows, lexicon), (answer) => readLinesAnswer(answer, lexicon));
+  const answer = await askForJson(ctx, wording.request(rows, lexicon), (answer) => readLinesAnswer(answer, lexicon));
   const failed: { row: LinesRow; line: string; detail: string; reason: StoryLineDropReason }[] = [];
   const accept = (row: LinesRow, line: string) => {
     if (line !== row.current) result.lines.push({ entity: row.entity, name: row.name, text: line });
@@ -484,18 +499,18 @@ export async function writeLines(
   for (const row of rows) {
     const line = lookup(answer, row);
     if (!line || isPlaceholder(line, lexicon)) continue;
-    const problem = lineProblem(line, later);
+    const problem = wording.problem(line, later);
     if (problem) failed.push({ row, line, ...problem });
     else accept(row, line);
   }
   if (failed.length === 0) return result;
 
   result.rewritten = failed.length;
-  const parsed = parseJsonReply(await rewriteReply(ctx, linesRewriteRequest(rows, failed, lexicon)));
+  const parsed = parseJsonReply(await rewriteReply(ctx, wording.rewriteRequest(rows, failed, lexicon)));
   const rewritten = (parsed && readLinesAnswer(parsed, lexicon)) ?? new Map<string, string>();
   for (const item of failed) {
     const line = lookup(rewritten, item.row);
-    const problem = line && !isPlaceholder(line, lexicon) ? lineProblem(line, later) : null;
+    const problem = line && !isPlaceholder(line, lexicon) ? wording.problem(line, later) : null;
     if (line && !isPlaceholder(line, lexicon) && !problem) accept(item.row, line);
     else {
       const drop: StoryDroppedLine = {

@@ -1,0 +1,266 @@
+import { WORD_CHAR } from '../name-text';
+
+/**
+ * The words the checks on a non-fiction cast read: which names are fragments, which name a group of
+ * people, what marks a term and what makes a quote a definition. Only English has them. A book in
+ * another language keeps every check that reads no word and loses the ones that do.
+ */
+export interface NonFictionCastLexicon {
+  language: string;
+  /** Whether the language has words of its own. */
+  supported: boolean;
+  /** "the", "a": stripped from the front of a name. */
+  articles: ReadonlySet<string>;
+  /** "priori", "fortiori": after an article these make one phrase with it, which keeps the article. */
+  articleBound: ReadonlySet<string>;
+  /** "a", "an": before a name that ends as a member's does they show a member of a class, not one person. */
+  indefiniteArticles: ReadonlySet<string>;
+  /** "the", "these", "many": right before a plural name they show a group. Never a word that also stands before one person's name ("both", "all"). */
+  pluralDeterminers: ReadonlySet<string>;
+  /** "are", "were": after a plural name they show a group. */
+  pluralVerbs: ReadonlySet<string>;
+  /** "is", "was": after a name they show one person, whatever the name ends in. */
+  singularVerbs: ReadonlySet<string>;
+  /** "this", "that", "such": a term that starts with one points at something instead of naming it. Never a word of quantity ("no", "all"), which opens names too. */
+  determiners: ReadonlySet<string>;
+  /** "is", "cannot": a term that holds one is a clause, not a name. */
+  finiteVerbs: ReadonlySet<string>;
+  /** Words that carry no content of their own. */
+  functionWords: ReadonlySet<string>;
+  /** "of", "in", "against": the word before the first of them is the head of a term. */
+  prepositions: ReadonlySet<string>;
+  /** "of": "X of Y" and "Y X" are one term. */
+  genitive: ReadonlySet<string>;
+  /** "in", "from": before a name they show a place. */
+  locatives: ReadonlySet<string>;
+  /** "or": joins two wordings of one name ("Civil, or Social Liberty"). */
+  alternatives: ReadonlySet<string>;
+  /** "on", "of", "the": words a title may drop from its front when it is cited ("Liberty" for "On Liberty"). */
+  titleLead: ReadonlySet<string>;
+  /** How a plural noun for people ends; null without words. */
+  pluralEnding: RegExp | null;
+  /** How a noun for a member of a creed, party or people ends ("Unitarian", "Calvinist"); null without words. */
+  memberEnding: RegExp | null;
+  /** How an adjective made from a place or people ends ("Roman", "French"); null without words. */
+  demonymEnding: RegExp | null;
+  /** How an adjective ends that names a whole people after "the" ("the French", "the Chinese"); null without words. */
+  collectiveEnding: RegExp | null;
+  /** How an adjective ends ("social", "heliocentric"); null without words. */
+  adjectiveEnding: RegExp | null;
+  /** Whether a capital inside a sentence marks a name: false where every noun has one. */
+  capitalMarksTerm: boolean;
+  /** Words right before a term that mark it as one ("so-called"), matched at the end of the text before it; null without words. */
+  termMark: RegExp | null;
+  /** What makes a quote a definition; null without words, where every grounded quote is kept. */
+  defining: NonFictionDefiningCues | null;
+  /** At the end of the text before a term that closes its clause, a subject that promises it: "the sole end for which ... is"; null without words. */
+  announced: RegExp | null;
+  /** What sets two terms against each other; null without words. */
+  antithesis: NonFictionAntithesisCues | null;
+}
+
+/** "X, not Y" and "not X but Y". */
+export interface NonFictionAntithesisCues {
+  /** All that stands between X and Y: ", not a". */
+  not: RegExp;
+  /** All that stands between X and Y after `denied`: ", but a". */
+  but: RegExp;
+  /** At the end of the text before X: "not a". */
+  denied: RegExp;
+}
+
+/**
+ * How a sentence defines a term. Each pattern is tested on the text beside the term: right after it,
+ * or up to it. The term has to be what is defined, so most of these also say when it is not.
+ */
+export interface NonFictionDefiningCues {
+  /** After the term as the subject, before what it is: "is", "means", "consists in". */
+  link: RegExp;
+  /** After the term wherever it stands, before what it is: a colon, "namely", ", which is". */
+  apart: RegExp;
+  /** "mean": a linking word of this sort lets the term follow "by" ("By X is meant"). */
+  meaning: RegExp;
+  /** Right after the term, where what it is starts at once: a comma or an opening bracket before an article ("X, a ...", "X (the ..."). */
+  apposition: RegExp;
+  /** Words a clause may have right before its subject: "and", "that", "if". */
+  clauseOpeners: ReadonlySet<string>;
+  /** At the end of the text before a term, words that make it a subject though a preposition governs it: "the doctrine of". */
+  nameOf: RegExp;
+  /** How a predicate starts that only denies something, unless "but" follows. */
+  denial: RegExp;
+  /** What turns a denial into a statement: "but". */
+  denialTurn: RegExp;
+  /** How a predicate starts that judges the term instead of saying what it is: "a legitimate", "a mere". */
+  judgment: RegExp;
+  /** How a predicate starts that tells what is done to the term: "found in", "widely debated by". */
+  passive: RegExp;
+  /** Between two names of one thing: "another name for", "the same thing as". One word beside it is enough. */
+  identity: RegExp;
+  /** Before the term, after what it is: "called", "known as", an opening bracket. */
+  naming: RegExp;
+  /** Before the term as the whole predicate, after what it is: "is". Group 1 is an indefinite article, which only classes what is before it. */
+  equative: RegExp;
+  /** A subject that stands for all of its kind ("a State which ..."), where even "is a X" says what X is. */
+  genericSubject: RegExp;
+  /** Before a naming cue: "what is called X" names nothing that X is. */
+  emptySubject: RegExp;
+  /** After the defining words, before a term in the next sentence: "This is the so-called". */
+  following: RegExp;
+  /** How a sentence starts that defines the word the sentence before ended with: "It is". */
+  pronounLead: RegExp;
+  /** What follows "It is" where that points at nothing before: "clear that". */
+  expletive: RegExp;
+  /** How a sentence starts that defines a word of the sentence before: "In its true sense, that of". */
+  senseLead: RegExp;
+  /** Words that give a sentence to someone else, when they stand before what it says of the term: "according to", "on the ... theory", "Kern held that". */
+  reported: RegExp;
+  /** The same as an aside anywhere in it: ", according to Kern,". */
+  attributed: RegExp;
+}
+
+function words(list: string): ReadonlySet<string> {
+  return new Set(list.split(/\s+/u).filter(Boolean));
+}
+
+const EN_ARTICLES = 'the a an';
+const EN_FUNCTION_WORDS =
+  'the a an and or but nor of in on at to for with by from as is are was were be been being am has have had do does did not no so if then than ' +
+  'there here very such some any all each every other another same more most less much many one it its this that these those which who whom ' +
+  'whose what when where while into upon over under between among against about through without within may might must can could shall should ' +
+  'will would he she they we you i his her their our your my him them us me also only even ever never thus hence';
+const EN_PREPOSITIONS = 'of in on at to for with by from into upon over under between among against about through without within towards toward';
+const EN_DETERMINERS = 'this that these those such what which whose whatever whichever his her its their our your my';
+const EN_FINITE_VERBS = 'is are was were am has had does did cannot could should would shall';
+/** A past tense tells what happened more often than what a thing is, so "was" links only to a noun or a defining verb. */
+const EN_LINK =
+  '(?:is|are|(?:was|were)(?=,?\\s+(?:not\\s+)?(?:the|an?|what|(?:defined|described|understood)\\s+as)\\s)|means?|meant|signif(?:y|ies|ied)|denot(?:es?|ed)|consists?\\s+(?:in|of))';
+const EN_ANAPHOR = '(?:it|this|that|these|those|such)';
+const EN_NAMING =
+  '(?:called|termed|named|styled|entitled|known\\s+as|defined\\s+as|described\\s+as|spoken\\s+of\\s+as|referred\\s+to\\s+as|meant\\s+by|mean\\s+by|' +
+  'said\\s+to\\s+be(?:\\s+(?:in|under))?|the\\s+term|the\\s+word|the\\s+phrase|the\\s+name\\s+of|so-called)';
+/** "... is said to have X": says what X is, but announces no term. */
+const EN_NAMED = `(?:${EN_NAMING}|said\\s+to\\s+(?:have|possess))`;
+/** "the doctrine of X": here X is named, not only used. */
+const EN_NAME_OF = '(?:doctrine|principle|theory|concept|idea|notion|law|rule|meaning|definition|nature|essence)\\s+of(?:\\s+(?:the|a|an))?';
+const EN_IDENTITY = '(?:another\\s+(?:name|word|term)\\s+for|the\\s+same(?:\\s+thing)?\\s+(?:as|with))';
+/** Up to three words between a term and its linking word, none of which starts another subject. */
+const EN_GAP = `(?:\\s+(?!of\\s)(?:(?!(?:and|or|but|nor|that|which|who|it|this|they|he|she)(?!${WORD_CHAR}))${WORD_CHAR}+,?\\s+){1,3}|\\s+)`;
+/** ", when it means anything at all,": an aside between a term and its linking word. */
+const EN_ASIDE = ',\\s+(?:when|if|as|in|by|for|though)\\s+[^,.;:!?]{1,60},\\s+';
+const EN_JUDGMENT =
+  'very|mere|legitimate|illegitimate|lawful|unlawful|justifiable|unjustifiable|indispensable|necessary|desirable|undesirable|valuable|invaluable|important|useful|' +
+  'useless|worthless|dangerous|harmful|noble|best|worst|excellent|admirable|deplorable';
+const EN_HOLDS =
+  '(?:says?|said|holds?|held|teach(?:es)?|taught|maintains?|maintained|argues?|argued|believes?|believed|claims?|claimed|asserts?|asserted)';
+/** Not the author ("as I said", "we hold that"), nor a form without a subject beside the verb ("having said that", "it is said that"). */
+const EN_SOMEONE =
+  '(?!(?:I|we|you|one|to|not|already|just|before|above|previously|often|commonly|having|have|has|had|be|been|is|are|was|were|must|may|can|could|should|would|will|shall)\\s)';
+const EN_REPORTED =
+  `(?<!${WORD_CHAR})(?:according\\s+to\\s+(?!(?:me|us|my|our|which|whom)\\s)|(?:on|upon|under)\\s+(?:the|this|that|his|her|their|such\\s+an?)\\s+(?:\\S+\\s+){0,3}` +
+  `(?:theory|view|doctrine|hypothesis|opinion|creed|philosophy)(?!${WORD_CHAR})|as\\s+(?:the\\s+)?${EN_SOMEONE}\\S+\\s+${EN_HOLDS}(?!${WORD_CHAR})|` +
+  `${EN_SOMEONE}\\S+\\s+${EN_HOLDS}\\s+that\\s)`;
+const EN_PARTICIPLE = `(?:${WORD_CHAR}+ed|found|made|given|known|seen|held|taken|built|shown|kept|born|brought|sent|sold|lost|won)`;
+const OPEN_QUOTE = '["\u201C\u2018\u00AB]?';
+const CLOSE_QUOTE = '["\u201D\u2019\u00BB]?';
+const EN_ANY_ARTICLE = '(?:(?:the|a|an)\\s+)?';
+
+const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
+  supported: true,
+  articles: words(EN_ARTICLES),
+  articleBound: words('priori posteriori fortiori cappella'),
+  indefiniteArticles: words('a an'),
+  pluralDeterminers: words('the these those many few several two three'),
+  pluralVerbs: words('are were have'),
+  singularVerbs: words('is was has'),
+  determiners: words(EN_DETERMINERS),
+  finiteVerbs: words(EN_FINITE_VERBS),
+  functionWords: words(EN_FUNCTION_WORDS),
+  prepositions: words(EN_PREPOSITIONS),
+  genitive: words('of'),
+  locatives: words('in at from to into near through across around towards toward within throughout'),
+  alternatives: words('or'),
+  titleLead: words('on of the a an upon concerning about'),
+  pluralEnding: /(?:s|men)$/u,
+  memberEnding: /(?:ist|ite|ian|ean)$/u,
+  demonymEnding: /(?:ish|ese|ian|ean|ican|man|nch|tch|ental)$/u,
+  collectiveEnding: /(?:ish|ese|nch|tch|lsh|iss)$/u,
+  adjectiveEnding: /(?:al|ic|ous|ive|ary|able|ible|ful|less|ish|ian|ean)$/u,
+  capitalMarksTerm: true,
+  termMark: new RegExp(`(?<!${WORD_CHAR})${EN_NAMING}\\s+(?:(?:the|a|an)\\s+)?${OPEN_QUOTE}$`, 'iu'),
+  defining: {
+    link: new RegExp(`^${CLOSE_QUOTE}(?:,?${EN_GAP}|${EN_ASIDE})${EN_LINK}(?=\\s|,|$)`, 'iu'),
+    apart: new RegExp(
+      `^${CLOSE_QUOTE}(?:\\s*[:\u2014]\\s*|,?\\s+(?:namely|that\\s+is|i\\.\\s?e\\.)(?=\\s|,|$)|,\\s+which\\s+${EN_LINK}(?=\\s|,|$)|,\\s+by\\s+which\\s+(?:(?:is|are|was|were)\\s+meant|\\S+\\s+means?)(?=\\s|,|$))`,
+      'iu',
+    ),
+    meaning: new RegExp(`(?<!${WORD_CHAR})mean(?:s|t)?(?!${WORD_CHAR})`, 'iu'),
+    apposition: /^(?:,\s+|\s*\(\s*)(?=(?:the|a|an)\s)/iu,
+    clauseOpeners: words('and or but that if when while because since though although as so then thus hence yet whereas unless'),
+    nameOf: new RegExp(`(?<!${WORD_CHAR})(?:${EN_NAME_OF}|${EN_NAMING}(?:\\s+(?:the|a|an))?)\\s+${OPEN_QUOTE}$`, 'iu'),
+    denial: /^[\s,]*(?:not|never|no|neither|nothing)\s/iu,
+    denialTurn: new RegExp(`(?<!${WORD_CHAR})but(?!${WORD_CHAR})`, 'iu'),
+    judgment: new RegExp(`^[\\s,]*(?:(?:the|a|an)\\s+)?(?:${EN_JUDGMENT})(?!${WORD_CHAR})`, 'iu'),
+    passive: new RegExp(
+      `^[\\s,]*(?:${WORD_CHAR}+ly\\s+)?${EN_PARTICIPLE}\\s+(?:in|on|upon|at|by|from|with|for|into|through|during|when|that|to(?!\\s+(?:be|mean)\\s))(?!${WORD_CHAR})`,
+      'iu',
+    ),
+    identity: new RegExp(`(?<!${WORD_CHAR})(?:is|are)\\s+(?:(?:but|only|just|simply)\\s+)?${EN_IDENTITY}(?!${WORD_CHAR})`, 'iu'),
+    naming: new RegExp(`(?:(?<!${WORD_CHAR})${EN_NAMED}\\s+(?:(?:the|a|an)\\s+)?|\\(\\s*(?:(?:the|a|an)\\s+)?)${OPEN_QUOTE}$`, 'iu'),
+    equative: new RegExp(`(?<!${WORD_CHAR})(?:is|are),?\\s+(?:the\\s+|(an?)\\s+)?${OPEN_QUOTE}$`, 'iu'),
+    genericSubject: /^\P{L}*(?:an?|any|every)\s/iu,
+    emptySubject: new RegExp(`(?<!${WORD_CHAR})what\\s+(?:${WORD_CHAR}+\\s+){0,3}$`, 'iu'),
+    following: new RegExp(
+      `^[.;!?]?${CLOSE_QUOTE}\\s+${EN_ANAPHOR}\\s+(?:is|are)\\s+(?:the\\s+)?(?:(?:what\\s+(?:${WORD_CHAR}+\\s+){1,3})?${EN_NAMING}\\s+(?:the\\s+)?)?(?:${EN_NAME_OF}\\s+)?${OPEN_QUOTE}$`,
+      'iu',
+    ),
+    pronounLead: new RegExp(`^\\s*(?:(?:and|but|now),?\\s+)?${EN_ANAPHOR}\\s+(?:is|are|means?|consists?\\s+(?:in|of))\\s+`, 'iu'),
+    expletive: new RegExp(`^(?:${WORD_CHAR}+ly\\s+)?(?!(?:an?|the|what|that|all|one|this|such|any)\\s)${WORD_CHAR}+\\s+(?:that|to)\\s`, 'iu'),
+    senseLead:
+      /^\s*(?:(?:and|but),?\s+)?in\s+its\s+(?:true|proper|strict|full|widest|largest|ordinary|original|literal|narrow(?:er|est)?|broad(?:er|est)?)\s+sense,?\s+(?:(?:it\s+)?(?:is|means)\s+)?(?:that\s+of\s+)?/iu,
+    reported: new RegExp(EN_REPORTED, 'iu'),
+    attributed: /,\s+according\s+to\s+(?!(?:me|us|my|our|which|whom)(?:\s|,))[^,.;:!?]{1,60}(?=[,.;:!?]|$)/iu,
+  },
+  announced: new RegExp(
+    `(?<!${WORD_CHAR})the\\s+(?:${WORD_CHAR}+\\s+)?(?:sole|only|one|single|chief|main|central|fundamental|principal|ultimate)\\s+[^.;!?]{1,300}(?<!${WORD_CHAR})(?:is|are),?\\s+${EN_ANY_ARTICLE}${OPEN_QUOTE}$`,
+    'iu',
+  ),
+  antithesis: {
+    not: new RegExp(`^${CLOSE_QUOTE},?\\s+(?:(?:and|but)\\s+)?not\\s+${EN_ANY_ARTICLE}${OPEN_QUOTE}$`, 'iu'),
+    but: new RegExp(`^${CLOSE_QUOTE},?\\s+but\\s+${EN_ANY_ARTICLE}${OPEN_QUOTE}$`, 'iu'),
+    denied: new RegExp(`(?<!${WORD_CHAR})not\\s+${EN_ANY_ARTICLE}${OPEN_QUOTE}$`, 'iu'),
+  },
+};
+
+const NONE: Omit<NonFictionCastLexicon, 'language'> = {
+  supported: false,
+  articles: new Set(),
+  articleBound: new Set(),
+  indefiniteArticles: new Set(),
+  pluralDeterminers: new Set(),
+  pluralVerbs: new Set(),
+  singularVerbs: new Set(),
+  determiners: new Set(),
+  finiteVerbs: new Set(),
+  functionWords: new Set(),
+  prepositions: new Set(),
+  genitive: new Set(),
+  locatives: new Set(),
+  alternatives: new Set(),
+  titleLead: new Set(),
+  pluralEnding: null,
+  memberEnding: null,
+  demonymEnding: null,
+  collectiveEnding: null,
+  adjectiveEnding: null,
+  capitalMarksTerm: false,
+  termMark: null,
+  defining: null,
+  announced: null,
+  antithesis: null,
+};
+
+/** The cast words for a book's language. A book with no language is read as English, as the other lexicons read it. */
+export function nonFictionCastLexicon(language: string | null | undefined): NonFictionCastLexicon {
+  const key = language || 'en';
+  return { language: key, ...(key === 'en' ? ENGLISH : NONE) };
+}

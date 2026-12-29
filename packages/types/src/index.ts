@@ -127,6 +127,7 @@ export * from "./ai-jobs";
 export * from "./jobs";
 export * from "./bulk-runs";
 export * from "./story-guide-ties";
+export * from "./story-guide-nonfiction";
 export * from "./story-guide-payload";
 export * from "./story-guide";
 export * from "./story-guide-fixes";

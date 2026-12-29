@@ -272,6 +272,58 @@ describe('Story guides (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, () => {
     }
   });
 
+  it('suggests non-fiction for a book its genres call so, and builds it only when asked to', async () => {
+    const jobRow = async () => {
+      const [row] = await ctx.db
+        .select({ subjectRef: schema.aiJobs.subjectRef, pipeline: schema.aiJobs.pipeline })
+        .from(schema.aiJobs)
+        .where(eq(schema.aiJobs.feature, 'story-guides'))
+        .orderBy(sql`${schema.aiJobs.createdAt} desc`)
+        .limit(1);
+      return row!;
+    };
+    const build = (payload: object) => call(builder, 'POST', `/books/${book.bookId}/story-guide`, payload);
+    const cancel = async () => expect((await call(builder, 'POST', `/books/${book.bookId}/story-guide/cancel`, {})).statusCode).toBe(200);
+
+    expect(await status(builder)).not.toHaveProperty('variant');
+    const ownGenres = await ctx.db.delete(schema.bookGenres).where(eq(schema.bookGenres.bookId, book.bookId)).returning();
+    const ownTags = await ctx.db.delete(schema.bookTags).where(eq(schema.bookTags.bookId, book.bookId)).returning();
+    const [genre] = await ctx.db
+      .insert(schema.genres)
+      .values({ name: `Non-fiction ${randomUUID()}` })
+      .returning({ id: schema.genres.id });
+    await ctx.db.insert(schema.bookGenres).values({ bookId: book.bookId, genreId: genre!.id });
+
+    expect((await status(builder)).variant).toEqual({ suggested: 'nonfiction' });
+    expect(await status(reader)).not.toHaveProperty('variant');
+    expect((await build({ kind: 'build', variant: 'poetry' })).statusCode).toBe(400);
+
+    let storyPipeline = '';
+    for (const payload of [{ kind: 'build' }, { kind: 'build', variant: 'fiction' }]) {
+      const asStory = await build(payload);
+      expect(asStory.statusCode).toBe(202);
+      expect(asStory.json<StoryGuideStatus>().job).not.toHaveProperty('variant');
+      const story = await jobRow();
+      expect(story.subjectRef).toEqual({ bookId: book.bookId, fileId: book.bookFileId });
+      expect(story.pipeline.startsWith('nf.')).toBe(false);
+      storyPipeline = story.pipeline;
+      await cancel();
+    }
+
+    const asked = await build({ kind: 'build', variant: 'nonfiction' });
+    expect(asked.statusCode).toBe(202);
+    expect(asked.json<StoryGuideStatus>().job).toMatchObject({ kind: 'build', variant: 'nonfiction' });
+    const nonFiction = await jobRow();
+    expect(nonFiction.subjectRef).toEqual({ bookId: book.bookId, fileId: book.bookFileId, variant: 'nonfiction' });
+    expect(nonFiction.pipeline).toMatch(/^nf\./u);
+    expect(nonFiction.pipeline).not.toBe(storyPipeline);
+    await cancel();
+
+    await ctx.db.delete(schema.bookGenres).where(eq(schema.bookGenres.bookId, book.bookId));
+    if (ownGenres.length > 0) await ctx.db.insert(schema.bookGenres).values(ownGenres);
+    if (ownTags.length > 0) await ctx.db.insert(schema.bookTags).values(ownTags);
+  });
+
   it('serves a stored guide to readers without its models, and deletes it', async () => {
     const { textKey } = await statusOnceRead(builder);
     await ctx.db.insert(schema.aiArtifacts).values({

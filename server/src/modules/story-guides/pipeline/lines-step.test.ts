@@ -8,12 +8,14 @@ import { labReplay } from './lab-replay.testing';
 import {
   LINES_SCHEMA,
   LINES_SYSTEM,
+  STORY_LINES_WORDING,
   isPlaceholder,
   laterNames,
   lineLeaks,
   lineProblem,
   linesAiStep,
   linesRequest,
+  linesRewriteRequest,
   linesRows,
   linesState,
   linesUnits,
@@ -524,5 +526,54 @@ describe('names the text has already used', () => {
     expect(unknownNames('Rival of Moriarty', { ...names, read: undefined })).toEqual([]);
     expect(unknownNames('Ein Detektiv in London, Rivale von Moriarty', { ...names, capitals: false })).toEqual([]);
     expect([ownLexicon('en'), ownLexicon(null), ownLexicon('fr'), ownLexicon('de'), ownLexicon('en-GB')]).toEqual([true, true, true, false, false]);
+  });
+});
+
+describe('the optional kinds and wording', () => {
+  const { text, merge, review, rows } = cabman();
+  const through = { chapter: 2, part: null };
+
+  it('lists only characters unless other kinds are asked for', () => {
+    expect(rows(1).map((item) => item.name)).toEqual(['Holmes', 'Jefferson Hope']);
+    expect(linesRows(1, text, merge, review, new Map(), new Set(['character']))).toEqual(rows(1));
+    const all = linesRows(1, text, merge, review, new Map(), new Set(['character', 'place']));
+    expect(all.map((item) => item.name)).toEqual(['Holmes', 'Jefferson Hope', 'Baker Street']);
+    expect(linesRows(1, text, merge, review, new Map(), new Set(['place'])).map((item) => item.name)).toEqual(['Baker Street']);
+  });
+
+  it('writes the same requests and result with the story wording as with none given', async () => {
+    const answers = [reply({ Holmes: 'Detective who is really Jeff', 'Jefferson Hope': 'Prisoner in a cell' }), reply({ Holmes: 'Detective' })];
+    const later = laterNames(1, text, merge);
+    const plain = fakeStepContext({}, (_, index) => answers[index]);
+    const worded = fakeStepContext({}, (_, index) => answers[index]);
+    const result = await writeLines(plain, through, rows(1), later);
+    expect(await writeLines(worded, through, rows(1), later, STORY_LINES_WORDING)).toEqual(result);
+    expect(worded.requests).toEqual(plain.requests);
+    expect(plain.requests[0]).toEqual(linesRequest(rows(1)));
+    expect(STORY_LINES_WORDING).toEqual({ request: linesRequest, rewriteRequest: linesRewriteRequest, problem: lineProblem });
+  });
+
+  it('asks, checks and rewrites through another wording when one is given', async () => {
+    const asked: string[] = [];
+    const wording = {
+      request: (list: readonly LinesRow[]) => ({ ...linesRequest(list), system: 'other system' }),
+      rewriteRequest: (list: readonly LinesRow[], failed: readonly { row: LinesRow; line: string; detail: string }[]) => {
+        asked.push(...failed.map((item) => `${item.row.name}: ${item.detail}`));
+        return { ...linesRequest(list), system: 'other rewrite' };
+      },
+      problem: (line: string) => (line.includes('cell') ? { reason: 'too-long' as const, detail: 'names a cell' } : null),
+    };
+    const answers = [
+      reply({ Holmes: 'Detective who is really Jeff', 'Jefferson Hope': 'Prisoner in a cell' }),
+      reply({ 'Jefferson Hope': 'Prisoner' }),
+    ];
+    const ctx = fakeStepContext({}, (_, index) => answers[index]);
+    const result = await writeLines(ctx, through, rows(1), laterNames(1, text, merge), wording);
+    expect(ctx.requests.map((request) => request.system)).toEqual(['other system', 'other rewrite']);
+    expect(asked).toEqual(['Jefferson Hope: names a cell']);
+    expect(result.lines.map((line) => [line.name, line.text])).toEqual([
+      ['Holmes', 'Detective who is really Jeff'],
+      ['Jefferson Hope', 'Prisoner'],
+    ]);
   });
 });

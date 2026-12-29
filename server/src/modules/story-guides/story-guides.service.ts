@@ -6,9 +6,11 @@ import {
   isContentBookFile,
   Permission,
   STORY_GUIDE_FEATURE,
+  storyGuideVariantOfPipeline,
   type AiDailyHours,
   type AiJobKind,
   type AiJobModels,
+  type AiJobSubjectRef,
   type StoryGuideBuild,
   type StoryGuideBatchPreview,
   type StoryGuideBuildReason,
@@ -26,6 +28,7 @@ import {
   type StoryGuidePayloadV1,
   type StoryGuideSource,
   type StoryGuideStatus,
+  type StoryGuideVariant,
   type StoryGuidesAppInfo,
   type StoryGuidesSummary,
 } from '@bookorbit/types';
@@ -49,6 +52,7 @@ import { refuseApiKey } from './story-guide-credentials';
 import { guideBody } from './print/guide-body';
 import { guideCounts, modelNamesOf, StoryGuideCountsMemo } from './story-guide-counts';
 import { StoryGuideEstimator } from './story-guide-estimator.service';
+import { chooseStoryGuideVariant, detectStoryGuideVariant, variantOfRef } from './story-guide-variant';
 import { StoryGuidesRepository, type StoryGuideBookFile, type StoryGuideListFilter } from './story-guides.repository';
 import { isFresh, StoryTextService, storyTextRefusal } from './story-text.service';
 import { isStoryTextFormat, type StoryTextFile } from './story-text.types';
@@ -158,7 +162,14 @@ export class StoryGuidesService {
     return { status, etag: etagOf(status) };
   }
 
-  async build(bookId: number, fileId: number | undefined, kind: AiJobKind, user: RequestUser): Promise<StoryGuideBuildResult> {
+  /** `variant` is what the caller chose; left out, the guide's own variant stays, and a first build is a story. */
+  async build(
+    bookId: number,
+    fileId: number | undefined,
+    kind: AiJobKind,
+    user: RequestUser,
+    variant?: StoryGuideVariant,
+  ): Promise<StoryGuideBuildResult> {
     refuseApiKey(user);
     await this.books.verifyBookAccess(bookId, user);
     const file = await this.pickFile(bookId, fileId);
@@ -171,10 +182,13 @@ export class StoryGuidesService {
     if (kind === 'update' && view.lead?.artifact?.origin) return { kind: 'refused', status: await this.statusFor(file, user, text) };
     const lead = view.follows && view.lead ? view.lead.file : { bookId, id: file.id };
     if (view.follows && view.lead) await this.texts.current(view.lead.file);
+    const built = view.lead?.artifact ?? view.artifact;
+    const existing = built ? storyGuideVariantOfPipeline(built.pipeline) : null;
+    const chosen = chooseStoryGuideVariant({ kind, explicit: variant, existing });
     const result = await this.jobs.request({
       feature: STORY_GUIDE_FEATURE,
       kind,
-      subjectRef: { bookId: lead.bookId, fileId: lead.id },
+      subjectRef: this.subjectRef(lead.bookId, lead.id, chosen),
       actor: user,
     });
     const status = await this.statusFor(file, user, text);
@@ -276,7 +290,7 @@ export class StoryGuidesService {
     const result = await this.jobs.request({
       feature: STORY_GUIDE_FEATURE,
       kind: 'build',
-      subjectRef: { bookId, fileId: file.id },
+      subjectRef: this.subjectRef(bookId, file.id, 'fiction'),
       actor: user,
       firstBuildId: jobId,
     });
@@ -540,6 +554,17 @@ export class StoryGuidesService {
     return null;
   }
 
+  /** What the book's genres and tags suggest it is. Always fiction where no non-fiction guide can be built. */
+  private async detectedVariant(bookId: number): Promise<StoryGuideVariant> {
+    if (!this.feature.buildsNonFiction) return 'fiction';
+    return detectStoryGuideVariant(await this.repository.variantEvidence(bookId)).variant;
+  }
+
+  /** A story's reference is what it always was; only a non-fiction build says what it is. */
+  private subjectRef(bookId: number, fileId: number, variant: StoryGuideVariant): AiJobSubjectRef {
+    return variant === 'nonfiction' && this.feature.buildsNonFiction ? { bookId, fileId, variant } : { bookId, fileId };
+  }
+
   /** The status for a file. `known` is a row the caller already read; otherwise only the cache is read. */
   private async statusFor(file: StoryGuideBookFile | null, user: RequestUser, known: BookFileTextRow | null): Promise<StoryGuideStatus> {
     const canManage = mayRun(user, this.feature);
@@ -577,11 +602,15 @@ export class StoryGuidesService {
         : { allowed: true };
 
     const status: StoryGuideStatus = { fileId: file?.id ?? null, textKey: view?.key ?? null, canManage, build, guide, job };
+    // A guide keeps its variant, so its genres and tags only suggest one to a build without one, also after a failed one.
+    const asksVariant = canManage && lead && !guide && (!job || job.state === 'failed');
+    const suggested = asksVariant ? await this.detectedVariant(lead.file.bookId) : 'fiction';
+    if (suggested === 'nonfiction') status.variant = { suggested };
     if (canManage && text && !reason) {
       const cost = seesCost(user);
-      status.estimate = await this.estimateFor(text, 'build', models, null, cost);
+      status.estimate = await this.estimateFor(text, 'build', models, null, cost, guide?.variant ?? job?.variant ?? suggested);
       if (guide && (guide.outdated || guide.modelsChanged) && basis) {
-        status.updateEstimate = await this.estimateFor(text, 'update', models, basis, cost);
+        status.updateEstimate = await this.estimateFor(text, 'update', models, basis, cost, storyGuideVariantOfPipeline(basis.pipeline));
         delete status.updateEstimate.words;
       }
     }
@@ -618,11 +647,12 @@ export class StoryGuidesService {
       ...(canManage && origin && !basis ? { modelNames: modelNamesOf(origin.models) } : {}),
       coverage: artifact.coverage,
       format: artifact.format,
-      outdated: basis !== null && basis.pipeline !== this.feature.pipeline,
+      outdated: basis !== null && basis.pipeline !== this.feature.pipelineOfVariant(storyGuideVariantOfPipeline(basis.pipeline)),
       modelsChanged: basis !== null && modelsChanged(basis.models, current, slotsOf(this.feature)),
     };
     const counts = view.key ? await this.counts.get(artifact.sha256, view.key) : null;
     if (counts) info.counts = counts;
+    if (storyGuideVariantOfPipeline(artifact.pipeline) === 'nonfiction') info.variant = 'nonfiction';
     if (origin) {
       info.origin = origin.kind;
       if (origin.kind === 'import') info.importedAt = origin.importedAt;
@@ -644,6 +674,7 @@ export class StoryGuidesService {
   ): Promise<StoryGuideJob> {
     const state = row.status as StoryGuideJob['state'];
     const job: StoryGuideJob = { kind: row.kind as AiJobKind, state, phase: row.phase };
+    if (variantOfRef(row.subjectRef) === 'nonfiction') job.variant = 'nonfiction';
     if (!canManage) return job;
     if (withCost && row.costMicros !== null) job.spentCost = Math.round(row.costMicros / 100) / 10_000;
     if (state === 'paused' || state === 'failed') {
@@ -667,11 +698,14 @@ export class StoryGuidesService {
   /** From the job's progress and the speed its own models have shown, not from the clock. */
   private minutesLeft(row: AiJobRow, text: BookFileTextRow, artifact: AiArtifactInfo | null, current: AiJobModels): Promise<number | null> {
     const models: AiJobModels = { ...current, ...row.models };
-    const steps = this.feature.stepsToRun({
-      kind: row.kind as AiJobKind,
-      models,
-      artifact: artifact ? { pipeline: artifact.pipeline, generation: artifact.generation, models: artifact.models } : null,
-    });
+    const steps = this.feature.stepsToRun(
+      {
+        kind: row.kind as AiJobKind,
+        models,
+        artifact: artifact ? { pipeline: artifact.pipeline, generation: artifact.generation, models: artifact.models } : null,
+      },
+      variantOfRef(row.subjectRef),
+    );
     return this.estimator.minutesLeft(text, steps, models, {
       order: this.feature.steps.map((step) => step.id),
       phase: row.phase,
@@ -687,12 +721,16 @@ export class StoryGuidesService {
     models: AiJobModels,
     artifact: AiArtifactInfo | null,
     withCost: boolean,
+    variant: StoryGuideVariant,
   ): Promise<StoryGuideEstimate> {
-    const steps = this.feature.stepsToRun({
-      kind,
-      models,
-      artifact: artifact ? { pipeline: artifact.pipeline, generation: artifact.generation, models: artifact.models } : null,
-    });
+    const steps = this.feature.stepsToRun(
+      {
+        kind,
+        models,
+        artifact: artifact ? { pipeline: artifact.pipeline, generation: artifact.generation, models: artifact.models } : null,
+      },
+      variant,
+    );
     const estimate = await this.estimator.estimate(text, steps, models, this.feature.plan);
     return { words: estimate.words, minutes: estimate.minutes, ...(withCost ? { cost: estimate.cost } : {}) };
   }

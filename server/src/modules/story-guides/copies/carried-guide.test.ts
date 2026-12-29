@@ -36,6 +36,48 @@ describe('carriedGuide', () => {
     expect(places.copySections).toEqual([1]);
   });
 
+  it('says nothing of a variant for a story, and carries everything a non-fiction guide adds', () => {
+    expect(carriedGuide(guide, guideAnchors(guide), { textKey: 'k', sections }).payload).not.toHaveProperty('variant');
+
+    const [first, second] = guide.entities;
+    const quote = second.names[0].at;
+    const nonFiction: StoryGuidePayloadV1 = {
+      ...guide,
+      pipeline: 'nf.x1te1',
+      variant: 'nonfiction',
+      entities: [{ ...first, subkind: 'person', defined: [first.names[0].at] }, { ...second, subkind: 'term' }, ...guide.entities.slice(2)],
+      summaries: guide.summaries!.map((line, index) => (index === 0 ? { ...line, claim: 'The main claim.' } : line)),
+      links: [
+        {
+          key: `${first.key}|defines|${second.key}`,
+          a: first.key,
+          type: 'defines',
+          b: second.key,
+          label: 'defines',
+          at: quote,
+          quotes: [quote],
+          count: 2,
+        },
+      ],
+    };
+    const anchors = guideAnchors(nonFiction);
+    expect(anchors).toEqual(guideAnchors(guide));
+    const moved = anchors.map((anchor) => ({ ...anchor, s: anchor.s + 1 }));
+    const { payload, losses } = carriedGuide(nonFiction, moved, { textKey: 'k', sections });
+    const shift = (anchor: StoryGuideAnchor) => ({ ...anchor, s: anchor.s + 1 });
+    expect(payload.variant).toBe('nonfiction');
+    expect(payload.pipeline).toBe('nf.x1te1');
+    expect(payload.entities[0]).toMatchObject({ subkind: 'person', defined: [shift(first.names[0].at)] });
+    expect(payload.entities[1].subkind).toBe('term');
+    expect(payload.entities[2]).not.toHaveProperty('subkind');
+    expect(payload.summaries![0].claim).toBe('The main claim.');
+    expect(payload.links).toEqual([{ ...nonFiction.links![0], at: shift(quote), quotes: [shift(quote)] }]);
+    expect(losses).toEqual({ entries: 0, names: 0, lines: 0, ties: 0, summaries: 0 });
+
+    const same = carriedGuide(nonFiction, anchors, { textKey: nonFiction.textKey, sections });
+    expect({ ...same.payload, sections: nonFiction.sections }).toEqual({ ...nonFiction, fixesRevision: 0 });
+  });
+
   it('refuses places that are not one for each of the guide', () => {
     expect(() => carriedGuide(guide, [], { textKey: 'k', sections })).toThrow(/places/);
   });

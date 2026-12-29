@@ -1,3 +1,4 @@
+import type { StoryGuideLink, StoryGuideVariant } from "./story-guide-nonfiction";
 import type { StoryGuideEntityKind } from "./story-guide-ties";
 
 /**
@@ -21,6 +22,8 @@ export interface StoryGuideLine {
   /** The line holds from the end of this chapter, or part of a long chapter, on. */
   through: StoryGuideAnchor;
   text: string;
+  /** On a non-fiction summary: its main claim. */
+  claim?: string;
 }
 
 /** How often one chapter, or part of a long chapter, names an entry. */
@@ -62,6 +65,10 @@ export interface StoryGuideEntity {
    * keeps its own. Absent from guides built before mention counts, and from an entry made by a fix.
    */
   seen?: StoryGuideSeen[];
+  /** Non-fiction only: what it is, finer than `kind`. A client that does not know a subkind goes by `kind`. */
+  subkind?: string;
+  /** Non-fiction only: where the book defines it, in reading order, at most 3. */
+  defined?: StoryGuideAnchor[];
   /** Shared fixes changed this entity. */
   fixed: boolean;
 }
@@ -110,6 +117,10 @@ export interface StoryGuidePayloadV1 {
    * that stretch alone, holding from its end on. Absent from guides built before summaries.
    */
   summaries?: StoryGuideLine[];
+  /** Absent means fiction. */
+  variant?: StoryGuideVariant;
+  /** Non-fiction only: how entries relate in the book's argument. Never shown as ties. */
+  links?: StoryGuideLink[];
 }
 
 /** An entry named no more often than this, in one chapter or part and in no tie, is a passing mention. */

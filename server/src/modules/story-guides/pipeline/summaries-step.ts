@@ -93,6 +93,21 @@ export function summariesRewriteRequest(summary: string, detail: string, lexicon
 /** A summary that fails a check is rewritten up to this many times, each rewrite of the latest usable text. */
 export const SUMMARY_REWRITES = 2;
 
+/** The requests a unit's summary is asked for with, how its answer is read, and the check it must pass. */
+export interface SummaryWording {
+  request(chapter: string, previous: string | null, lexicon: StoryLexicon): AiStepRequest;
+  rewriteRequest(summary: string, detail: string, lexicon: StoryLexicon): AiStepRequest;
+  read(answer: Record<string, unknown>): string | null;
+  problem(summary: string, names: LineNames): { reason: StorySummaryDropReason; detail: string } | null;
+}
+
+export const STORY_SUMMARY_WORDING: SummaryWording = {
+  request: summariesRequest,
+  rewriteRequest: summariesRewriteRequest,
+  read: readSummaryAnswer,
+  problem: summaryProblem,
+};
+
 /**
  * Writes one unit's summary from its text and the summary before it. A summary that fails a check
  * gets up to two rewrites, the second told that the first did not fix it, since a model run cold
@@ -105,23 +120,24 @@ export async function writeSummary(
   chapter: string,
   previous: string | null,
   later: LineNames,
+  wording: SummaryWording = STORY_SUMMARY_WORDING,
 ): Promise<StorySummaryResult> {
   const result: StorySummaryResult = { through, text: null, dropped: null, rewritten: false };
   if (!chapter.trim()) return result;
   const lexicon = later.lexicon ?? ENGLISH_STORY_LEXICON;
-  const summary = await askForJson(ctx, summariesRequest(chapter, previous, lexicon), readSummaryAnswer);
+  const summary = await askForJson(ctx, wording.request(chapter, previous, lexicon), (answer) => wording.read(answer));
   if (!summary || isPlaceholder(summary, later.lexicon)) return result;
-  let problem = summaryProblem(summary, later);
+  let problem = wording.problem(summary, later);
   if (!problem) return { ...result, text: summary };
 
   result.rewritten = true;
   let current = summary;
   for (let attempt = 1; attempt <= SUMMARY_REWRITES; attempt++) {
     const detail = attempt === 1 ? problem.detail : `${problem.detail}; the last rewrite did not fix this, so leave it out`;
-    const parsed = parseJsonReply(await rewriteReply(ctx, summariesRewriteRequest(current, detail, lexicon)));
-    const rewritten = parsed ? readSummaryAnswer(parsed) : null;
+    const parsed = parseJsonReply(await rewriteReply(ctx, wording.rewriteRequest(current, detail, lexicon)));
+    const rewritten = parsed ? wording.read(parsed) : null;
     const usable = rewritten && !isPlaceholder(rewritten, later.lexicon) ? rewritten : null;
-    const again = usable ? summaryProblem(usable, later) : null;
+    const again = usable ? wording.problem(usable, later) : null;
     if (usable && !again) return { ...result, dropped: null, text: usable };
     result.dropped = { text: usable ?? current, reason: again?.reason ?? problem.reason };
     if (usable && again) {

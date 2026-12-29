@@ -1,5 +1,6 @@
 import type { AiEffort, AiSlotEffort } from "./ai";
 import type { AiJobKind, AiJobModels, AiJobQuotaWait } from "./ai-jobs";
+import type { StoryGuideVariant } from "./story-guide-nonfiction";
 
 /** The AI feature id story guides run under. */
 export const STORY_GUIDE_FEATURE = "story-guides";
@@ -84,6 +85,8 @@ export interface StoryGuideInfo {
   source?: StoryGuideSource;
   /** Managers only, on servers with `story-guide-copies`: how many other copies have this guide, which Delete removes too. */
   copies?: number;
+  /** Present only on a non-fiction guide. */
+  variant?: "nonfiction";
 }
 
 /** Managers only: a guide of another copy of the book that this one does not have by itself. */
@@ -126,6 +129,8 @@ export interface StoryGuideJob {
   minutesLeft?: number | null;
   /** Dollars this job has spent so far, sent only to callers who manage app settings; absent while no call has a price. */
   spentCost?: number;
+  /** Present only on a job that builds a non-fiction guide. */
+  variant?: "nonfiction";
 }
 
 export interface StoryGuideEstimate {
@@ -151,6 +156,8 @@ export interface StoryGuideStatus {
   updateEstimate?: StoryGuideEstimate;
   /** On servers with `story-guide-copies`, when there is no guide: answer with `POST .../story-guide/match`. */
   offer?: StoryGuideOffer;
+  /** Managers only, when the book's genres and tags say it is non-fiction: the variant to preselect. A build that names none is a story. */
+  variant?: { suggested: "nonfiction" };
 }
 
 export type StoryGuideBuildKind = AiJobKind;
@@ -166,6 +173,8 @@ export interface StoryGuideChangedEvent {
 export interface StoryGuideBuildRequest {
   fileId?: number;
   kind: StoryGuideBuildKind;
+  /** Left out, the server keeps the guide's variant, or builds a story where there is no guide. An update never changes it. */
+  variant?: StoryGuideVariant;
 }
 
 export interface StoryGuideFileRequest {

@@ -46,7 +46,7 @@ export class StoryGuidesController {
     @CurrentUser() user: RequestUser,
     @Res() reply: FastifyReply,
   ): Promise<void> {
-    const result = await this.service.build(bookId, dto.fileId, dto.kind, user);
+    const result = await this.service.build(bookId, dto.fileId, dto.kind, user, dto.variant);
     reply.status(result.kind === 'queued' ? HttpStatus.ACCEPTED : HttpStatus.CONFLICT).send(result.status);
   }
 

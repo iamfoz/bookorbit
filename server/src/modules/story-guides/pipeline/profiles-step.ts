@@ -1,3 +1,5 @@
+import type { StoryGuideEntityKind } from '@bookorbit/types';
+
 import type { AiStep, AiStepContext, AiStepRequest } from '../../ai-jobs/ai-feature';
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
 import { askForJson, parseJsonReply, rewriteReply } from './json-reply';
@@ -99,7 +101,8 @@ export interface ProfilesRow {
 /**
  * The characters present in unit `index`, as the lines step finds them, each with the names a reader
  * at its end has met and its current profile. A member joins its entity's row from its join on,
- * bringing its profile in the unit of its join.
+ * bringing its profile in the unit of its join. `include` names the kinds that get a row: characters
+ * when absent.
  */
 export function profilesRows(
   index: number,
@@ -107,11 +110,12 @@ export function profilesRows(
   merge: StoryMergeResult,
   review: StoryReviewResult,
   state: ReadonlyMap<number, string>,
+  include?: ReadonlySet<StoryGuideEntityKind>,
 ): ProfilesRow[] {
   const { unitOf } = linesUnits(text);
   const joinOf = new Map(review.joins.map((join) => [join.member, join]));
   const castOf = new Map(review.cast.map((entity) => [entity.id, entity]));
-  return linesRows(index, text, merge, review, state).map((row) => {
+  return linesRows(index, text, merge, review, state, include).map((row) => {
     const cast = castOf.get(row.entity);
     const members = cast ? cast.members.filter((id) => id === cast.id || unitOf.get(joinOf.get(id)!.at.passage)! <= index) : [row.entity];
     const joined = members.flatMap((id) => {
@@ -220,6 +224,15 @@ export function profilesState(results: Iterable<StoryProfilesResult>): Map<numbe
   return state;
 }
 
+/** The requests a unit's profiles are asked for with, and the check each profile must pass. */
+export interface ProfilesWording {
+  request(chapter: string, rows: readonly ProfilesRow[], lexicon: StoryLexicon): AiStepRequest;
+  rewriteRequest(failed: readonly { row: ProfilesRow; profile: string; detail: string }[], lexicon: StoryLexicon): AiStepRequest;
+  problem(profile: string, names: LineNames): { reason: StoryProfileDropReason; detail: string } | null;
+}
+
+export const STORY_PROFILES_WORDING: ProfilesWording = { request: profilesRequest, rewriteRequest: profilesRewriteRequest, problem: profileProblem };
+
 /**
  * Writes one unit's profiles: asks for them with the unit's text, keeps an answer only when it changes
  * a profile, and gives any profile that fails a check one rewrite before dropping it, which keeps the
@@ -233,6 +246,7 @@ export async function writeProfiles(
   chapter: string,
   rows: readonly ProfilesRow[],
   later: LineNames,
+  wording: ProfilesWording = STORY_PROFILES_WORDING,
 ): Promise<StoryProfilesResult> {
   const result: StoryProfilesResult = { through, profiles: [], dropped: [], rewritten: 0 };
   if (rows.length === 0) return result;
@@ -251,7 +265,7 @@ export async function writeProfiles(
     const key = profileKey(row.name, lexicon);
     return ambiguous.has(key) ? undefined : reply.get(key)?.trim();
   };
-  const answer = await askForJson(ctx, profilesRequest(chapter, rows, lexicon), (reply) => readProfilesAnswer(reply, lexicon));
+  const answer = await askForJson(ctx, wording.request(chapter, rows, lexicon), (reply) => readProfilesAnswer(reply, lexicon));
   const failed: { row: ProfilesRow; profile: string; detail: string; reason: StoryProfileDropReason }[] = [];
   const written = new Set<number>();
   const accept = (row: ProfilesRow, profile: string) => {
@@ -261,18 +275,18 @@ export async function writeProfiles(
   for (const row of rows) {
     const profile = lookup(answer, row);
     if (!profile || isPlaceholder(profile, later.lexicon)) continue;
-    const problem = profileProblem(profile, later);
+    const problem = wording.problem(profile, later);
     if (problem) failed.push({ row, profile, ...problem });
     else accept(row, profile);
   }
 
   if (failed.length > 0) {
     result.rewritten = failed.length;
-    const parsed = parseJsonReply(await rewriteReply(ctx, profilesRewriteRequest(failed, lexicon)));
+    const parsed = parseJsonReply(await rewriteReply(ctx, wording.rewriteRequest(failed, lexicon)));
     const rewritten = (parsed && readProfilesAnswer(parsed, lexicon)) ?? new Map<string, string>();
     for (const item of failed) {
       const profile = lookup(rewritten, item.row);
-      const problem = profile && !isPlaceholder(profile, later.lexicon) ? profileProblem(profile, later) : null;
+      const problem = profile && !isPlaceholder(profile, later.lexicon) ? wording.problem(profile, later) : null;
       if (profile && !isPlaceholder(profile, later.lexicon) && !problem) accept(item.row, profile);
       else {
         const drop: StoryDroppedProfile = {

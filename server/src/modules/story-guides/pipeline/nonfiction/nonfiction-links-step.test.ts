@@ -1,0 +1,784 @@
+import { createHash } from 'crypto';
+
+import {
+  STORY_GUIDE_LINK_TYPES,
+  STORY_GUIDE_NONFICTION_TIE_TYPES,
+  STORY_GUIDE_SUBKIND_KINDS,
+  STORY_GUIDE_TIE_TYPES,
+  storyGuideTieType,
+  type StoryGuideSubkind,
+} from '@bookorbit/types';
+
+import { nameKey } from '../name-text';
+import { TIES_SCHEMA, TIES_SYSTEM } from '../ties-step';
+import { fakeStepContext } from '../step-context.testing';
+import { ESSAY_BLOCKS, essayCast, type EssayCast } from './nonfiction-book.testing';
+import { nonFictionLexicon } from './nonfiction-lexicon';
+import {
+  LINK_CUE_REACH,
+  LINK_QUOTE_MAX_WORDS,
+  NON_FICTION_LINKS_SYSTEM,
+  NON_FICTION_TIE_ENDS,
+  checkNonFictionLinks,
+  nonFictionLinkMinor,
+  nonFictionLinkable,
+  nonFictionLinksAiStep,
+  nonFictionLinksCast,
+  nonFictionLinksRequest,
+  readNonFictionLinksAnswer,
+  type NonFictionLinksBook,
+  type NonFictionLinksResult,
+} from './nonfiction-links-step';
+import type { NonFictionTiesResult } from './nonfiction.types';
+
+type Relation = { a: string; type: string; b: string; quote: string };
+
+function check(
+  cast: EssayCast,
+  passageId: string,
+  relations: unknown[],
+  language = 'en',
+  book: Omit<NonFictionLinksBook, 'placement'> = {},
+): NonFictionLinksResult {
+  const passage = cast.text.passages.find((item) => item.id === passageId)!;
+  const placement = cast.merge.placement[passageId];
+  return checkNonFictionLinks(
+    relations,
+    passage,
+    nonFictionLinksCast(cast.names.get(passageId)!, { placement, ...book }),
+    placement,
+    nonFictionLexicon(language),
+    cast.text.noteRanges[passageId] ?? [],
+  );
+}
+
+type HandEntry = { name: string; aliases?: string[]; subkind: StoryGuideSubkind };
+
+/** A passage and its entries written by hand, each entry its own entity, so that no other step's checks decide what these tests see. */
+function handCast(blocks: readonly string[], entries: readonly HandEntry[]) {
+  const names = {
+    entries: entries.map((entry) => ({
+      name: entry.name,
+      aliases: entry.aliases ?? [],
+      kind: STORY_GUIDE_SUBKIND_KINDS[entry.subkind],
+      what: '',
+      at: {},
+      subkind: entry.subkind,
+    })),
+  };
+  const placement = Object.fromEntries(
+    entries.flatMap((entry, index) => [entry.name, ...(entry.aliases ?? [])].map((name) => [nameKey(name), index])),
+  );
+  const id = (name: string) => placement[nameKey(name)];
+  const run = (relations: unknown[], book: Omit<NonFictionLinksBook, 'placement'> = {}) =>
+    checkNonFictionLinks(relations, { id: 'c1p1', text: blocks.join('\n') }, nonFictionLinksCast(names, { placement, ...book }), placement);
+  return { names, placement, id, run };
+}
+
+/** An invented pamphlet war over trade, for the wordings the essay does not have. */
+const TRADE = handCast(
+  [
+    'Chapter One',
+    'The struggle between free trade and protection filled the century. It was not free trade that the towns wanted, but protection.',
+    'Arthur Penn: The Open Market. The Closed Harbour of Miss Ruth Hale answered him. Penn, in a mood of triumph, sent her his Open Market. ' +
+      "Hale's praise shaped The Open Market in its second printing. Dunmore lived in Leeds for ten years.",
+    'The contrast, as every merchant of the old ports knew, lay elsewhere: mercantilism and physiocracy were taught together. ' +
+      'Mercantilism, unlike physiocracy, prized bullion. Penn, unlike Hale, prized neither.',
+    'A tariff is not a part of any customs union. A tariff is not only a part of the customs union but its heart. ' +
+      'The tariff as a part of the customs union is hardly known. Penn was never a member of the Trade League.',
+  ],
+  [
+    { name: 'Arthur Penn', aliases: ['Penn'], subkind: 'person' },
+    { name: 'The Open Market', aliases: ['Open Market'], subkind: 'work' },
+    { name: 'Ruth Hale', aliases: ['Hale'], subkind: 'person' },
+    { name: 'The Closed Harbour', subkind: 'work' },
+    { name: 'free trade', subkind: 'concept' },
+    { name: 'protection', subkind: 'concept' },
+    { name: 'mercantilism', subkind: 'school' },
+    { name: 'physiocracy', subkind: 'school' },
+    { name: 'tariff', subkind: 'term' },
+    { name: 'customs union', subkind: 'concept' },
+    { name: 'Trade League', subkind: 'organisation' },
+    { name: 'Dunmore', subkind: 'person' },
+    { name: 'Leeds', subkind: 'place' },
+  ],
+);
+
+/** Chapter one of the essay with its entries written by hand. */
+const HABITS = handCast(ESSAY_BLOCKS[0], [
+  { name: 'habit loop', subkind: 'term' },
+  { name: 'Clara Dunmore', aliases: ['Dunmore'], subkind: 'person' },
+  { name: 'The Quiet Engine', subkind: 'work' },
+  { name: 'Harrow College', subkind: 'organisation' },
+  { name: 'Peter Vance', aliases: ['Vance'], subkind: 'person' },
+  { name: 'willpower', subkind: 'concept' },
+  { name: 'Stoics', subkind: 'school' },
+]);
+
+const GOOD_ONE: Relation[] = [
+  { a: 'Clara Dunmore', type: 'studies_at', b: 'Harrow College', quote: 'Dunmore studied at Harrow College' },
+  { a: 'Peter Vance', type: 'teaches', b: 'Clara Dunmore', quote: 'she was a pupil of Peter Vance' },
+  { a: 'Clara Dunmore', type: 'wrote', b: 'The Quiet Engine', quote: 'described by Clara Dunmore in her essay The Quiet Engine' },
+  { a: 'Peter Vance', type: 'argues_against', b: 'willpower', quote: 'Vance rejected the doctrine of willpower' },
+  { a: 'willpower', type: 'contrasts_with', b: 'habit loop', quote: 'A habit loop, unlike willpower, needs no effort' },
+];
+const GOOD_TWO: Relation[] = [
+  { a: 'keystone habit', type: 'example_of', b: 'habit loop', quote: 'A keystone habit is an example of a habit loop' },
+  { a: 'Vance', type: 'member_of', b: 'Reform Society', quote: 'Vance was a member of the Reform Society' },
+  { a: 'Dunmore', type: 'founded', b: 'Reform Society', quote: 'the Reform Society, which Dunmore founded in Leeds' },
+  { a: 'Dunmore', type: 'lives_at', b: 'Leeds', quote: 'Dunmore lived in Leeds for ten years' },
+];
+
+describe('non-fiction links prompt', () => {
+  it('is the pinned prompt: a change to it bumps the step version', () => {
+    expect(createHash('sha256').update(NON_FICTION_LINKS_SYSTEM).digest('hex').slice(0, 16)).toBe('87a9fce95915fe80');
+  });
+
+  it('offers the five literal tie types and the link vocabulary, and no family, love, friendship or ownership type', () => {
+    expect(NON_FICTION_LINKS_SYSTEM).not.toBe(TIES_SYSTEM);
+    for (const type of STORY_GUIDE_NONFICTION_TIE_TYPES) expect(NON_FICTION_LINKS_SYSTEM).toContain(`- ${type}: `);
+    for (const info of STORY_GUIDE_LINK_TYPES) expect(NON_FICTION_LINKS_SYSTEM).toContain(`- ${info.type}: `);
+    const offered = new Set<string>([...STORY_GUIDE_NONFICTION_TIE_TYPES, ...STORY_GUIDE_LINK_TYPES.map((info) => info.type)]);
+    for (const info of STORY_GUIDE_TIE_TYPES) {
+      if (!offered.has(info.type)) expect(NON_FICTION_LINKS_SYSTEM).not.toContain(info.type);
+    }
+  });
+
+  it('lets a tie type join only ends the shared registry allows for it', () => {
+    for (const type of STORY_GUIDE_NONFICTION_TIE_TYPES) {
+      const registry = storyGuideTieType(type)!;
+      const ends = NON_FICTION_TIE_ENDS[type];
+      for (const subkind of ends.from) expect(registry.from).toContain(STORY_GUIDE_SUBKIND_KINDS[subkind]);
+      for (const subkind of ends.to) expect(registry.to).toContain(STORY_GUIDE_SUBKIND_KINDS[subkind]);
+    }
+  });
+
+  it('sends the passage and its entries with their subkinds, under the story ties schema', () => {
+    const entries = nonFictionLinksCast(TRADE.names);
+    expect(nonFictionLinksRequest('The passage.', entries)).toEqual({
+      system: NON_FICTION_LINKS_SYSTEM,
+      user:
+        'Passage:\nThe passage.\n\nEntries:\nArthur Penn (person), also Penn\nThe Open Market (work), also Open Market\nRuth Hale (person), also Hale\n' +
+        'The Closed Harbour (work)\nfree trade (concept)\nprotection (concept)\nmercantilism (school)\nphysiocracy (school)\ntariff (term)\n' +
+        'customs union (concept)\nTrade League (organisation)\nDunmore (person)\nLeeds (place)',
+      schema: TIES_SCHEMA,
+      maxOutputTokens: 6000,
+      effort: 'medium',
+    });
+  });
+
+  it('reads the relations, an empty list included, and nothing else', () => {
+    expect(readNonFictionLinksAnswer({ relations: [] })).toEqual([]);
+    expect(readNonFictionLinksAnswer({ links: [] })).toBeNull();
+  });
+});
+
+describe('checkNonFictionLinks', () => {
+  const cast = essayCast();
+  const id = cast.id;
+
+  it('keeps a literal tie with its quote, and a link apart from the ties', () => {
+    const one = check(cast, 'c1p1', GOOD_ONE);
+    expect(one.dropped).toEqual([]);
+    expect(one.droppedLinks).toEqual([]);
+    expect(one.narrator).toBeNull();
+    expect(one.kept.map((tie) => [tie.a, tie.type, tie.b, tie.aEntity, tie.bEntity, tie.evidence])).toEqual([
+      ['Clara Dunmore', 'studies_at', 'Harrow College', id('Clara Dunmore'), id('Harrow College'), 'quote'],
+      ['Peter Vance', 'teaches', 'Clara Dunmore', id('Peter Vance'), id('Clara Dunmore'), 'quote'],
+    ]);
+    expect(one.links.map((link) => [link.a, link.type, link.b, link.evidence])).toEqual([
+      ['Clara Dunmore', 'wrote', 'The Quiet Engine', 'quote'],
+      ['Peter Vance', 'argues_against', 'willpower', 'quote'],
+      ['willpower', 'contrasts_with', 'habit loop', 'quote'],
+    ]);
+    const two = check(cast, 'c2p1', GOOD_TWO);
+    expect(two.dropped).toEqual([]);
+    expect(two.droppedLinks).toEqual([]);
+    expect(two.kept.map((tie) => tie.type)).toEqual(['member_of', 'lives_at']);
+    expect(two.links.map((link) => link.type)).toEqual(['example_of', 'founded']);
+  });
+
+  it('keeps every quote as exact words of the passage', () => {
+    const passage = cast.text.passages[0];
+    const one = check(cast, 'c1p1', [{ ...GOOD_ONE[0], quote: 'dunmore   STUDIED at harrow college' }, ...GOOD_ONE.slice(1)]);
+    for (const item of [...one.kept, ...one.links]) {
+      expect(passage.text.slice(item.quote.offset, item.quote.offset + item.quote.text.length)).toBe(item.quote.text);
+    }
+    expect(one.kept[0].quote.text).toBe('Dunmore studied at Harrow College');
+  });
+
+  it('never keeps a tie type outside the five, whatever the passage says', () => {
+    const quote = 'she was a pupil of Peter Vance';
+    const result = check(
+      cast,
+      'c1p1',
+      ['enemy_of', 'friend_of', 'parent_of', 'loves', 'owns', 'bonded_to', 'admires', ''].map((type) => ({
+        a: 'Peter Vance',
+        type,
+        b: 'Clara Dunmore',
+        quote,
+      })),
+    );
+    expect(result.kept).toEqual([]);
+    expect(result.links).toEqual([]);
+    expect(result.dropped.map((item) => item.reason)).toEqual(Array(8).fill('type not on the list'));
+    expect(result.droppedLinks).toEqual([]);
+  });
+
+  it('drops a name that is not among the entries, and a relation of an entry with itself', () => {
+    const result = check(cast, 'c1p1', [
+      { a: 'Aristotle', type: 'teaches', b: 'Clara Dunmore', quote: 'she was a pupil of Peter Vance' },
+      { a: 'Tobias Kern', type: 'wrote', b: 'The Quiet Engine', quote: 'her essay The Quiet Engine' },
+      { a: 'Dunmore', type: 'teaches', b: 'Clara Dunmore', quote: 'she was a pupil of Peter Vance' },
+      { a: 'habit loop', type: 'contrasts_with', b: 'Habit Loop', quote: 'A habit loop, unlike willpower' },
+      'not an object',
+      null,
+    ]);
+    expect(result.kept).toEqual([]);
+    expect(result.links).toEqual([]);
+    expect(result.dropped.map((item) => [item.a, item.reason])).toEqual([
+      ['Aristotle', 'name not in the cast'],
+      ['Clara Dunmore', 'points at itself'],
+      ['', 'type not on the list'],
+      ['', 'type not on the list'],
+    ]);
+    expect(result.droppedLinks.map((item) => [item.a, item.reason])).toEqual([
+      ['Tobias Kern', 'name not in the cast'],
+      ['habit loop', 'points at itself'],
+    ]);
+  });
+
+  it('drops a quote the passage does not hold', () => {
+    const result = check(cast, 'c1p1', [
+      { ...GOOD_ONE[0], quote: 'Dunmore read philosophy at Harrow College for three years' },
+      { ...GOOD_ONE[2], quote: '' },
+      { ...GOOD_ONE[3], quote: 'rejected' },
+    ]);
+    expect(result.dropped.map((item) => item.reason)).toEqual(['quote not in the passage']);
+    expect(result.droppedLinks.map((item) => item.reason)).toEqual(['quote not in the passage', 'quote not in the passage']);
+    expect(result.kept).toEqual([]);
+    expect(result.links).toEqual([]);
+  });
+
+  it('drops a quote that lies in a footnote', () => {
+    const noted = essayCast({
+      c1p1: [
+        { name: 'Tobias Kern', aliases: ['Kern'], subkind: 'person' },
+        { name: 'Notes on Routine', subkind: 'work' },
+        { name: 'Clara Dunmore', subkind: 'person' },
+      ],
+      c2p1: [],
+    });
+    const passage = noted.text.passages[0];
+    const entries = nonFictionLinksCast({
+      entries: [
+        { name: 'Tobias Kern', aliases: [], kind: 'character', what: '', at: {}, subkind: 'person' },
+        { name: 'Notes on Routine', aliases: [], kind: 'object', what: '', at: {}, subkind: 'work' },
+      ],
+    });
+    const relation = { a: 'Tobias Kern', type: 'wrote', b: 'Notes on Routine', quote: 'See Tobias Kern, Notes on Routine' };
+    const placement = { 'tobias kern': 0, 'notes on routine': 1 };
+    const inNote = checkNonFictionLinks([relation], passage, entries, placement, nonFictionLexicon('en'), noted.text.noteRanges.c1p1);
+    expect(inNote.links).toEqual([]);
+    expect(inNote.droppedLinks).toEqual([{ ...relation, reason: 'quote not in the passage', detail: 'quote inside a note' }]);
+    const noNotes = checkNonFictionLinks([relation], passage, entries, placement, nonFictionLexicon('en'), []);
+    expect(noNotes.droppedLinks.map((item) => item.reason)).toEqual(['type not shown by the quote']);
+  });
+
+  it('drops a quote that runs across paragraphs or far past the words asked for, where naming both ends and a cue shows nothing', () => {
+    const across = check(cast, 'c1p1', [
+      {
+        a: 'Peter Vance',
+        type: 'argues_against',
+        b: 'willpower',
+        quote: 'Vance rejected the doctrine of willpower, which the Stoics had taught. Willpower is called here',
+      },
+    ]);
+    expect(across.links).toEqual([]);
+    expect(across.droppedLinks.map((item) => [item.reason, item.detail])).toEqual([['type not shown by the quote', 'quote too long']]);
+
+    const sentence = `Vance rejected ${Array.from({ length: LINK_QUOTE_MAX_WORDS }, () => 'old').join(' ')} doctrine of willpower.`;
+    const passage = { id: 'c1p1', text: `Chapter One\n${sentence}` };
+    const run = (quote: string) =>
+      checkNonFictionLinks(
+        [{ a: 'Peter Vance', type: 'argues_against', b: 'willpower', quote }],
+        passage,
+        nonFictionLinksCast(cast.names.get('c1p1')!),
+        cast.merge.placement.c1p1,
+      );
+    expect(run('Vance rejected old').links).toHaveLength(1);
+    const long = run(sentence);
+    expect(long.links).toEqual([]);
+    expect(long.droppedLinks.map((item) => item.detail)).toEqual(['quote too long']);
+  });
+
+  it('needs both ends named in the sentence of the quote, or at least in its block', () => {
+    const result = check(cast, 'c1p1', [
+      { a: 'Peter Vance', type: 'argues_against', b: 'Stoics', quote: 'rejected the doctrine of willpower' },
+      { a: 'Clara Dunmore', type: 'argues_against', b: 'willpower', quote: 'Vance rejected the doctrine of willpower' },
+      { a: 'Clara Dunmore', type: 'argues_against', b: 'habit loop', quote: 'Vance rejected the doctrine of willpower' },
+      { a: 'Stoics', type: 'builds_on', b: 'habit loop', quote: 'By a "habit loop" I mean a cue' },
+    ]);
+    expect(result.links.map((link) => [link.a, link.b, link.evidence])).toEqual([
+      ['Peter Vance', 'Stoics', 'quote'],
+      ['Clara Dunmore', 'willpower', 'paragraph'],
+    ]);
+    expect(result.droppedLinks.map((item) => [item.a, item.b, item.reason])).toEqual([
+      ['Clara Dunmore', 'habit loop', 'a side is not named near the quote'],
+      ['Stoics', 'habit loop', 'a side is not named near the quote'],
+    ]);
+  });
+
+  it('keeps a tie only when the sentence of its quote names both ends, since a client shows it as a fact', () => {
+    const result = check(cast, 'c1p1', [
+      { a: 'Peter Vance', type: 'teaches', b: 'Clara Dunmore', quote: 'which the Stoics had taught' },
+      { a: 'Peter Vance', type: 'teaches', b: 'Clara Dunmore', quote: 'she was a pupil of Peter Vance' },
+    ]);
+    expect(result.kept.map((tie) => [tie.a, tie.b, tie.quote.text, tie.evidence])).toEqual([
+      ['Peter Vance', 'Clara Dunmore', 'she was a pupil of Peter Vance', 'quote'],
+    ]);
+    expect(result.dropped.map((item) => [item.quote, item.reason])).toEqual([['which the Stoics had taught', 'a side is not named near the quote']]);
+  });
+
+  it('drops a relation whose ends are not of the subkinds its type allows', () => {
+    const result = check(cast, 'c1p1', [
+      { a: 'Peter Vance', type: 'founded', b: 'willpower', quote: 'Vance rejected the doctrine of willpower' },
+      { a: 'Clara Dunmore', type: 'studies_at', b: 'Peter Vance', quote: 'she was a pupil of Peter Vance' },
+      { a: 'Harrow College', type: 'teaches', b: 'Clara Dunmore', quote: 'Dunmore studied at Harrow College' },
+      { a: 'Peter Vance', type: 'contrasts_with', b: 'willpower', quote: 'Vance rejected the doctrine of willpower' },
+    ]);
+    expect(result.kept).toEqual([]);
+    expect(result.links).toEqual([]);
+    for (const item of [...result.dropped, ...result.droppedLinks]) {
+      expect(item).toMatchObject({ reason: 'type not shown by the quote', detail: 'ends do not fit the type' });
+    }
+    expect(result.dropped).toHaveLength(2);
+    expect(result.droppedLinks).toHaveLength(2);
+  });
+
+  it('drops a relation whose quote holds no word for its type besides the names', () => {
+    const result = check(cast, 'c1p1', [
+      { a: 'Clara Dunmore', type: 'works_for', b: 'Harrow College', quote: 'Dunmore studied at Harrow College' },
+      { a: 'Peter Vance', type: 'builds_on', b: 'willpower', quote: 'Vance rejected the doctrine of willpower' },
+      { a: 'Clara Dunmore', type: 'founded', b: 'Stoics', quote: 'Vance rejected the doctrine of willpower, which the Stoics had taught' },
+    ]);
+    expect(result.dropped).toEqual([
+      {
+        a: 'Clara Dunmore',
+        type: 'works_for',
+        b: 'Harrow College',
+        quote: 'Dunmore studied at Harrow College',
+        reason: 'type not shown by the quote',
+      },
+    ]);
+    expect(result.droppedLinks.map((item) => [item.type, item.reason, item.detail])).toEqual([
+      ['builds_on', 'type not shown by the quote', undefined],
+      ['founded', 'type not shown by the quote', undefined],
+    ]);
+  });
+
+  it('does not take a cue from a name: a society called "Reform Members" is no membership', () => {
+    const named = essayCast(
+      {
+        c1p1: [
+          { name: 'Clara Dunmore', aliases: ['Dunmore'], subkind: 'person' },
+          { name: 'Members Club', subkind: 'organisation' },
+        ],
+      },
+      undefined,
+      [['Clara Dunmore walked past the Members Club every day.']],
+    );
+    const result = check(named, 'c1p1', [
+      { a: 'Clara Dunmore', type: 'member_of', b: 'Members Club', quote: 'Clara Dunmore walked past the Members Club' },
+    ]);
+    expect(result.kept).toEqual([]);
+    expect(result.dropped[0].reason).toBe('type not shown by the quote');
+  });
+
+  it('reads a type written with its group, and a name written with its subkind', () => {
+    const result = check(cast, 'c1p1', [
+      {
+        a: 'Clara Dunmore (person), also Dunmore',
+        type: 'Facts: STUDIES_AT',
+        b: 'Harrow College (organisation)',
+        quote: 'Dunmore studied at Harrow College',
+      },
+    ]);
+    expect(result.kept.map((tie) => [tie.a, tie.type, tie.b])).toEqual([['Clara Dunmore', 'studies_at', 'Harrow College']]);
+  });
+
+  it('keeps nothing in a language without cue words, and says why', () => {
+    const result = check(cast, 'c1p1', GOOD_ONE, 'de');
+    expect(result.kept).toEqual([]);
+    expect(result.links).toEqual([]);
+    for (const item of [...result.dropped, ...result.droppedLinks]) {
+      expect(item).toMatchObject({ reason: 'type not shown by the quote', detail: 'no cue words for the language' });
+    }
+    expect(result.dropped).toHaveLength(2);
+    expect(result.droppedLinks).toHaveLength(3);
+  });
+});
+
+describe('checkNonFictionLinks: how a type is shown', () => {
+  const kept = (result: NonFictionLinksResult) => result.links.map((link) => [link.a, link.type, link.b]);
+
+  it('takes a cue beside the two ends in the sentence when the quote is cut short of it', () => {
+    const result = TRADE.run([{ a: 'free trade', type: 'contrasts_with', b: 'protection', quote: 'free trade and protection' }]);
+    expect(kept(result)).toEqual([['free trade', 'contrasts_with', 'protection']]);
+    expect(result.links[0].quote.text).toBe('free trade and protection');
+  });
+
+  it('takes no cue from further off in the sentence than the reach', () => {
+    const quote = 'mercantilism and physiocracy were taught together';
+    expect(LINK_CUE_REACH).toBeLessThan('as every merchant of the old ports knew, lay elsewhere:'.split(' ').length);
+    const result = TRADE.run([{ a: 'mercantilism', type: 'contrasts_with', b: 'physiocracy', quote }]);
+    expect(result.links).toEqual([]);
+    expect(result.droppedLinks).toEqual([
+      { a: 'mercantilism', type: 'contrasts_with', b: 'physiocracy', quote, reason: 'type not shown by the quote' },
+    ]);
+  });
+
+  it('takes the cue of a tie from its quote alone, since a client shows a tie as a fact, and still hears a denial beside the ends', () => {
+    const town = handCast(
+      ['Dunmore met Vance at the home of a friend in Leeds. Dunmore never had a home in Leeds.'],
+      [
+        { name: 'Dunmore', subkind: 'person' },
+        { name: 'Vance', subkind: 'person' },
+        { name: 'Leeds', subkind: 'place' },
+      ],
+    );
+    const beside = { a: 'Dunmore', type: 'lives_at', b: 'Leeds', quote: 'a friend in Leeds' };
+    const cut = { a: 'Dunmore', type: 'lives_at', b: 'Leeds', quote: 'a home in Leeds' };
+    const result = town.run([beside, cut]);
+    expect(result.kept).toEqual([]);
+    expect(result.dropped).toEqual([
+      { ...beside, reason: 'type not shown by the quote' },
+      { ...cut, reason: 'type not shown by the quote', rule: 'cue negated' },
+    ]);
+  });
+
+  it('does not make an author of someone who reviewed a title that is by another', () => {
+    const shelf = handCast(
+      ['Penn reviewed The Closed Harbour by Hale in the spring.'],
+      [
+        { name: 'Penn', subkind: 'person' },
+        { name: 'The Closed Harbour', subkind: 'work' },
+        { name: 'Hale', subkind: 'person' },
+      ],
+    );
+    const result = shelf.run([
+      { a: 'Penn', type: 'wrote', b: 'The Closed Harbour', quote: 'Penn reviewed The Closed Harbour' },
+      { a: 'Hale', type: 'wrote', b: 'The Closed Harbour', quote: 'The Closed Harbour by Hale' },
+    ]);
+    expect(kept(result)).toEqual([['Hale', 'wrote', 'The Closed Harbour']]);
+    expect(result.droppedLinks.map((item) => [item.a, item.reason])).toEqual([['Penn', 'type not shown by the quote']]);
+  });
+
+  it('reads a type from where the two ends stand: "not A but B", an author before a colon, a title of its author, a possessive', () => {
+    const result = TRADE.run([
+      { a: 'protection', type: 'contrasts_with', b: 'free trade', quote: 'It was not free trade that the towns wanted' },
+      { a: 'Arthur Penn', type: 'wrote', b: 'The Open Market', quote: 'Arthur Penn: The Open Market' },
+      { a: 'Ruth Hale', type: 'wrote', b: 'The Closed Harbour', quote: 'The Closed Harbour of Miss Ruth Hale' },
+      { a: 'Penn', type: 'wrote', b: 'Open Market', quote: 'sent her his Open Market' },
+    ]);
+    expect(result.droppedLinks).toEqual([]);
+    expect(kept(result)).toEqual([
+      ['protection', 'contrasts_with', 'free trade'],
+      ['Arthur Penn', 'wrote', 'The Open Market'],
+      ['Ruth Hale', 'wrote', 'The Closed Harbour'],
+      ['Arthur Penn', 'wrote', 'The Open Market'],
+    ]);
+  });
+
+  it('reads no structure for an end the sentence does not name: the wrong author of a title stays out', () => {
+    const result = TRADE.run([{ a: 'Ruth Hale', type: 'wrote', b: 'The Open Market', quote: 'Arthur Penn: The Open Market' }]);
+    expect(result.links).toEqual([]);
+    expect(result.droppedLinks.map((item) => item.reason)).toEqual(['type not shown by the quote']);
+  });
+
+  it('turns a link given the wrong way round when its type reads only one way, and says so', () => {
+    const result = TRADE.run([{ a: 'The Closed Harbour', type: 'wrote', b: 'Ruth Hale', quote: 'The Closed Harbour of Miss Ruth Hale' }]);
+    const id = TRADE.id;
+    expect(result.droppedLinks).toEqual([]);
+    expect(result.links).toMatchObject([
+      { a: 'Ruth Hale', type: 'wrote', b: 'The Closed Harbour', aEntity: id('Ruth Hale'), bEntity: id('The Closed Harbour'), reversed: true },
+    ]);
+    const right = TRADE.run([{ a: 'Ruth Hale', type: 'wrote', b: 'The Closed Harbour', quote: 'The Closed Harbour of Miss Ruth Hale' }]);
+    expect(right.links[0]).not.toHaveProperty('reversed');
+  });
+
+  it('never turns a link whose type could read both ways, nor a tie', () => {
+    const shaped = { a: 'Ruth Hale', type: 'influenced', b: 'The Open Market', quote: "Hale's praise shaped The Open Market" };
+    const result = TRADE.run([shaped]);
+    expect(result.links).toEqual([]);
+    expect(result.droppedLinks).toEqual([{ ...shaped, reason: 'type not shown by the quote', detail: 'ends do not fit the type' }]);
+    expect(TRADE.run([{ a: 'Dunmore', type: 'lives_at', b: 'Leeds', quote: 'Dunmore lived in Leeds for ten years' }]).kept).toHaveLength(1);
+    const tie = TRADE.run([{ a: 'Leeds', type: 'lives_at', b: 'Dunmore', quote: 'Dunmore lived in Leeds for ten years' }]);
+    expect(tie.kept).toEqual([]);
+    expect(tie.dropped.map((item) => [item.a, item.b, item.detail])).toEqual([['Leeds', 'Dunmore', 'ends do not fit the type']]);
+  });
+
+  it('lets a school of thought be set against a school or an idea, and nothing else be', () => {
+    const result = TRADE.run([
+      { a: 'mercantilism', type: 'contrasts_with', b: 'physiocracy', quote: 'Mercantilism, unlike physiocracy, prized bullion' },
+      { a: 'Penn', type: 'contrasts_with', b: 'Hale', quote: 'Penn, unlike Hale, prized neither' },
+    ]);
+    expect(kept(result)).toEqual([['mercantilism', 'contrasts_with', 'physiocracy']]);
+    expect(result.droppedLinks.map((item) => item.detail)).toEqual(['ends do not fit the type']);
+  });
+
+  it('drops a link or a tie whose cue the words around it deny, and keeps "not only"', () => {
+    const part = (quote: string) => ({ a: 'tariff', type: 'part_of', b: 'customs union', quote });
+    const result = TRADE.run([
+      part('A tariff is not a part of any customs union'),
+      part('A tariff is not only a part of the customs union'),
+      part('The tariff as a part of the customs union is hardly known'),
+      { a: 'Penn', type: 'member_of', b: 'Trade League', quote: 'Penn was never a member of the Trade League' },
+    ]);
+    expect(result.links.map((link) => link.quote.text)).toEqual(['A tariff is not only a part of the customs union']);
+    expect(result.droppedLinks.map((item) => [item.quote, item.reason, item.rule])).toEqual([
+      ['A tariff is not a part of any customs union', 'type not shown by the quote', 'cue negated'],
+      ['The tariff as a part of the customs union is hardly known', 'type not shown by the quote', 'cue negated'],
+    ]);
+    expect(result.kept).toEqual([]);
+    expect(result.dropped.map((item) => [item.reason, item.rule])).toEqual([['type not shown by the quote', 'cue negated']]);
+  });
+});
+
+describe('checkNonFictionLinks: what the whole book says of the ends', () => {
+  const { id, run } = HABITS;
+  const WROTE = { a: 'Clara Dunmore', type: 'wrote', b: 'The Quiet Engine', quote: 'described by Clara Dunmore in her essay The Quiet Engine' };
+  const STUDIES = { a: 'Clara Dunmore', type: 'studies_at', b: 'Harrow College', quote: 'Dunmore studied at Harrow College' };
+  const minor = (...names: string[]) => ({ minor: new Set(names.map((name) => id(name))) });
+
+  it('drops a link when the book files an end as something its type does not take, whatever the passage calls it', () => {
+    expect(run([WROTE], { subkinds: { [id('The Quiet Engine')]: 'work' } }).links).toHaveLength(1);
+    const result = run([WROTE], { subkinds: { [id('The Quiet Engine')]: 'concept' } });
+    expect(result.links).toEqual([]);
+    expect(result.droppedLinks).toEqual([{ ...WROTE, reason: 'type not shown by the quote', detail: 'ends do not fit the type' }]);
+  });
+
+  it('does not let what the book calls an end make up for what the passage calls it', () => {
+    const relation = { a: 'Stoics', type: 'wrote', b: 'willpower', quote: 'the doctrine of willpower, which the Stoics had taught' };
+    const result = run([relation], { subkinds: { [id('Stoics')]: 'person', [id('willpower')]: 'work' } });
+    expect(result.links).toEqual([]);
+    expect(result.droppedLinks[0]).toMatchObject({ detail: 'ends do not fit the type' });
+  });
+
+  it('drops a tie or a link with an end the cast leaves out, and says so', () => {
+    expect(run([WROTE, STUDIES]).droppedLinks).toEqual([]);
+    const result = run([WROTE, STUDIES], minor('Clara Dunmore'));
+    expect(result.links).toEqual([]);
+    expect(result.kept).toEqual([]);
+    expect(result.droppedLinks).toEqual([{ ...WROTE, reason: 'name not in the cast', rule: 'an end is a minor entry' }]);
+    expect(result.dropped).toEqual([{ ...STUDIES, reason: 'name not in the cast', rule: 'an end is a minor entry' }]);
+  });
+
+  it('tells an end the merge leaves out of the book from a name the passage never listed', () => {
+    const { names, placement } = HABITS;
+    const unplaced = Object.fromEntries(Object.entries(placement).filter(([key]) => key !== 'the quiet engine'));
+    const absent = { ...WROTE, b: 'The Loud Engine' };
+    const result = checkNonFictionLinks(
+      [WROTE, absent],
+      { id: 'c1p1', text: ESSAY_BLOCKS[0].join('\n') },
+      nonFictionLinksCast(names, { placement: unplaced }),
+      unplaced,
+    );
+    expect(result.links).toEqual([]);
+    expect(result.droppedLinks).toEqual([
+      { ...WROTE, reason: 'name not in the cast', rule: 'an end is a minor entry' },
+      { ...absent, reason: 'name not in the cast' },
+    ]);
+  });
+
+  it('keeps a link between two entries the book names once each: how often a name stands is no reason to drop what the book states', () => {
+    const { names, placement } = HABITS;
+    const once = { entries: names.entries.map((entry) => ({ ...entry, mentions: 1 })) };
+    const result = checkNonFictionLinks(
+      [WROTE],
+      { id: 'c1p1', text: ESSAY_BLOCKS[0].join('\n') },
+      nonFictionLinksCast(once, { placement }),
+      placement,
+    );
+    expect(result.links.map((link) => link.type)).toEqual(['wrote']);
+  });
+
+  it('leaves an entry the cast leaves out off the list sent to the model, and still knows its name', () => {
+    const { names, placement } = TRADE;
+    const all = nonFictionLinksCast(names, { placement }).lines;
+    const entries = nonFictionLinksCast(names, { placement, minor: new Set([TRADE.id('Leeds')]) });
+    expect(all.at(-1)).toBe('Leeds (place)');
+    expect(entries.lines).toEqual(all.slice(0, -1));
+    expect(entries.lookup.get('leeds')).toBe('Leeds');
+    const refiled = nonFictionLinksCast(names, { placement, subkinds: { [TRADE.id('Leeds')]: 'organisation' } });
+    expect(refiled.lines).toEqual(all);
+    const unplaced = Object.fromEntries(Object.entries(placement).filter(([key]) => key !== 'leeds'));
+    expect(nonFictionLinksCast(names, { placement: unplaced }).lines).toEqual(all.slice(0, -1));
+    expect(nonFictionLinksCast(names).lines).toEqual(all);
+  });
+});
+
+describe('nonFictionLinkMinor', () => {
+  const placement = { c1p1: { alpha: 0, beta: 1, gamma: 2 }, c2p1: { beta: 1, delta: 3, epsilon: 4 } };
+  const group = (id: number, members = [id]) => ({ id, kind: 'idea' as const, name: String(id), members });
+
+  it('holds the entities the merge places and no entry of the cast has, a joined member not among them', () => {
+    expect([...nonFictionLinkMinor({ placement }, { cast: [group(0), group(1, [1, 3])] })].sort()).toEqual([2, 4]);
+    expect(nonFictionLinkMinor({ placement }, { cast: [group(0), group(1), group(2), group(3), group(4)] }).size).toBe(0);
+  });
+});
+
+describe('nonFictionLinkable', () => {
+  const { names, placement, id } = HABITS;
+  const passage = { text: ESSAY_BLOCKS[0].join('\n') };
+  const linkable = (minor: string[], text = passage) =>
+    nonFictionLinkable(text, nonFictionLinksCast(names, { placement, minor: new Set(minor.map((name) => id(name))) }), placement);
+  const all = names.entries.map((entry) => entry.name);
+
+  it('is true when a paragraph names two entries, and false when no paragraph does', () => {
+    expect(linkable([])).toBe(true);
+    expect(linkable([], { text: 'Willpower is a muscle.\nA habit loop needs no effort.\nDunmore said so.' })).toBe(false);
+    expect(linkable([], { text: 'Willpower is a muscle. A habit loop needs no effort.' })).toBe(true);
+    expect(linkable([], { text: 'Clara Dunmore was known to all as Dunmore.' })).toBe(false);
+  });
+
+  it('is false when the two entries a paragraph names are one entity of the book', () => {
+    const text = { text: 'Willpower is a muscle. A habit loop needs no effort.' };
+    const same = { ...placement, [nameKey('habit loop')]: id('willpower') };
+    expect(nonFictionLinkable(text, nonFictionLinksCast(names, { placement: same }), same)).toBe(false);
+    expect(nonFictionLinkable(text, nonFictionLinksCast(names, { placement }), placement)).toBe(true);
+  });
+
+  it('is false when every entry but one is left out of the cast, and true while two are in it', () => {
+    expect(linkable(all.slice(1))).toBe(false);
+    expect(linkable(all.slice(2))).toBe(true);
+  });
+});
+
+describe('nonFictionLinksAiStep', () => {
+  const step = nonFictionLinksAiStep();
+  const cast = essayCast();
+  const results = {
+    text: { book: cast.text },
+    names: Object.fromEntries(cast.names),
+    merge: { book: cast.merge },
+    review: { cast: cast.review },
+  };
+
+  it('is the ties step of the story pipeline in id, slot and what it reads', () => {
+    expect(step).toMatchObject({ id: 'ties', version: 2, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
+    expect(step.sequential).toBeUndefined();
+    expect(step.units(fakeStepContext(results))).toEqual([{ id: 'c1p1' }, { id: 'c2p1' }]);
+    expect(step.units(fakeStepContext({ ...results, names: { c2p1: cast.names.get('c2p1') } }))).toEqual([{ id: 'c2p1' }]);
+  });
+
+  it('fingerprints the request of each passage', () => {
+    const ctx = fakeStepContext(results);
+    expect(step.fingerprint(ctx, { id: 'c1p1' })).toBe(step.fingerprint(ctx, { id: 'c1p1' }));
+    expect(step.fingerprint(ctx, { id: 'c1p1' })).not.toBe(step.fingerprint(ctx, { id: 'c2p1' }));
+  });
+
+  it('asks once per passage and files ties and links apart', async () => {
+    const ctx = fakeStepContext(results, () =>
+      JSON.stringify({ relations: [...GOOD_TWO, { a: 'Dunmore', type: 'enemy_of', b: 'Vance', quote: 'Vance was a member' }] }),
+    );
+    const result = (await step.run(ctx, { id: 'c2p1' })) as NonFictionTiesResult;
+    expect(ctx.requests).toHaveLength(1);
+    expect(ctx.requests[0].system).toBe(NON_FICTION_LINKS_SYSTEM);
+    expect(result.kept.map((tie) => tie.type)).toEqual(['member_of', 'lives_at']);
+    expect(result.links.map((link) => link.type)).toEqual(['example_of', 'founded']);
+    expect(result.dropped.map((item) => item.type)).toEqual(['enemy_of']);
+  });
+
+  it('asks nothing of a passage with fewer than two entries', async () => {
+    const one = essayCast({ c1p1: [{ name: 'willpower', subkind: 'concept' }], c2p1: [] });
+    const ctx = fakeStepContext({
+      text: { book: one.text },
+      names: Object.fromEntries(one.names),
+      merge: { book: one.merge },
+      review: { cast: one.review },
+    });
+    expect(await step.run(ctx, { id: 'c1p1' })).toEqual({ passage: 'c1p1', narrator: null, kept: [], dropped: [], links: [], droppedLinks: [] });
+    expect(ctx.requests).toEqual([]);
+  });
+
+  /** Stored results written by hand: one passage, each entry its own entity and its own cast entry. */
+  function stored(text: string, entries: (HandEntry & { mentions?: number })[], merge: Record<string, unknown> = {}) {
+    const hand = handCast([text], entries);
+    const names = { ...hand.names, entries: hand.names.entries.map((entry, index) => ({ ...entry, mentions: entries[index].mentions })) };
+    return {
+      text: { book: { passages: [{ id: 'c1p1', text }], noteRanges: {} } },
+      names: { c1p1: names },
+      merge: { book: { placement: { c1p1: hand.placement }, subkinds: {}, definitions: {}, ...merge } },
+      review: { cast: { cast: entries.map((_, index) => ({ id: index, members: [index] })) } },
+    };
+  }
+  const EMPTY = { passage: 'c1p1', narrator: null, kept: [], dropped: [], links: [], droppedLinks: [] };
+  const PAIR: HandEntry[] = [
+    { name: 'willpower', subkind: 'concept' },
+    { name: 'habit loop', subkind: 'term' },
+  ];
+
+  it('asks nothing of a passage in which no paragraph names two entries, and asks one in which a paragraph does', async () => {
+    const reply = () => JSON.stringify({ relations: [] });
+    const apart = fakeStepContext(stored('Willpower is a muscle. Willpower tires.\nA habit loop needs no effort.', PAIR), reply);
+    expect(await step.run(apart, { id: 'c1p1' })).toEqual(EMPTY);
+    expect(apart.requests).toEqual([]);
+    const together = fakeStepContext(stored('Willpower is a muscle. A habit loop needs no effort.', PAIR), reply);
+    expect(await step.run(together, { id: 'c1p1' })).toEqual(EMPTY);
+    expect(together.requests).toHaveLength(1);
+  });
+
+  it('asks nothing of a book in a language without cue words, where no relation could be kept', async () => {
+    const german = fakeStepContext(results, () => JSON.stringify({ relations: GOOD_ONE }), { text: { language: 'de' } as never });
+    expect(await step.run(german, { id: 'c1p1' })).toEqual(EMPTY);
+    expect(german.requests).toEqual([]);
+  });
+
+  it('checks against the whole book: what the merge calls an end, and what the merge or the cast leaves out', async () => {
+    const text = 'A habit loop, unlike willpower, needs no effort. Clara Dunmore wrote The Quiet Engine. Clara Dunmore wrote little else.';
+    const entries = [
+      { name: 'willpower', subkind: 'concept' as const, mentions: 1 },
+      { name: 'habit loop', subkind: 'term' as const, mentions: 1 },
+      { name: 'Clara Dunmore', subkind: 'person' as const, mentions: 2 },
+      { name: 'The Quiet Engine', subkind: 'work' as const, mentions: 1 },
+    ];
+    const relations = [
+      { a: 'willpower', type: 'contrasts_with', b: 'habit loop', quote: 'A habit loop, unlike willpower, needs no effort' },
+      { a: 'Clara Dunmore', type: 'wrote', b: 'The Quiet Engine', quote: 'Clara Dunmore wrote The Quiet Engine' },
+    ];
+    const reply = () => JSON.stringify({ relations });
+    const ctx = fakeStepContext(stored(text, entries), reply);
+    const result = (await step.run(ctx, { id: 'c1p1' })) as NonFictionLinksResult;
+    expect(result.links.map((link) => link.type)).toEqual(['contrasts_with', 'wrote']);
+    expect(result.droppedLinks).toEqual([]);
+
+    const other = fakeStepContext(stored(text, entries, { subkinds: { 3: 'concept' } }), reply);
+    const refiled = (await step.run(other, { id: 'c1p1' })) as NonFictionLinksResult;
+    expect(refiled.links.map((link) => link.type)).toEqual(['contrasts_with']);
+    expect(refiled.droppedLinks.map((item) => item.detail)).toEqual(['ends do not fit the type']);
+    expect(other.requests[0]).toEqual(ctx.requests[0]);
+
+    const left = stored(text, entries);
+    left.review.cast.cast.splice(2, 1);
+    const flagged = fakeStepContext(left, reply);
+    const without = (await step.run(flagged, { id: 'c1p1' })) as NonFictionLinksResult;
+    expect(without.links.map((link) => link.type)).toEqual(['contrasts_with']);
+    expect(without.droppedLinks.map((item) => [item.type, item.reason, item.rule])).toEqual([
+      ['wrote', 'name not in the cast', 'an end is a minor entry'],
+    ]);
+    expect(flagged.requests[0].user).not.toContain('Clara Dunmore (person)');
+    expect(flagged.requests[0].user).toContain('The Quiet Engine (work)');
+
+    const gone = stored(text, entries);
+    delete (gone.merge.book.placement.c1p1 as Record<string, number>)['habit loop'];
+    const unplaced = fakeStepContext(gone, reply);
+    const fewer = (await step.run(unplaced, { id: 'c1p1' })) as NonFictionLinksResult;
+    expect(fewer.links.map((link) => link.type)).toEqual(['wrote']);
+    expect(fewer.droppedLinks.map((item) => [item.type, item.rule])).toEqual([['contrasts_with', 'an end is a minor entry']]);
+    expect(unplaced.requests[0].user).not.toContain('habit loop (term)');
+
+    const prints = [ctx, other, flagged, unplaced].map((item) => step.fingerprint(item, { id: 'c1p1' }));
+    expect(new Set(prints).size).toBe(4);
+  });
+});

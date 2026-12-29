@@ -4,7 +4,7 @@ import { gunzipSync } from 'zlib';
 
 import { STORY_TEXT_EXTRACTION_VERSION } from '../text/extraction-version';
 import { extractBookText } from '../text/foliate-book-text';
-import { storySections, storyTextKey } from '../text/story-sections';
+import { storySections, storyTextKey, type StorySection } from '../text/story-sections';
 import type { BookText } from '../text/book-text.types';
 import { textStep, type TextStepResult } from '../pipeline/text-step';
 
@@ -48,4 +48,21 @@ export function publicDomainText(): Promise<{ book: BookText; text: TextStepResu
     return { book, text: textStep(book, sections, storyTextKey(book, sections, STORY_TEXT_EXTRACTION_VERSION)) };
   })();
   return cached;
+}
+
+let nonFiction: Promise<{ book: BookText; sections: StorySection[]; key: string }> | null = null;
+
+/** The non-fiction fixture (On Liberty) as a build reads it: the book, its story sections and its text key. Read once per test file. */
+export function nonFictionFixture(): Promise<{ book: BookText; sections: StorySection[]; key: string }> {
+  nonFiction ??= (async () => {
+    const book = await extractBookText(join(FIXTURES_DIR, 'on-liberty.epub'));
+    const sections = storySections(book);
+    return { book, sections, key: storyTextKey(book, sections, STORY_TEXT_EXTRACTION_VERSION) };
+  })();
+  return nonFiction;
+}
+
+/** The hand reference for the non-fiction fixture, as stored. */
+export function nonFictionHandReference(): unknown {
+  return JSON.parse(readFileSync(join(FIXTURES_DIR, 'public-domain', 'on-liberty.hand.json'), 'utf8'));
 }

@@ -47,6 +47,7 @@ export function carriedGuide(
     fixesRevision: 0,
     sections: target.sections.map(({ s, title, chars, h }) => ({ s, title, chars, h })),
     ...body,
+    ...(guide.variant ? { variant: guide.variant } : {}),
   };
   return {
     payload,

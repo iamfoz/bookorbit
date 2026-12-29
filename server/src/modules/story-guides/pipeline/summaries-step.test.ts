@@ -9,9 +9,11 @@ import {
   SUMMARIES_REWRITE_SYSTEM,
   SUMMARIES_SCHEMA,
   SUMMARIES_SYSTEM,
+  STORY_SUMMARY_WORDING,
   readSummaryAnswer,
   summariesAiStep,
   summariesRequest,
+  summariesRewriteRequest,
   summaryProblem,
   writeSummary,
 } from './summaries-step';
@@ -303,4 +305,42 @@ it('repairs a French summary containing a decomposed spelling of a name that app
   expect(french.requests.every((request) => request.system.includes(' in French.'))).toBe(true);
   const fingerprints = ['en', 'es', 'hu', 'fr'].map((language) => step.fingerprint(ctx(language), unit));
   expect(new Set(fingerprints).size).toBe(4);
+});
+
+describe('the optional wording', () => {
+  const { text, merge } = cabman();
+  const through = { chapter: 1, part: null };
+  const later = laterNames(0, text, merge);
+  const chapter = text.passages[0].text;
+
+  it('writes the same requests and result with the story wording as with none given', async () => {
+    const answers = [reply('Jeff, who is Jefferson Hope, drives a cab.'), reply('Jeff drives a cab.')];
+    const plain = fakeStepContext({}, (_, index) => answers[index]);
+    const worded = fakeStepContext({}, (_, index) => answers[index]);
+    const result = await writeSummary(plain, through, chapter, null, later);
+    expect(result).toMatchObject({ text: 'Jeff drives a cab.', rewritten: true });
+    expect(await writeSummary(worded, through, chapter, null, later, STORY_SUMMARY_WORDING)).toEqual(result);
+    expect(worded.requests).toEqual(plain.requests);
+    expect(STORY_SUMMARY_WORDING).toEqual({
+      request: summariesRequest,
+      rewriteRequest: summariesRewriteRequest,
+      read: readSummaryAnswer,
+      problem: summaryProblem,
+    });
+  });
+
+  it('asks, reads, checks and rewrites through another wording when one is given', async () => {
+    const wording = {
+      request: (...args: Parameters<typeof summariesRequest>) => ({ ...summariesRequest(...args), system: 'other system' }),
+      rewriteRequest: (...args: Parameters<typeof summariesRewriteRequest>) => ({ ...summariesRewriteRequest(...args), system: 'other rewrite' }),
+      read: (answer: Record<string, unknown>) => (typeof answer.gist === 'string' ? answer.gist : null),
+      problem: (summary: string) => (summary.includes('cab') ? { reason: 'too-long' as const, detail: 'names a cab' } : null),
+    };
+    const answers = ['{"gist": "Jeff drives a cab."}', '{"gist": "Jeff drives, though he is Jefferson Hope."}'];
+    const ctx = fakeStepContext({}, (_, index) => answers[index]);
+    const result = await writeSummary(ctx, through, chapter, null, later, wording);
+    expect(ctx.requests.map((request) => request.system)).toEqual(['other system', 'other rewrite']);
+    expect(ctx.requests[1].user).toContain('names a cab');
+    expect(result).toEqual({ through, text: 'Jeff drives, though he is Jefferson Hope.', dropped: null, rewritten: true });
+  });
 });

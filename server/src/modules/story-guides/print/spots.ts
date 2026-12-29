@@ -25,7 +25,7 @@ export interface StorySpot {
 }
 
 type Entry = StoryGuideEntity | StoryGuideJoin;
-type GuideBody = Pick<StoryGuidePayloadV1, 'entities' | 'ties' | 'summaries'>;
+type GuideBody = Pick<StoryGuidePayloadV1, 'entities' | 'ties' | 'summaries' | 'links'>;
 
 /** One key for one place: anchors of one text with the same key have the same quote. */
 export function anchorKey(anchor: StoryGuideAnchor): string {
@@ -68,6 +68,11 @@ export function guideAnchors(guide: GuideBody): StoryGuideAnchor[] {
     tie.quotes.forEach(visit);
   }
   for (const summary of guide.summaries ?? []) visit(summary.through);
+  for (const entity of guide.entities) (entity.defined ?? []).forEach(visit);
+  for (const link of guide.links ?? []) {
+    visit(link.at);
+    link.quotes.forEach(visit);
+  }
   return [...anchors.values()].sort(compareAnchors);
 }
 
