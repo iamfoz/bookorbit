@@ -6,7 +6,7 @@ import type { RequestUser } from '../../common/types/request-user';
 import { isUniqueViolation } from '../../common/utils/db-error.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import type { AiArtifactRow, AiJobRow } from '../../db/schema';
-import { AiJobFailure, slotsOf, type AiFeature, type AiRefusal, type AiSubject } from './ai-feature';
+import { AiJobFailure, pipelineOf, slotsOf, type AiFeature, type AiRefusal, type AiSubject } from './ai-feature';
 import { AiFeatureRegistry } from './ai-feature.registry';
 import { artifactPayload } from './ai-artifact-payload';
 import { AiArtifactRepository, type AiArtifactInfo, type AiArtifactReplaceResult, type AiArtifactWithin } from './ai-artifact.repository';
@@ -119,10 +119,11 @@ export class AiJobsService {
     const artifact = await this.artifacts.findInfo(feature.id, subject.key);
     if (input.firstBuildId && artifact) return { kind: 'refused', refusal: { reason: 'already-guide' } };
     const models = await this.currentModels(feature);
+    const pipeline = pipelineOf(feature, subject);
     if (input.kind === 'rebuild' && !artifact) return { kind: 'refused', refusal: { reason: 'no-artifact' } };
     if (
       input.kind === 'update' &&
-      !(artifact && !artifact.origin && (artifact.pipeline !== feature.pipeline || modelsChanged(artifact.models, models, slotsOf(feature))))
+      !(artifact && !artifact.origin && (artifact.pipeline !== pipeline || modelsChanged(artifact.models, models, slotsOf(feature))))
     ) {
       return { kind: 'refused', refusal: { reason: artifact ? 'up-to-date' : 'no-artifact' } };
     }
@@ -138,7 +139,7 @@ export class AiJobsService {
       kind: input.kind,
       subjectKey: subject.key,
       subjectRef: input.subjectRef,
-      pipeline: feature.pipeline,
+      pipeline,
       generation,
       requestedBy: input.actor.id,
       estimate,

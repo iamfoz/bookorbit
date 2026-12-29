@@ -119,6 +119,8 @@ export interface AiFeature<Subject extends AiSubject = AiSubject, Artifact = unk
   formats: number[];
   /** Bumped by any step change; artifacts from another pipeline are outdated. */
   pipeline: string;
+  /** For a feature whose subjects are built by more than one pipeline: the subject's own. Without it, every subject has `pipeline`. */
+  pipelineFor?(subject: Subject): string;
   /** In order: a step comes after every step it depends on. */
   steps: AiStep<Subject>[];
   /** Needed to request a job and checked again while it runs. Superusers always pass. */
@@ -171,6 +173,11 @@ export class AiJobPause extends Error {
   ) {
     super(message ?? reason);
   }
+}
+
+/** The pipeline a subject is built by. */
+export function pipelineOf<Subject extends AiSubject>(feature: Pick<AiFeature<Subject>, 'pipeline' | 'pipelineFor'>, subject: Subject): string {
+  return feature.pipelineFor?.(subject) ?? feature.pipeline;
 }
 
 /** The slots a feature's steps send requests on. */

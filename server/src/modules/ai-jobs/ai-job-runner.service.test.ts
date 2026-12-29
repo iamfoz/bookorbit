@@ -1,5 +1,6 @@
 import { gunzipSync } from 'zlib';
 
+import type { AiFeature } from './ai-feature';
 import { allowedMissing, type AiRunOutcome } from './ai-job-runner.service';
 import { AI_JOBS_PROVIDER_DOWN_GIVE_UP_RUNS, AI_JOBS_STATE_CHECK_MS, AI_JOBS_STORAGE_RETRY_DELAYS_MS } from './ai-jobs.constants';
 import { AiError, type AiRequest } from './ai-jobs.ports';
@@ -32,6 +33,17 @@ describe('AiJobRunner', () => {
     expect(outcome.artifact.models).toEqual(h.portsState.models);
     expect(h.jobState.models).toEqual(h.portsState.models);
     expect(h.portsState.reserved.has(row.id)).toBe(true);
+  });
+
+  it("stores the artifact under the subject's pipeline for a feature that names one per subject", async () => {
+    const h = createRunnerHarness();
+    (h.feature as AiFeature).pipelineFor = (subject) => `own-${subject.key}`;
+    const row = h.job(2);
+    const outcome = await h.run(row);
+    expect(outcome.kind).toBe('completed');
+    if (outcome.kind !== 'completed') return;
+    expect(outcome.artifact.pipeline).toBe(`own-${row.subjectKey}`);
+    expect(outcome.artifact.pipeline).not.toBe(h.feature.pipeline);
   });
 
   it('sends each request on the step slot for the job, and records its usage', async () => {

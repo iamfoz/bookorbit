@@ -6,6 +6,7 @@ import { AuditAction, AuditResource } from '@bookorbit/types';
 import type { AiArtifactRow, AiJobRow } from '../../db/schema';
 import type { AuditEventPayload } from '../audit/audit-events.service';
 import type { AiArtifactInfo } from './ai-artifact.repository';
+import type { AiFeature } from './ai-feature';
 import { AI_JOBS_FAILED_VISIBLE_MS } from './ai-jobs.constants';
 import { AiJobsService, modelsChanged } from './ai-jobs.service';
 import { fakeRef } from './testing/fake-ai-feature';
@@ -114,6 +115,24 @@ describe('AiJobsService.request', () => {
     await s.request('update');
     expect(s.jobs.create).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'update', generation: 3 }));
     s.artifacts.findInfo.mockResolvedValue(artifact({ generation: 3, models: { ...MODELS, careful: { connectionId: 2, model: 'careful-model' } } }));
+    expect((await s.request('update')).kind).toBe('created');
+  });
+
+  it('stores the pipeline of the subject, and judges an update by it, for a feature that names one per subject', async () => {
+    const s = makeService();
+    const plain = await s.request('build');
+    expect(plain.kind).toBe('created');
+    expect(s.jobs.create).toHaveBeenLastCalledWith(expect.objectContaining({ pipeline: 'fake-1' }));
+
+    const pipelineFor = vi.fn((subject: { key: string }) => `own-${subject.key}`);
+    (s.h.feature as AiFeature).pipelineFor = pipelineFor;
+    await s.request('build');
+    expect(pipelineFor).toHaveBeenCalledWith(expect.objectContaining({ key: s.key }));
+    expect(s.jobs.create).toHaveBeenLastCalledWith(expect.objectContaining({ pipeline: `own-${s.key}` }));
+
+    s.artifacts.findInfo.mockResolvedValue(artifact({ pipeline: `own-${s.key}` }));
+    expect(await s.request('update')).toEqual({ kind: 'refused', refusal: { reason: 'up-to-date' } });
+    s.artifacts.findInfo.mockResolvedValue(artifact({ pipeline: 'fake-1' }));
     expect((await s.request('update')).kind).toBe('created');
   });
 
