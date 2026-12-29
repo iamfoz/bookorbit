@@ -3,8 +3,11 @@ import { computed, ref, watch } from 'vue'
 import { AlertTriangle, Loader2 } from '@lucide/vue'
 import { DialogContent, DialogDescription, DialogOverlay, DialogPortal, DialogRoot, DialogTitle } from 'reka-ui'
 
+import type { StoryGuideVariant } from '@bookorbit/types'
+
 import { Button } from '@/components/ui/button'
 import type { StoryGuideConfirmation, StoryGuideConfirmationChoice } from '../lib/story-guide-confirmation'
+import StoryGuideVariantChoice from './StoryGuideVariantChoice.vue'
 
 const props = defineProps<{
   confirmation: StoryGuideConfirmation | null
@@ -12,9 +15,11 @@ const props = defineProps<{
   busyChoice: string | null
   /** Where focus goes when the dialog closes: the control that opened it, when it is still there. */
   returnFocus?: () => HTMLElement | null
+  /** For a build or a rebuild: the kind of guide it makes, which the person may change. Absent, nothing is asked. */
+  variant?: StoryGuideVariant | null
 }>()
 
-const emit = defineEmits<{ choose: [choice: StoryGuideConfirmationChoice]; close: [] }>()
+const emit = defineEmits<{ choose: [choice: StoryGuideConfirmationChoice]; close: []; 'update:variant': [variant: StoryGuideVariant] }>()
 
 /** Kept while the dialog closes, so its text does not vanish before it does. */
 const shown = ref<StoryGuideConfirmation | null>(props.confirmation)
@@ -56,6 +61,10 @@ function handleOpenChange(open: boolean) {
   if (!open && props.busyChoice === null) emit('close')
 }
 
+function handleVariant(next: StoryGuideVariant) {
+  emit('update:variant', next)
+}
+
 function handleChoice(choice: StoryGuideConfirmationChoice) {
   if (props.busyChoice !== null) return
   if (choice.action) emit('choose', choice)
@@ -85,6 +94,7 @@ function handleChoice(choice: StoryGuideConfirmationChoice) {
             <p v-if="shown.estimate" class="mt-2 text-sm tabular-nums text-foreground" data-testid="story-guide-confirmation-estimate">
               {{ shown.estimate }}
             </p>
+            <StoryGuideVariantChoice v-if="variant" :model-value="variant" :disabled="busyChoice !== null" @update:model-value="handleVariant" />
           </div>
         </div>
         <div class="mt-6 flex gap-2" :class="stacked ? 'flex-col' : 'flex-col-reverse sm:flex-row sm:justify-end'">

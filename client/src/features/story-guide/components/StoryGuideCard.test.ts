@@ -509,6 +509,72 @@ describe('StoryGuideCard', () => {
       expect(header(wrapper)).toMatchObject({ state: 'waiting', line: 'Queued' })
     })
 
+    function pickedVariant(): string | undefined {
+      return [...(dialog()?.querySelectorAll<HTMLInputElement>('[data-testid="story-guide-variant"] input') ?? [])].find((input) => input.checked)
+        ?.value
+    }
+
+    function pickVariant(variant: 'fiction' | 'nonfiction') {
+      const input = dialog()?.querySelector<HTMLInputElement>(`[data-variant="${variant}"]`)
+      if (!input) throw new Error(`No choice "${variant}"`)
+      input.checked = true
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+
+    it('Build asks what kind of book it is, and sends a pick that differs from none', async () => {
+      vi.mocked(storyGuideApi.buildStoryGuide).mockResolvedValue(
+        status({ job: { kind: 'build', state: 'queued', position: 1, variant: 'nonfiction' } }),
+      )
+      const wrapper = await mountCard(status())
+      await wrapper.get('[data-testid="story-guide-build"]').trigger('click')
+      await flushPromises()
+      expect(pickedVariant()).toBe('fiction')
+      pickVariant('nonfiction')
+      await flushPromises()
+      expect(pickedVariant()).toBe('nonfiction')
+      choose('Build')
+      await flushPromises()
+      expect(storyGuideApi.buildStoryGuide).toHaveBeenCalledWith(7, 812, 'build', 'nonfiction')
+    })
+
+    it("Build starts on what the server read from the book's genres, and forgets a pick that was cancelled", async () => {
+      vi.mocked(storyGuideApi.buildStoryGuide).mockResolvedValue(status({ job: { kind: 'build', state: 'queued', position: 1 } }))
+      const wrapper = await mountCard(status({ variant: { suggested: 'nonfiction' } }))
+      await openFromMenu(wrapper, 'Build story guide')
+      expect(pickedVariant()).toBe('nonfiction')
+      pickVariant('fiction')
+      await flushPromises()
+      choose('Cancel')
+      await flushPromises()
+      await openFromMenu(wrapper, 'Build story guide')
+      expect(pickedVariant()).toBe('nonfiction')
+      choose('Build')
+      await flushPromises()
+      expect(storyGuideApi.buildStoryGuide).toHaveBeenCalledWith(7, 812, 'build', 'nonfiction')
+    })
+
+    it('Rebuild starts on what the guide is, and can change it', async () => {
+      vi.mocked(storyGuideApi.buildStoryGuide).mockResolvedValue(status({ guide: GUIDE, job: { kind: 'rebuild', state: 'queued', position: 1 } }))
+      const wrapper = await mountCard(status({ guide: { ...GUIDE, variant: 'nonfiction' } }))
+      await openFromMenu(wrapper, 'Rebuild from scratch')
+      expect(pickedVariant()).toBe('nonfiction')
+      pickVariant('fiction')
+      await flushPromises()
+      choose('Rebuild')
+      await flushPromises()
+      expect(storyGuideApi.buildStoryGuide).toHaveBeenCalledWith(7, 812, 'rebuild', 'fiction')
+    })
+
+    it('Update, Delete and Stop ask nothing about the kind of book', async () => {
+      const wrapper = await mountCard(status({ guide: { ...GUIDE, outdated: true }, updateEstimate: { minutes: 2, cost: 0.03 } }))
+      await openFromMenu(wrapper, 'Update story guide')
+      expect(dialog()?.querySelector('[data-testid="story-guide-variant"]')).toBeNull()
+      choose('Cancel')
+      await flushPromises()
+      await openFromMenu(wrapper, 'Delete story guide')
+      expect(dialog()?.querySelector('[data-testid="story-guide-variant"]')).toBeNull()
+    })
+
     it('Cancel in a confirmation sends nothing', async () => {
       const wrapper = await mountCard(status())
       await openFromMenu(wrapper, 'Build story guide')

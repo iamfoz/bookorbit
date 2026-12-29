@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { StoryGuideStatus } from '@bookorbit/types'
 
-import { storyGuideBuildView } from './story-guide-build-view'
+import { storyGuideBuildView, storyGuideVariantChoice } from './story-guide-build-view'
 import { storyGuidePresentation } from './story-guide-presentation'
 
 function status(overrides: Partial<StoryGuideStatus> = {}): StoryGuideStatus {
@@ -87,5 +87,21 @@ describe('storyGuideBuildView', () => {
 
   it('reports a status that could not be read', () => {
     expect(view(null)).toEqual({ kind: 'failed' })
+  })
+})
+
+describe('storyGuideVariantChoice', () => {
+  it('is a story unless the guide or the server says otherwise', () => {
+    expect(storyGuideVariantChoice(null)).toBe('fiction')
+    expect(storyGuideVariantChoice(status())).toBe('fiction')
+    expect(storyGuideVariantChoice(status({ guide: GUIDE }))).toBe('fiction')
+  })
+
+  it("takes what the server read from the book's genres and tags", () => {
+    expect(storyGuideVariantChoice(status({ variant: { suggested: 'nonfiction' } }))).toBe('nonfiction')
+  })
+
+  it('takes what the guide already is', () => {
+    expect(storyGuideVariantChoice(status({ guide: { ...GUIDE, variant: 'nonfiction' } }))).toBe('nonfiction')
   })
 })

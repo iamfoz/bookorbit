@@ -1,4 +1,4 @@
-import type { StoryGuideStatus } from '@bookorbit/types'
+import type { StoryGuideStatus, StoryGuideVariant } from '@bookorbit/types'
 
 import { i18n } from '@/i18n'
 import { buildsStartTime } from '@/features/ai/lib/ai-hours'
@@ -32,6 +32,14 @@ export type StoryGuideBuildView =
   | { kind: 'unavailable' }
   /** The status could not be read; asking again may work. */
   | { kind: 'failed' }
+
+/**
+ * The kind of guide a build or rebuild makes unless the person picks the other: what the guide
+ * already is, else what the server read from the book's genres and tags, else a story.
+ */
+export function storyGuideVariantChoice(status: StoryGuideStatus | null): StoryGuideVariant {
+  return status?.guide?.variant ?? status?.variant?.suggested ?? 'fiction'
+}
 
 export function storyGuideBuildView(input: {
   answered: boolean

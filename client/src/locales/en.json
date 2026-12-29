@@ -10638,6 +10638,13 @@
           "publish": "Publish to Guide Hub…",
           "copyLink": "Copy Guide Hub link"
         },
+        "variant": {
+          "label": "Kind of book",
+          "story": "Story",
+          "nonFiction": "Non-fiction",
+          "storyHint": "Characters, places and what happens in each chapter.",
+          "nonFictionHint": "Key terms, people and works, and the argument of each chapter."
+        },
         "confirm": {
           "estimate": "{count, plural, one {About # minute.} other {About # minutes.}}",
           "estimateCostNoTime": "About {cost}. The time shows after the first finished build.",

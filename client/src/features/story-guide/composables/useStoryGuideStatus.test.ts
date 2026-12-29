@@ -664,3 +664,101 @@ describe('useStoryGuideStatus', () => {
     expect(api().presentation.value.menu).toEqual(['build'])
   })
 })
+
+describe('useStoryGuideStatus and the kind of guide', () => {
+  const build = vi.mocked(storyGuideApi.buildStoryGuide)
+  const queued = (kind: 'build' | 'rebuild' | 'update') => status({ job: { kind, state: 'queued', position: 1 } })
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    mocks.permissions = new Set(['library_generate_story_guide'])
+    mocks.features = ['story-guides']
+    mocks.storyGuides = { building: true, served: true }
+    mocks.ensureAppInfo.mockReset().mockResolvedValue()
+    getStatus.mockReset()
+    build.mockReset()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('preselects a story, what the server suggests, or what the guide is', async () => {
+    getStatus.mockResolvedValueOnce(fresh(status()))
+    const plain = mountStatus()
+    await flushPromises()
+    expect(plain.api().variant.value).toBe('fiction')
+
+    getStatus.mockResolvedValueOnce(fresh(status({ variant: { suggested: 'nonfiction' } })))
+    const suggested = mountStatus()
+    await flushPromises()
+    expect(suggested.api().variant.value).toBe('nonfiction')
+
+    getStatus.mockResolvedValueOnce(fresh(status({ guide: { ...GUIDE, variant: 'nonfiction' } })))
+    const built = mountStatus()
+    await flushPromises()
+    expect(built.api().variant.value).toBe('nonfiction')
+  })
+
+  it('sends a suggestion left as preselected, and no variant where nothing is suggested or picked', async () => {
+    build.mockResolvedValue(queued('build'))
+    getStatus.mockResolvedValueOnce(fresh(status({ variant: { suggested: 'nonfiction' } })))
+    const suggested = mountStatus()
+    await flushPromises()
+    await suggested.api().perform('build')
+    expect(build).toHaveBeenLastCalledWith(7, 812, 'build', 'nonfiction')
+
+    getStatus.mockResolvedValueOnce(fresh(status()))
+    const plain = mountStatus()
+    await flushPromises()
+    await plain.api().perform('build')
+    expect(build.mock.lastCall).toEqual([7, 812, 'build'])
+  })
+
+  it('sends the picked variant with a build and a rebuild, once', async () => {
+    getStatus.mockResolvedValue(fresh(status()))
+    build.mockResolvedValueOnce(status({ guide: { ...GUIDE, variant: 'nonfiction' } }))
+    const { api } = mountStatus()
+    await flushPromises()
+    api().chooseVariant('nonfiction')
+    expect(api().variant.value).toBe('nonfiction')
+    await api().perform('build')
+    expect(build).toHaveBeenLastCalledWith(7, 812, 'build', 'nonfiction')
+
+    build.mockResolvedValue(queued('rebuild'))
+    expect(api().variant.value).toBe('nonfiction')
+    await api().perform('rebuild')
+    expect(build).toHaveBeenLastCalledWith(7, 812, 'rebuild')
+  })
+
+  it('sends a story picked against the suggestion', async () => {
+    getStatus.mockResolvedValue(fresh(status({ variant: { suggested: 'nonfiction' } })))
+    build.mockResolvedValue(queued('build'))
+    const { api } = mountStatus()
+    await flushPromises()
+    api().chooseVariant('fiction')
+    expect(api().variant.value).toBe('fiction')
+    await api().perform('build')
+    expect(build).toHaveBeenLastCalledWith(7, 812, 'build', 'fiction')
+  })
+
+  it('never sends a variant with an update, and forgets a pick that is taken back or belongs to another book', async () => {
+    getStatus.mockResolvedValue(fresh(status({ guide: { ...GUIDE, outdated: true } })))
+    build.mockResolvedValue(queued('update'))
+    const bookId = ref(7)
+    const { api } = mountStatus(bookId)
+    await flushPromises()
+    api().chooseVariant('nonfiction')
+    await api().perform('update')
+    expect(build).toHaveBeenLastCalledWith(7, 812, 'update')
+
+    api().chooseVariant('nonfiction')
+    api().chooseVariant(null)
+    expect(api().variant.value).toBe('fiction')
+
+    api().chooseVariant('nonfiction')
+    bookId.value = 8
+    await flushPromises()
+    expect(api().variant.value).toBe('fiction')
+  })
+})

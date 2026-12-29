@@ -25,6 +25,7 @@ import {
   type LucideIcon,
 } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
+import type { StoryGuideVariant } from '@bookorbit/types'
 
 import { Button, type ButtonVariants } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
@@ -52,13 +53,16 @@ const props = defineProps<{ bookId: number; bookTitle?: string | null }>()
 const { t } = useI18n()
 const headingId = useId()
 
-const { status, presentation, reader, pending, perform } = useStoryGuideStatus(() => props.bookId)
+const { status, presentation, reader, pending, variant, chooseVariant, perform } = useStoryGuideStatus(() => props.bookId)
 
 const title = computed(() => props.bookTitle?.trim() || t('book.untitled'))
 const howOpen = ref(false)
 
 const confirming = ref<StoryGuideConfirmation | null>(null)
 const busyChoice = ref<string | null>(null)
+/** The open confirmation is for a build or a rebuild, which ask what kind of guide to make. */
+const asksVariant = ref(false)
+const confirmingVariant = computed(() => (asksVariant.value ? variant.value : null))
 const menuTrigger = ref<HTMLButtonElement | null>(null)
 /** The control that asked: focus goes back there when the confirmation closes. */
 const opener = ref<HTMLElement | null>(null)
@@ -210,6 +214,8 @@ function request(action: StoryGuideAction, from: HTMLElement | null) {
     return
   }
   opener.value = from
+  chooseVariant(null)
+  asksVariant.value = action === 'build' || action === 'rebuild'
   confirming.value = confirmation
 }
 
@@ -264,11 +270,17 @@ async function handleChoice(choice: StoryGuideConfirmationChoice) {
   } finally {
     busyChoice.value = null
     confirming.value = null
+    chooseVariant(null)
   }
 }
 
 function handleCloseConfirmation() {
   confirming.value = null
+  chooseVariant(null)
+}
+
+function handleVariant(next: StoryGuideVariant) {
+  chooseVariant(next)
 }
 </script>
 
@@ -492,6 +504,8 @@ function handleCloseConfirmation() {
       :confirmation="confirming"
       :busy-choice="busyChoice"
       :return-focus="returnFocus"
+      :variant="confirmingVariant"
+      @update:variant="handleVariant"
       @choose="handleChoice"
       @close="handleCloseConfirmation"
     />

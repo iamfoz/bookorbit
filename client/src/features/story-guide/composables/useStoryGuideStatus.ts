@@ -1,11 +1,12 @@
 import { computed, onBeforeUnmount, onMounted, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import { toast } from 'vue-sonner'
-import { Permission, type StoryGuideCopiesChoice, type StoryGuideFixesChoice, type StoryGuideStatus } from '@bookorbit/types'
+import { Permission, type StoryGuideCopiesChoice, type StoryGuideFixesChoice, type StoryGuideStatus, type StoryGuideVariant } from '@bookorbit/types'
 
 import { usePermissions } from '@/features/auth/composables/usePermissions'
 import { useAppInfo } from '@/features/settings/composables/useAppInfo'
 import { ApiError, errorMessage } from '@/lib/api-json'
 import { buildStoryGuide, cancelStoryGuide, deleteStoryGuide, getStoryGuideStatus, matchStoryGuide, retryStoryGuide } from '../api/story-guide.api'
+import { storyGuideVariantChoice } from '../lib/story-guide-build-view'
 import { watchStoryGuide } from '../lib/story-guide-socket'
 import {
   isStoryGuideBuilding,
@@ -75,6 +76,13 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
   const stillTheCase = ref(false)
   /** The first ask for this book has finished, or there was nothing to ask; a null status then means there is none. */
   const answered = ref(false)
+  /** The kind of guide the person picked for the next build or rebuild; null leaves what is preselected. */
+  const pickedVariant = ref<StoryGuideVariant | null>(null)
+  const variant = computed<StoryGuideVariant>(() => pickedVariant.value ?? storyGuideVariantChoice(status.value))
+
+  function chooseVariant(next: StoryGuideVariant | null) {
+    pickedVariant.value = next
+  }
 
   const mayBuild = computed(() => hasPermission(Permission.LibraryGenerateStoryGuide))
   const managesSettings = computed(() => hasPermission(Permission.ManageAppSettings))
@@ -326,6 +334,7 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
     pending.value = null
     stillTheCase.value = false
     answered.value = false
+    pickedVariant.value = null
     await ensureAppInfo()
     if (current !== generation) return
     if (!serverOffersGuides()) {
@@ -353,10 +362,15 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
     pending.value = action
     try {
       let next: StoryGuideStatus
+      let sent: StoryGuideVariant | undefined
       switch (action) {
         case 'build':
-        case 'update':
         case 'rebuild':
+          // The server never goes by its own suggestion, so one left as preselected is sent like a pick.
+          sent = pickedVariant.value ?? status.value?.variant?.suggested
+          next = sent ? await buildStoryGuide(id, fileId, action, sent) : await buildStoryGuide(id, fileId, action)
+          break
+        case 'update':
           next = await buildStoryGuide(id, fileId, action)
           break
         case 'retry':
@@ -378,6 +392,7 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
       }
       if (current !== generation) return
       revision += 1
+      pickedVariant.value = null
       // The answer is newer than any ETag held; the next poll asks afresh.
       etag = null
       status.value = next
@@ -429,5 +444,5 @@ export function useStoryGuideStatus(bookId: MaybeRefOrGetter<number>) {
   /** What someone who cannot build guides sees; null for someone who can, who has the presentation. */
   const reader = computed(() => storyGuideReaderView(status.value))
 
-  return { status, presentation, reader, pending, answered, perform, reload: load, refresh: refreshNow }
+  return { status, presentation, reader, pending, answered, variant, chooseVariant, perform, reload: load, refresh: refreshNow }
 }

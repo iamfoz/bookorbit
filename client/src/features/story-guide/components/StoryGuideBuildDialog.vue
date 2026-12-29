@@ -4,12 +4,14 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 import { Loader2 } from '@lucide/vue'
+import type { StoryGuideVariant } from '@bookorbit/types'
 import { DialogContent, DialogDescription, DialogOverlay, DialogPortal, DialogRoot, DialogTitle } from 'reka-ui'
 
 import { Button } from '@/components/ui/button'
 import { useStoryGuideStatus } from '../composables/useStoryGuideStatus'
 import type { StoryGuideBuildRequest } from '../composables/useStoryGuideBuildRequest'
 import { storyGuideBuildView } from '../lib/story-guide-build-view'
+import StoryGuideVariantChoice from './StoryGuideVariantChoice.vue'
 
 const props = defineProps<{ request: StoryGuideBuildRequest }>()
 const emit = defineEmits<{ close: [] }>()
@@ -17,7 +19,7 @@ const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
 const router = useRouter()
 
-const { status, presentation, pending, answered, perform, reload } = useStoryGuideStatus(() => props.request.bookId)
+const { status, presentation, pending, answered, variant, chooseVariant, perform, reload } = useStoryGuideStatus(() => props.request.bookId)
 
 const buildInstead = ref(false)
 const view = computed(() =>
@@ -115,6 +117,10 @@ async function handleBuild() {
   }
 }
 
+function handleVariant(next: StoryGuideVariant) {
+  chooseVariant(next)
+}
+
 function handleBuildInstead() {
   buildInstead.value = true
 }
@@ -161,6 +167,7 @@ function handleSettingsLink() {
             <span>{{ message }}</span>
           </DialogDescription>
           <p v-if="detail" class="mt-2 text-sm tabular-nums text-foreground" data-testid="story-guide-build-detail">{{ detail }}</p>
+          <StoryGuideVariantChoice v-if="view.kind === 'confirm'" :model-value="variant" :disabled="busy" @update:model-value="handleVariant" />
           <p v-if="view.kind === 'refused' && view.settingsHint" class="mt-2 text-sm" data-testid="story-guide-build-settings">
             <RouterLink
               :to="{ name: 'settings-admin-ai' }"

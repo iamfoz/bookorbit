@@ -1,4 +1,4 @@
-import type { StoryGuideBuildKind, StoryGuideCopiesChoice, StoryGuideFixesChoice, StoryGuideStatus } from '@bookorbit/types'
+import type { StoryGuideBuildKind, StoryGuideCopiesChoice, StoryGuideFixesChoice, StoryGuideStatus, StoryGuideVariant } from '@bookorbit/types'
 
 import { api } from '@/lib/api'
 import { apiError, jsonBody } from '@/lib/api-json'
@@ -36,10 +36,16 @@ export async function getStoryGuideStatus(bookId: number, fileId: number | null,
 
 /**
  * Answers the status either way: `202` once queued, and `409` when a job is already unfinished or
- * the book cannot be built, which the status then shows.
+ * the book cannot be built, which the status then shows. Without `variant` the server keeps the
+ * guide's own, or builds a story where there is no guide.
  */
-export async function buildStoryGuide(bookId: number, fileId: number | null, kind: StoryGuideBuildKind): Promise<StoryGuideStatus> {
-  const response = await api(base(bookId), jsonBody('POST', { ...fileBody(fileId), kind }))
+export async function buildStoryGuide(
+  bookId: number,
+  fileId: number | null,
+  kind: StoryGuideBuildKind,
+  variant?: StoryGuideVariant,
+): Promise<StoryGuideStatus> {
+  const response = await api(base(bookId), jsonBody('POST', { ...fileBody(fileId), kind, ...(variant ? { variant } : {}) }))
   if (response.ok || response.status === 409) {
     const body: unknown = await response
       .clone()

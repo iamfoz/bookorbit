@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { computed, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { StoryGuideStatus } from '@bookorbit/types'
+import type { StoryGuideStatus, StoryGuideVariant } from '@bookorbit/types'
 
 import type { StoryGuideAction } from '../lib/story-guide-presentation'
 import { storyGuidePresentation } from '../lib/story-guide-presentation'
@@ -11,6 +11,8 @@ const state = vi.hoisted(() => ({
   answered: null as unknown as import('vue').Ref<boolean>,
   pending: null as unknown as import('vue').Ref<StoryGuideAction | null>,
   perform: vi.fn<(action: StoryGuideAction) => Promise<void>>(),
+  picked: null as unknown as import('vue').Ref<StoryGuideVariant | null>,
+  chooseVariant: vi.fn<(variant: StoryGuideVariant | null) => void>(),
   reload: vi.fn<() => Promise<void>>(),
   push: vi.fn<(to: unknown) => void>(),
   toastSuccess: vi.fn<(message: string) => void>(),
@@ -23,6 +25,8 @@ vi.mock('../composables/useStoryGuideStatus', () => ({
     pending: state.pending,
     presentation: computed(() => storyGuidePresentation({ status: state.status.value, managesSettings: true })),
     perform: state.perform,
+    variant: computed(() => state.picked.value ?? state.status.value?.guide?.variant ?? state.status.value?.variant?.suggested ?? 'fiction'),
+    chooseVariant: state.chooseVariant,
     reload: state.reload,
   }),
 }))
@@ -73,6 +77,10 @@ beforeEach(() => {
   state.status = ref(null)
   state.answered = ref(false)
   state.pending = ref(null)
+  state.picked = ref(null)
+  state.chooseVariant.mockReset().mockImplementation((variant) => {
+    state.picked.value = variant
+  })
   state.perform.mockReset().mockResolvedValue()
   state.reload.mockReset().mockResolvedValue()
   state.push.mockReset()
@@ -236,5 +244,65 @@ describe('StoryGuideBuildDialog', () => {
     await flushPromises()
 
     expect(document.activeElement).toBe(opener)
+  })
+})
+
+describe('StoryGuideBuildDialog and the kind of guide', () => {
+  function picked(): string | undefined {
+    return [...dialog().querySelectorAll<HTMLInputElement>('[data-testid="story-guide-variant"] input')].find((input) => input.checked)?.value
+  }
+
+  function pick(variant: StoryGuideVariant) {
+    const input = dialog().querySelector<HTMLInputElement>(`[data-variant="${variant}"]`)
+    if (!input) throw new Error(`No choice "${variant}"`)
+    input.checked = true
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  }
+
+  it('asks beside the estimate, with a story picked for a book nothing is known about', async () => {
+    state.answered.value = true
+    state.status.value = status()
+    mountDialog()
+    await flushPromises()
+    expect(picked()).toBe('fiction')
+    expect(document.activeElement).toBe(button('cancel'))
+  })
+
+  it("starts on non-fiction when the server read that from the book's genres and tags", async () => {
+    state.answered.value = true
+    state.status.value = status({ variant: { suggested: 'nonfiction' } })
+    mountDialog()
+    await flushPromises()
+    expect(picked()).toBe('nonfiction')
+    expect(state.chooseVariant).not.toHaveBeenCalled()
+  })
+
+  it('hands a pick to the status, which sends it with the build', async () => {
+    state.answered.value = true
+    state.status.value = status()
+    mountDialog()
+    await flushPromises()
+    pick('nonfiction')
+    await flushPromises()
+    expect(state.chooseVariant).toHaveBeenCalledWith('nonfiction')
+    expect(picked()).toBe('nonfiction')
+    button('build')!.click()
+    await flushPromises()
+    expect(state.perform).toHaveBeenCalledWith('build')
+  })
+
+  it('asks nothing while the book is checked, when it cannot be built, or once it has a guide', async () => {
+    mountDialog()
+    await flushPromises()
+    expect(dialog().querySelector('[data-testid="story-guide-variant"]')).toBeNull()
+
+    state.answered.value = true
+    state.status.value = status({ build: { allowed: false, reason: 'too-long', limit: 400_000 }, estimate: undefined })
+    await flushPromises()
+    expect(dialog().querySelector('[data-testid="story-guide-variant"]')).toBeNull()
+
+    state.status.value = status({ guide: GUIDE })
+    await flushPromises()
+    expect(dialog().querySelector('[data-testid="story-guide-variant"]')).toBeNull()
   })
 })
