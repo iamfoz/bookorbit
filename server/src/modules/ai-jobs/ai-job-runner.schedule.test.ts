@@ -679,8 +679,17 @@ describe('AiJobRunner when a step ends the run beside others', () => {
 });
 
 describe('AiJobRunner progress with steps side by side', () => {
+  afterEach(() => vi.useRealTimers());
+
   it('shows the first unfinished step with its own counts, and never goes back', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const h = fan();
+    const answer = h.client.handler;
+    // Progress is saved at most once a second, so each answer takes the clock past that.
+    h.client.handler = (request) => {
+      vi.setSystemTime(Date.now() + 1_000);
+      return answer(request);
+    };
     observe(h, (step) => (step === 'ties' ? 12 : 1));
     expect((await h.run(h.job(9))).kind).toBe('completed');
     const progress = h.jobState.progress;
