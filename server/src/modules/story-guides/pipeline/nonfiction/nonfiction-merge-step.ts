@@ -3,7 +3,7 @@ import { STORY_GUIDE_SUBKIND_KINDS, type StoryGuideSubkind } from '@bookorbit/ty
 import type { AiStep } from '../../../ai-jobs/ai-feature';
 import { hashOf } from '../../../ai-jobs/ai-fingerprint';
 import { entityKind } from '../merge-step';
-import { WORD_CHAR, escapeRegExp, mostCommon, nameKey, namePattern, ownWords } from '../name-text';
+import { WORD_CHAR, escapeRegExp, mostCommon, nameKey, namePattern, ownWords, splitWords, startsUpper } from '../name-text';
 import { namesResults, passageOrder, textResult } from '../step-context';
 import { ENGLISH_STORY_LEXICON, storyLexicon, type StoryLexicon } from '../story-lexicon';
 import type { StoryGuideSubject } from '../story-guide-subject';
@@ -11,9 +11,15 @@ import type { PassageSpan, StoryMergedEntity, StoryNameEntry, StoryNamesResult }
 import type { StoryPassage } from '../text-step';
 import { nonFictionCastLexicon, type NonFictionCastLexicon } from './nonfiction-cast-lexicon';
 import { nonFictionLexicon } from './nonfiction-lexicon';
-import { distinctNames, mergeNamesakes, oneNameTwoSpellings, united, withoutOthersNames } from './nonfiction-namesakes';
-import { beforeNoun, capitalisedInside, sentenceStart, termMarks, type Occurrence } from './nonfiction-names-step';
-import type { NonFictionApartPair, NonFictionMergeResult, NonFictionNameEntry, NonFictionSplit } from './nonfiction.types';
+import { distinctNames, mergeNamesakes, oneNameTwoSpellings, united, withoutOthersNames, type NamesakeGroup } from './nonfiction-namesakes';
+import { beforeNoun, capitalisedInside, sentenceStart, termMarks, trimName, type Occurrence } from './nonfiction-names-step';
+import {
+  IDEA_LIKE_SUBKINDS,
+  type NonFictionApartPair,
+  type NonFictionMergeResult,
+  type NonFictionNameEntry,
+  type NonFictionSplit,
+} from './nonfiction.types';
 
 type Described = StoryNameEntry & Partial<Pick<NonFictionNameEntry, 'subkind' | 'definition'>>;
 
@@ -23,12 +29,14 @@ export type NonFictionCastDropReason = 'one-letter' | 'bare-adjective' | 'list-m
 
 /** `merge` for non-fiction, with what the cast checks joined and left out. */
 export interface NonFictionCastMergeResult extends NonFictionMergeResult {
-  /** Why each term or concept is kept, by entity id. */
+  /** Why each term, concept, substance and piece of apparatus is kept, by entity id. */
   salience: Record<number, NonFictionSalience>;
-  /** Terms and concepts left out of the cast. */
+  /** Those left out of the cast. */
   dropped: { name: string; subkind: StoryGuideSubkind; passages: string[]; reason: NonFictionCastDropReason }[];
-  /** Entries joined to another whose name is the same wording or the same name in another spelling. */
+  /** Entries joined to another whose name is the same wording or the same name in another spelling, or that is also called so. */
   joined: { name: string; into: string }[];
+  /** Entries that go by a shorter name than the one first met. */
+  renamed: { from: string; to: string }[];
   /** People of one first name kept apart, by entity id. */
   apart: NonFictionApartPair[];
   /** People called by a first name others have who stay entries of their own, with those others. */
@@ -50,10 +58,22 @@ export const PLAIN_WORD_SHARE = 0.05;
 export const ADJECTIVE_SHARE = 0.8;
 /** A sentence with this many of its passage's ideas only lists them: it is all the ideas a passage is asked for. */
 export const LIST_MEMBERS = 8;
-/** A passage is asked for about eight ideas. Past this many, the least used with nothing to speak for them go. */
+/**
+ * Past this many ideas in one passage, or this many substances and pieces of apparatus, the least used with nothing to
+ * speak for them go. The two are counted apart, as a passage is asked for about eight of each.
+ */
 export const PASSAGE_IDEAS = 12;
+/**
+ * An entry goes by the plain part of its name when the book writes the part alone at least this many
+ * times as often: the long form is then at most a quarter of the uses, so the part is the usual name
+ * and not a short form taken up now and then.
+ */
+export const PLAIN_NAME_LEAD = 3;
 
-const IDEA_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['concept', 'term']);
+/** Of the subkinds one thing is filed under, these say more than a concept or term does. */
+const FINER_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['substance', 'apparatus']);
+/** Whose name an idea or a substance may share without being the same. */
+const NAMED_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['person', 'place', 'organisation', 'school']);
 const PLACED_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['place', 'organisation']);
 const DROPPED: ReadonlySet<string> = new Set<NonFictionCastDropReason>([
   'one-letter',
@@ -136,7 +156,7 @@ function apartFromPhrases(
   names: ReadonlyMap<string, StoryNamesResult>,
   cast: NonFictionCastLexicon,
 ): ReadonlyMap<string, StoryNamesResult> {
-  const isIdea = (entry: Described) => !!entry.subkind && IDEA_SUBKINDS.has(entry.subkind);
+  const isIdea = (entry: Described) => !!entry.subkind && IDEA_LIKE_SUBKINDS.has(entry.subkind);
   const own = new Set(passages.flatMap(({ id }) => (names.get(id)?.entries ?? []).filter(isIdea).map((entry) => nameKey(entry.name))));
   const joins = (entry: Described, alias: string) => own.has(nameKey(alias)) && wordBesidePhrase(entry.name, alias, cast) === 'part';
   const kept = (entry: Described) => (isIdea(entry) ? { ...entry, aliases: entry.aliases.filter((alias) => !joins(entry, alias)) } : entry);
@@ -147,9 +167,12 @@ function apartFromPhrases(
  * Whether an entry is called as someone or something else is and must not join it: a work named
  * after an idea or event ("Government", "French Revolution") or a ship named after a person, and a
  * place or body whose name a passage lists beside a person who goes by it ("Hartley" and "Sir
- * Edwin Hartley").
+ * Edwin Hartley"). A substance or piece of apparatus called as a person, place or body is
+ * ("silvanus", "Silvanus") is kept with the ideas of its name.
  */
-function calledAsAnother(names: ReadonlyMap<string, StoryNamesResult>): (entry: Described) => boolean {
+function calledAsAnother(names: ReadonlyMap<string, StoryNamesResult>): (entry: Described) => NamesakeGroup | null {
+  const stuff = new Set<string>();
+  const named = new Set<string>();
   const others = new Set<string>();
   const people = new Set<string>();
   const beside = new Set<string>();
@@ -157,6 +180,8 @@ function calledAsAnother(names: ReadonlyMap<string, StoryNamesResult>): (entry: 
   const called = new Map<string, Set<string>>();
   for (const entry of lists.flat()) {
     if (entry.subkind !== 'work') others.add(nameKey(entry.name));
+    if (FINER_SUBKINDS.has(entry.subkind!)) stuff.add(nameKey(entry.name));
+    if (NAMED_SUBKINDS.has(entry.subkind!)) named.add(nameKey(entry.name));
     if (entry.subkind !== 'person') continue;
     const key = nameKey(entry.name);
     for (const name of [entry.name, ...entry.aliases]) people.add(nameKey(name));
@@ -166,10 +191,34 @@ function calledAsAnother(names: ReadonlyMap<string, StoryNamesResult>): (entry: 
     const aliases = new Set(list.flatMap((entry) => [...(entry.subkind === 'person' ? (called.get(nameKey(entry.name)) ?? []) : [])]));
     for (const entry of list) if (PLACED_SUBKINDS.has(entry.subkind!) && aliases.has(nameKey(entry.name))) beside.add(nameKey(entry.name));
   }
-  return (entry) =>
-    entry.subkind === 'work'
-      ? others.has(nameKey(entry.name)) || [entry.name, ...entry.aliases].some((name) => people.has(nameKey(name)))
-      : PLACED_SUBKINDS.has(entry.subkind!) && beside.has(nameKey(entry.name));
+  return (entry) => {
+    const key = nameKey(entry.name);
+    if (IDEA_LIKE_SUBKINDS.has(entry.subkind!)) return stuff.has(key) && named.has(key) ? 'idea' : null;
+    const apart =
+      entry.subkind === 'work'
+        ? others.has(key) || [entry.name, ...entry.aliases].some((name) => people.has(nameKey(name)))
+        : PLACED_SUBKINDS.has(entry.subkind!) && beside.has(key);
+    return apart ? 'work' : null;
+  };
+}
+
+/**
+ * The subkind most passages gave an entity. What one passage files as a concept another files as a
+ * term, a substance or apparatus, so these count as one against any other kind; among them a tie
+ * goes to the finer one, and else to the first.
+ */
+function mostGiven(entity: StoryMergedEntity, given: readonly StoryGuideSubkind[]): StoryGuideSubkind | undefined {
+  const sort = (item: StoryGuideSubkind) => (IDEA_LIKE_SUBKINDS.has(item) ? 'idea' : STORY_GUIDE_SUBKIND_KINDS[item]);
+  const most = mostCommon(given.map(sort)) ?? entityKind(entity);
+  const own = given.filter((item) => sort(item) === most);
+  if (most !== 'idea') return mostCommon(own);
+  return mostCommon([...own].sort((a, b) => Number(FINER_SUBKINDS.has(b)) - Number(FINER_SUBKINDS.has(a))));
+}
+
+/** Whether a name is a part of another, as whole words in a row; a hyphen parts words too. */
+function partOfName(part: string, name: string): boolean {
+  const words = (text: string) => ` ${(nameKey(text).match(/[\p{L}\p{N}']+/gu) ?? []).join(' ')} `;
+  return words(part) !== words(name) && words(part).trim() !== '' && words(name).includes(words(part));
 }
 
 /**
@@ -177,12 +226,17 @@ function calledAsAnother(names: ReadonlyMap<string, StoryNamesResult>): (entry: 
  * share a name, with a work kept apart from anything else of its name and with people who share a
  * first name kept apart unless the passages show them to be one (see `mergeNamesakes`). Entries
  * whose names are one wording but for case, a hyphen, an article or "X of Y" for "Y X" are joined
- * too when they are of one kind, people excepted, and so are names of several words that differ by a
+ * too when they are of one kind, people excepted, concepts, terms, substances and apparatus counting as
+ * one kind, with a work of that wording that nothing marks as a title, and so are names of several words that differ by a
  * letter (see `oneNameTwoSpellings`) or a hyphen. Each entity gets the subkind most of its entries
- * gave, among the subkinds filed under its kind where there is one, and the places the book defines
+ * gave (see `mostGiven`), its kind the one that is filed under, and the places the book defines
  * it, in reading order.
  *
- * A term or concept a passage lists stays, unless the book does not define it and its shape or use
+ * An entry one of whose descriptions says that it is also called as another idea or substance is joins that
+ * one. One of these goes by the plain part of its name when passages list it so and the book mostly
+ * writes that.
+ *
+ * A term, concept, substance or apparatus a passage lists stays, unless the book does not define it and its shape or use
  * shows that it names no idea: a single letter, an adjective, one of a sentence's long list, a
  * thing of a sort whose members are only listed (a coin, a month, a horse), or a plain word that
  * one passage lists and names once and many write in passing. In a passage that lists far more ideas
@@ -215,8 +269,31 @@ export function mergeNonFictionNames(
       mentions[id] = Math.max(mentions[id], entry.mentions ?? 1);
     }
   }
-  const subkindOf = (entity: StoryMergedEntity, list: readonly StoryGuideSubkind[]) =>
-    mostCommon(list.filter((item) => STORY_GUIDE_SUBKIND_KINDS[item] === entityKind(entity))) ?? mostCommon(list);
+
+  const texts = new Map(
+    passages.map((passage) => [passage.id, { text: passage.text, lower: passage.text.toLowerCase(), marks: termMarks(passage.text, words, cast) }]),
+  );
+  const found = (name: string, passage: string): Occurrence[] => {
+    const { text, lower } = texts.get(passage)!;
+    if (!lower.includes(firstLetters(name))) return [];
+    return [...text.matchAll(namePattern(name, null, 'giu'))].map((match): Occurrence => [match.index, match.index + match[0].length]);
+  };
+  /** Whether nothing marks a work as a titled one, and the book also writes its name as a plain word. */
+  const untitled = (work: StoryMergedEntity): boolean => {
+    if (!cast.supported || !cast.capitalMarksTerm || work.what.some((item) => cast.titledWork!.test(item.text))) return false;
+    let plain = false;
+    for (const { id } of passages) {
+      const { text, marks } = texts.get(id)!;
+      for (const at of work.names.flatMap((name) => found(name.text, id))) {
+        const written = text.slice(at[0], at[1]);
+        // A heading in capitals says nothing.
+        if (written === written.toUpperCase()) continue;
+        if (marks(at) || capitalisedInside(text, at, cast) || cast.titleBy!.test(text.slice(at[1], at[1] + 40))) return false;
+        plain ||= !startsUpper(written);
+      }
+    }
+    return plain;
+  };
 
   // Entries whose names are one wording or one name in two spellings, the earlier taking the later in.
   const entities = [...merged.entities];
@@ -225,7 +302,7 @@ export function mergeNonFictionNames(
   const joinTo = (home: number, entity: StoryMergedEntity) => {
     joined.push({ name: entity.name, into: entities[home].name });
     entities[home] = { ...united(entities[home], entity, order), id: home, name: entities[home].name, first: entities[home].first };
-    into[entity.id] = home;
+    for (const [id, target] of into.entries()) if (target === entity.id) into[id] = home;
     given[home].push(...given[entity.id]);
     defined[home].push(...defined[entity.id]);
     mentions[home] = Math.max(mentions[home], mentions[entity.id]);
@@ -238,12 +315,23 @@ export function mergeNonFictionNames(
     const [mine, theirs] = [nameKey(a.name), nameKey(b.name)];
     return mine !== theirs && mine.replace(/-/g, ' ') === theirs.replace(/-/g, ' ') && !keptApart.has(`${a.id} ${b.id}`);
   };
+  const ideaLike = (entity: StoryMergedEntity) => {
+    const subkind = mostGiven(entity, given[entity.id]);
+    return subkind ? IDEA_LIKE_SUBKINDS.has(subkind) : entityKind(entity) === 'idea';
+  };
+  const isWork = (entity: StoryMergedEntity) => mostGiven(entity, given[entity.id]) === 'work';
+  const ideaWordings = new Set(merged.entities.filter(ideaLike).map((entity) => wordingKey(entity.name, cast)));
+  const works = merged.entities.filter((entity) => isWork(entity) && ideaWordings.has(wordingKey(entity.name, cast)));
+  const titled = new Set(works.filter((work) => !untitled(work)).map((work) => wordingKey(work.name, cast)));
   for (const entity of merged.entities) {
-    const subkind = subkindOf(entity, given[entity.id]);
-    const kind = entityKind(entity);
+    const subkind = mostGiven(entity, given[entity.id]);
+    const wording = wordingKey(entity.name, cast);
+    const plainWork = subkind === 'work' && ideaWordings.has(wording) && !titled.has(wording);
+    // What a passage took for a work and nothing marks as one is what the others call it.
+    if (plainWork) given[entity.id] = given[entity.id].filter((item) => item !== 'work');
+    const kind = plainWork || ideaLike(entity) ? 'idea' : entityKind(entity);
     if (subkind !== 'person' && kind !== 'character') {
-      const wording = wordingKey(entity.name, cast);
-      const key = `${subkind === 'work' ? 'work' : kind} ${wording}`;
+      const key = `${subkind === 'work' && !plainWork ? 'work' : kind} ${wording}`;
       const home = wording ? byWording.get(key) : undefined;
       if (home !== undefined) {
         joinTo(home, entity);
@@ -262,16 +350,25 @@ export function mergeNonFictionNames(
     if (home) joinTo(home.id, entity);
     else spelt.push({ id: entity.id, kind, words: own });
   }
+  for (const { id } of merged.entities) {
+    if (into[id] !== id || !cast.alsoCalled || !ideaLike(entities[id])) continue;
+    const called = entities[id].what.flatMap((item) => cast.alsoCalled!.exec(item.text)?.[1].split(/[,;.(]/u)[0] ?? []);
+    const other = called
+      .map((name) => byWording.get(`idea ${wordingKey(trimName(name), cast)}`))
+      .find((home) => home !== undefined && into[home] !== id);
+    if (other === undefined) continue;
+    const [home, later] = [into[other], id].sort((a, b) => a - b);
+    joinTo(home, entities[later]);
+  }
+  for (const [id, entity] of entities.entries()) {
+    const subkind = mostGiven(entity, given[id]);
+    // Whatever kinds the passages gave, the entity's is the one its subkind is filed under.
+    if (into[id] !== id || !subkind) continue;
+    const kind = STORY_GUIDE_SUBKIND_KINDS[subkind];
+    if (entityKind(entity) !== kind) entities[id] = { ...entity, kinds: entity.kinds.map((item) => ({ ...item, kind })) };
+  }
   const heads = entities.filter((entity) => into[entity.id] === entity.id);
 
-  const texts = new Map(
-    passages.map((passage) => [passage.id, { text: passage.text, lower: passage.text.toLowerCase(), marks: termMarks(passage.text, words, cast) }]),
-  );
-  const found = (name: string, passage: string): Occurrence[] => {
-    const { text, lower } = texts.get(passage)!;
-    if (!lower.includes(firstLetters(name))) return [];
-    return [...text.matchAll(namePattern(name, null, 'giu'))].map((match): Occurrence => [match.index, match.index + match[0].length]);
-  };
   /** How many passages write one of an entity's names at least so often. */
   const writtenIn = (entity: StoryMergedEntity, ask: (name: string) => boolean, times = 1): number => {
     const patterns = entity.names.flatMap((name) => {
@@ -282,8 +379,8 @@ export function mergeNonFictionNames(
       patterns.some(({ start, pattern }) => texts.get(id)!.lower.includes(start) && [...texts.get(id)!.text.matchAll(pattern)].length >= times),
     ).length;
   };
-  const subkindById = new Map(heads.map((entity) => [entity.id, subkindOf(entity, given[entity.id])]));
-  const ideas = heads.filter((entity) => IDEA_SUBKINDS.has(subkindById.get(entity.id)!));
+  const subkindById = new Map(heads.map((entity) => [entity.id, mostGiven(entity, given[entity.id])]));
+  const ideas = heads.filter((entity) => IDEA_LIKE_SUBKINDS.has(subkindById.get(entity.id)!));
   const usesOf = (entity: StoryMergedEntity) =>
     entity.passages.flatMap((passage) => entity.names.flatMap((name) => found(name.text, passage).map((at) => ({ passage, at }))));
   const uses = new Map(ideas.map((entity) => [entity.id, usesOf(entity)]));
@@ -300,6 +397,12 @@ export function mergeNonFictionNames(
     const own = uses.get(entity.id)!;
     return own.length > 0 && own.every(({ passage, at }) => inSentence.get(sentenceAt(passage, at[0]))!.size >= LIST_MEMBERS);
   };
+  /** A thing of a sort whose members a book only lists. A "vessel" is a ship only with a name of its own. */
+  const onlyOfASort = (entity: StoryMergedEntity, what: string) =>
+    !!cast.listedThing?.test(what) ||
+    (!!cast.listedNamedThing?.test(what) &&
+      !given[entity.id].some((item) => FINER_SUBKINDS.has(item)) &&
+      splitWords(entity.name).every((word) => startsUpper(word) || cast.functionWords.has(word.toLowerCase())));
   const verdictOf = (entity: StoryMergedEntity): NonFictionSalience | NonFictionCastDropReason => {
     if (defined[entity.id].length > 0) return 'defined';
     if (nameKey(entity.name).replace(/[^\p{L}\p{N}]/gu, '').length <= 1) return 'one-letter';
@@ -309,7 +412,7 @@ export function mergeNonFictionNames(
       if (own.length > 0 && own.filter(Boolean).length >= own.length * ADJECTIVE_SHARE) return 'bare-adjective';
     }
     if (onlyListed(entity)) return 'list-member';
-    if (cast.listedThing && entity.what.length > 0 && entity.what.every((item) => cast.listedThing!.test(item.text))) return 'named-thing';
+    if (entity.what.length > 0 && entity.what.every((item) => onlyOfASort(entity, item.text))) return 'named-thing';
     if (entity.passages.length >= SALIENT_PASSAGES) return 'recurs';
     if (uses.get(entity.id)!.some(({ passage, at }) => texts.get(passage)!.marks(at) || capitalisedInside(texts.get(passage)!.text, at, cast)))
       return 'marked';
@@ -322,14 +425,52 @@ export function mergeNonFictionNames(
   };
   const verdicts = new Map(ideas.map((entity) => [entity.id, verdictOf(entity)]));
   for (const { id } of passages) {
-    const here = ideas.filter((entity) => entity.passages.includes(id) && !isDrop(verdicts.get(entity.id)));
-    if (here.length <= PASSAGE_IDEAS) continue;
-    const least = here
-      .filter((entity) => verdicts.get(entity.id) === 'proposed')
-      .reverse()
-      .sort((a, b) => uses.get(a.id)!.length - uses.get(b.id)!.length);
-    for (const entity of least.slice(0, here.length - PASSAGE_IDEAS)) verdicts.set(entity.id, 'over-quota');
+    const listed = ideas.filter((entity) => entity.passages.includes(id) && !isDrop(verdicts.get(entity.id)));
+    for (const finer of [false, true]) {
+      const here = listed.filter((entity) => FINER_SUBKINDS.has(subkindById.get(entity.id)!) === finer);
+      if (here.length <= PASSAGE_IDEAS) continue;
+      const least = here
+        .filter((entity) => verdicts.get(entity.id) === 'proposed')
+        .reverse()
+        .sort((a, b) => uses.get(a.id)!.length - uses.get(b.id)!.length);
+      for (const entity of least.slice(0, here.length - PASSAGE_IDEAS)) verdicts.set(entity.id, 'over-quota');
+    }
   }
+
+  /** How many passages list each entity under each name. */
+  const listedAs = new Map<string, number>();
+  for (const [passage, placed] of Object.entries(merged.placement)) {
+    for (const key of new Set((names.get(passage)?.entries ?? []).map((entry) => nameKey(entry.name)))) {
+      if (placed[key] !== undefined) listedAs.set(`${into[placed[key]]} ${key}`, (listedAs.get(`${into[placed[key]]} ${key}`) ?? 0) + 1);
+    }
+  }
+  const listedBy = (entity: StoryMergedEntity, key: string) => listedAs.get(`${entity.id} ${key}`) ?? 0;
+  const ownNames = new Set(heads.map((entity) => nameKey(entity.name)));
+  const allNames = [...new Set(heads.flatMap((entity) => entity.names.map((name) => name.key)))];
+  /** How often the book writes a name outside any longer name that has it. */
+  const writtenAlone = (name: string): number => {
+    const longer = allNames.filter((other) => partOfName(name, other));
+    return passages.reduce((sum, { id }) => {
+      const around = longer.flatMap((other) => found(other, id));
+      return sum + found(name, id).filter(([start, end]) => !around.some((span) => span[0] <= start && end <= span[1])).length;
+    }, 0);
+  };
+  /**
+   * The name an idea or substance goes by: the plain part of the name first met ("slate" of
+   * "slate-dust"), when more passages list it so than under the longer one and the book writes it
+   * alone far more often. A part no passage lists may be a wider thing ("mill" for "paper mill"). A part
+   * of a name tells a reader nothing that name did not.
+   */
+  const plainName = (entity: StoryMergedEntity): string => {
+    const own = nameKey(entity.name);
+    const parts = entity.names.filter(
+      ({ key }) => partOfName(key, own) && !ownNames.has(key) && listedBy(entity, key) > listedBy(entity, own) && !cast.functionWords.has(key),
+    );
+    if (parts.length === 0) return entity.name;
+    const least = passages.reduce((sum, { id }) => sum + found(entity.name, id).length, 0) * PLAIN_NAME_LEAD;
+    const [best] = parts.map((name) => ({ name, uses: writtenAlone(name.text) })).sort((a, b) => b.uses - a.uses);
+    return best.uses >= least ? best.name.text : entity.name;
+  };
 
   const dropped: NonFictionCastMergeResult['dropped'] = [];
   const renumbered = new Map<number, number>();
@@ -341,6 +482,7 @@ export function mergeNonFictionNames(
     salience: {},
     dropped,
     joined,
+    renamed: [],
     apart: [],
     split: merged.split,
     plainNames: {},
@@ -354,7 +496,9 @@ export function mergeNonFictionNames(
     }
     const id = result.entities.length;
     renumbered.set(entity.id, id);
-    result.entities.push({ ...entity, id });
+    const name = subkind && IDEA_LIKE_SUBKINDS.has(subkind) ? plainName(entity) : entity.name;
+    if (name !== entity.name) result.renamed.push({ from: entity.name, to: name });
+    result.entities.push({ ...entity, id, name });
     if (subkind) result.subkinds[id] = subkind;
     if (verdict) result.salience[id] = verdict;
     if (defined[entity.id].length > 0) {
@@ -387,7 +531,7 @@ export function mergeNonFictionNames(
 export function nonFictionMergeAiStep(): AiStep<StoryGuideSubject> {
   return {
     id: 'merge',
-    version: 5,
+    version: 6,
     slot: null,
     dependsOn: ['text', 'names'],
     units: () => [{ id: 'book' }],

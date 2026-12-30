@@ -17,7 +17,20 @@ export function storyGuideVariantOfPipeline(pipeline: string): StoryGuideVariant
 }
 
 /** What a non-fiction entry is, finer than its kind. */
-export const STORY_GUIDE_SUBKINDS = ["person", "organisation", "school", "concept", "term", "work", "law", "place", "event", "experiment"] as const;
+export const STORY_GUIDE_SUBKINDS = [
+  "person",
+  "organisation",
+  "school",
+  "concept",
+  "term",
+  "work",
+  "law",
+  "substance",
+  "apparatus",
+  "place",
+  "event",
+  "experiment",
+] as const;
 export type StoryGuideSubkind = (typeof STORY_GUIDE_SUBKINDS)[number];
 
 /** The kind an entry of each subkind is filed under. */
@@ -29,6 +42,8 @@ export const STORY_GUIDE_SUBKIND_KINDS: Record<StoryGuideSubkind, StoryGuideEnti
   term: "idea",
   work: "object",
   law: "object",
+  substance: "object",
+  apparatus: "object",
   place: "place",
   event: "event",
   experiment: "event",
@@ -62,9 +77,9 @@ export interface StoryGuideLinkTypeInfo {
 
 const THINKERS = ["person", "school", "work"] as const;
 const POSITIONS = ["person", "school", "concept", "work"] as const;
-const NOTIONS = ["concept", "term"] as const;
-const WHOLES = ["concept", "term", "organisation"] as const;
-const OPPOSABLES = ["concept", "term", "school"] as const;
+const NOTIONS = ["concept", "term", "substance", "apparatus"] as const;
+const WHOLES = ["concept", "term", "substance", "apparatus", "organisation"] as const;
+const OPPOSABLES = ["concept", "term", "substance", "apparatus", "school"] as const;
 
 /** How a non-fiction guide's entries relate in the book's argument. Never a tie type. */
 export const STORY_GUIDE_LINK_TYPES = [

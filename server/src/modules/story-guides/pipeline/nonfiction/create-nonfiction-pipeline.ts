@@ -19,7 +19,7 @@ import { nonFictionSummariesAiStep } from './nonfiction-summaries-step';
 import { nonFictionTextAiStep } from './nonfiction-text-step';
 import type { NonFictionSummaryResult, NonFictionTiesResult } from './nonfiction.types';
 
-export const NON_FICTION_ASSEMBLE_VERSION = 5;
+export const NON_FICTION_ASSEMBLE_VERSION = 6;
 
 /**
  * The non-fiction pipeline name: the prefix, then the extraction version, every step's two letters

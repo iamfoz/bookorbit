@@ -26,12 +26,13 @@ import type { TextStepResult } from '../text-step';
 import { nonFictionCastLexicon, type NonFictionCastLexicon } from './nonfiction-cast-lexicon';
 import { wordBesidePhrase, type NonFictionCastMergeResult } from './nonfiction-merge-step';
 import { closeSpelling, descriptionsAgree, kinIn, ofAPlace, sameFirstName, twoLetterSpelling } from './nonfiction-namesakes';
-import type { NonFictionApartPair } from './nonfiction.types';
+import { IDEA_LIKE_SUBKINDS, type NonFictionApartPair } from './nonfiction.types';
 
 /** Any change to it bumps the step's version. */
 export const NON_FICTION_REVIEW_SYSTEM =
   'Below is the reference list of one non-fiction book, found passage by passage, so the same person, body, work or idea can appear as ' +
-  'several entries. Each line is: id | name | other names | kind | chapters it appears in | what it is where it first appears.\n' +
+  'several entries. Each line is: id | name | other names | kind | chapters it appears in | what it is where it first appears. ' +
+  'The kind "idea" covers concepts, terms, substances and apparatus.\n' +
   'Group the entries that are the same one. Join two entries only when their names show it: a surname and a full name of one person, a ' +
   'work under a short and a long title, an organisation under its name and its usual short form, one term in two spellings. Two people ' +
   'who share a surname are different people unless the descriptions say they are one. A person is never the same entry as a work they ' +
@@ -51,6 +52,18 @@ export const EMPTY_ANSWER_ROWS = 100;
 /** The size of a batch when a list is asked for again in parts: a few hundred rows. */
 export const RETRY_BATCH_CHARS = 30_000;
 
+/**
+ * The merge with every concept, term, substance and piece of apparatus under one kind. Passages file
+ * one thing now as this and now as that, and the story review joins only within a kind.
+ */
+function oneIdeaKind(merge: StoryMergeResult): StoryMergeResult {
+  const subkinds = (merge as Partial<NonFictionCastMergeResult>).subkinds ?? {};
+  const refiled = (entity: StoryMergedEntity) => IDEA_LIKE_SUBKINDS.has(subkinds[entity.id]) && entityKind(entity) !== 'idea';
+  if (!merge.entities.some(refiled)) return merge;
+  const asIdea = (entity: StoryMergedEntity) => ({ ...entity, kinds: entity.kinds.map((item) => ({ ...item, kind: 'idea' as const })) });
+  return { ...merge, entities: merge.entities.map((entity) => (refiled(entity) ? asIdea(entity) : entity)) };
+}
+
 /** The merge under the names the book writes, which the story review compares, where the cast shows a longer one. */
 function plainMerge(merge: StoryMergeResult): StoryMergeResult {
   const plain = (merge as Partial<NonFictionCastMergeResult>).plainNames ?? {};
@@ -64,12 +77,13 @@ interface ReviewBatch {
 }
 
 function batches(
-  merge: StoryMergeResult,
+  given: StoryMergeResult,
   text: Pick<TextStepResult, 'passages'>,
   budget: number,
   lexicon: StoryLexicon,
   keep: (entity: StoryMergedEntity) => boolean = () => true,
 ): ReviewBatch[] {
+  const merge = oneIdeaKind(given);
   const chapterOf = new Map(text.passages.map((passage) => [passage.id, passage.chapter]));
   const lines = merge.entities.map((entity) => reviewLine(entity, chapterOf));
   return reviewBatches(plainMerge(merge).entities.filter(keep), lines, budget, lexicon).map((ids) => ({
@@ -96,7 +110,7 @@ export function nonFictionReviewRetries(
 
 function retryBatches(ids: readonly number[], merge: StoryMergeResult, text: Pick<TextStepResult, 'passages'>, lexicon: StoryLexicon): ReviewBatch[] {
   const mine = new Set(ids);
-  const kinds = [...new Set(merge.entities.map(entityKind))];
+  const kinds = [...new Set(oneIdeaKind(merge).entities.map(entityKind))];
   return kinds
     .flatMap((kind) => batches(merge, text, RETRY_BATCH_CHARS, lexicon, (entity) => mine.has(entity.id) && entityKind(entity) === kind))
     .filter((batch) => batch.ids.length >= 2);
@@ -306,7 +320,7 @@ function apart(a: StoryMergedEntity, b: StoryMergedEntity, evidence: JoinEvidenc
  * phrase (see `wordBesidePhrase`): always when the phrase has the word, and otherwise when only a
  * passage's other names join them and the review did not list them together. People the merge kept
  * apart stay apart, and so do two whom a passage or their full names tell apart (see `twoPeople`).
- * All are listed in `undone`. Then entries are joined whom a given name or a near spelling shows to be
+ * All are listed in `undone`. Substances and apparatus are held to what ideas are and join them. Then entries are joined whom a given name or a near spelling shows to be
  * one, which `added` lists.
  */
 export function applyNonFictionReview(
@@ -340,7 +354,7 @@ export function applyNonFictionAnswers(
       answeredGroups.push(group);
     }
   }
-  const plain = plainMerge(merge);
+  const plain = plainMerge(oneIdeaKind(merge));
   const words = nonFictionCastLexicon(lexicon.language);
   const base = applyReview(groups, plain, text, lexicon);
   const entities = plain.entities;
@@ -462,7 +476,11 @@ export function applyNonFictionAnswers(
         reason: entityKind(entities[member]) === 'idea' ? ('no-name-link' as const) : ('another-person' as const),
       })),
     ],
-    cast: cast.map((entity) => ({ ...entity, name: merge.entities[entity.id].name })),
+    cast: cast.map((entity) => ({
+      ...entity,
+      name: merge.entities[entity.id].name,
+      kind: entity.kind === 'idea' ? entityKind(merge.entities[entity.id]) : entity.kind,
+    })),
     ...(walks.length > 0
       ? { discarded: { reason: 'neighbouring-ids' as const, groups: walks.length, runs: walks.filter((group) => neighbours(group.ids)).length } }
       : {}),
@@ -486,7 +504,7 @@ export function nonFictionReviewAiStep(): AiStep<StoryGuideSubject> {
   const logger = new Logger('StoryGuidePipeline');
   return {
     id: 'review',
-    version: 5,
+    version: 6,
     slot: 'careful',
     dependsOn: ['text', 'merge'],
     units: () => [{ id: 'cast' }],

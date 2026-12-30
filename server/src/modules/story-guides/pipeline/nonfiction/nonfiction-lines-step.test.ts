@@ -1,3 +1,4 @@
+import { isPlaceholder } from '../lines-step';
 import { createHash } from 'crypto';
 
 import { LINES_SCHEMA, LINES_SYSTEM, laterNames, lineProblem, linesRows, namedLater } from '../lines-step';
@@ -22,6 +23,7 @@ import {
   vagueLineWords,
   writeNonFictionLines,
   type NonFictionLinesResult,
+  withMissingForms,
 } from './nonfiction-lines-step';
 
 const reply = (lines: Record<string, string>) => JSON.stringify({ lines: Object.entries(lines).map(([name, line]) => ({ name, line })) });
@@ -261,6 +263,14 @@ describe('writeNonFictionLines', () => {
     expect(ctx.requests[0].system).toBe(NON_FICTION_LINES_SYSTEM);
   });
 
+  it('takes "None given" for no line and for no note, in a language with cue words', async () => {
+    const row = { ...only('Stoics')[0], notes: ['new: None given.', 'new: taught the doctrine of willpower'] };
+    const ctx = fakeStepContext({}, () => reply({ Stoics: 'None given.' }));
+    const text = async (language: string) => (await writeNonFictionLines(ctx, through, [row], later, language)).lines.map((line) => line.text);
+    expect(await text('en')).toEqual(['Taught the doctrine of willpower']);
+    expect(await text('de')).toEqual(['None given.']);
+  });
+
   it('gives an over-long line and a line that names a later term one rewrite, and keeps the rewrites that pass', async () => {
     const long = 'A sequence of a cue and a routine and a reward that follow one another again and again and again and again and again.';
     const answers = [
@@ -471,7 +481,7 @@ describe('nonFictionLinesAiStep', () => {
   });
 
   it('is the lines step of the story pipeline in id, slot, order and what it reads', () => {
-    expect(step).toMatchObject({ id: 'lines', version: 2, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
+    expect(step).toMatchObject({ id: 'lines', version: 3, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
     expect(step.optional).toBeUndefined();
     expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
   });
@@ -490,5 +500,45 @@ describe('nonFictionLinesAiStep', () => {
     expect(two.lines.find((line) => line.name === 'keystone habit')!.text).toBe('Habits that change other habits');
     expect(step.fingerprint(second, { id: 'c2' })).not.toBe(step.fingerprint(fakeStepContext(results()), { id: 'c2' }));
     expect(step.fingerprint(second, { id: 'c2' })).toBe(step.fingerprint(fakeStepContext(results({ c1: one })), { id: 'c2' }));
+  });
+});
+
+describe('withMissingForms', () => {
+  const cast = essayCast();
+  const later = nonFictionLaterNames(0, cast.text, cast.merge);
+  const missing = (text: string, language: string | null = 'en') => isPlaceholder(text, withMissingForms(later, language).lexicon);
+
+  it('reads a whole text that says only that nothing was given as no text', () => {
+    for (const text of [
+      'None given.',
+      'Not given',
+      'No description',
+      'Nothing stated.',
+      '(none provided)',
+      'No definition given in the chapter.',
+      'Not yet described.',
+      'none',
+      'Unknown.',
+    ])
+      expect(missing(text), text).toBe(true);
+    expect(missing('None given.', null)).toBe(true);
+  });
+
+  it('never refuses a sentence that only starts so', () => {
+    for (const text of [
+      'None of the towns kept its walls.',
+      'No description survives of the bridge.',
+      'Nothing stated in the charter bound the guild.',
+      'Not given to haste, he wrote slowly.',
+      'No information reached the garrison.',
+      'None given. A tax on salt.',
+      'Notes on weaving.',
+    ])
+      expect(missing(text), text).toBe(false);
+  });
+
+  it('changes nothing for a language without cue words, nor the names it was given', () => {
+    expect(withMissingForms(later, 'de')).toBe(later);
+    expect(isPlaceholder('None given.', later.lexicon)).toBe(false);
   });
 });

@@ -51,6 +51,12 @@ export interface NonFictionCastLexicon {
   capitalMarksTerm: boolean;
   /** Words right before a term that mark it as one ("so-called"), matched at the end of the text before it; null without words. */
   termMark: RegExp | null;
+  /**
+   * Words right before a term with which someone gives it its name ("which we call", "we call this"), matched at the end
+   * of the text before it. They name it only where the clause ends with it. Group `bare` is a "what" that says nothing
+   * of what the term is. Null without words.
+   */
+  calling: RegExp | null;
   /** What makes a quote a definition; null without words, where every grounded quote is kept. */
   defining: NonFictionDefiningCues | null;
   /** Whose relative a description says someone is; null without words. */
@@ -61,6 +67,14 @@ export interface NonFictionCastLexicon {
   clauseWords: ReadonlySet<string>;
   /** How a description starts of a thing whose sort a book only lists ("Coin of ...", "Name of ...'s horse"), not explains; null without words. */
   listedThing: RegExp | null;
+  /** The same for a sort that is one only where the thing has a name of its own: a "vessel" is a ship or a pot. */
+  listedNamedThing: RegExp | null;
+  /** What a description says of a titled work: what sort of writing or art it is, or whose; null without words. */
+  titledWork: RegExp | null;
+  /** Right after a title, who it is by; null without words. */
+  titleBy: RegExp | null;
+  /** How a description gives another name of its entry ("also called"), with all after it as group 1; null without words. */
+  alsoCalled: RegExp | null;
 }
 
 /** Both patterns name their groups `holder`, the person whose relative it is, and `relation`. */
@@ -112,6 +126,8 @@ export interface NonFictionDefiningCues {
   emptySubject: RegExp;
   /** After the defining words, before a term in the next sentence: "This is the so-called". */
   following: RegExp;
+  /** The same where someone gives the name: "We call this". */
+  callingNext: RegExp;
   /** How a sentence starts that defines the word the sentence before ended with: "It is". */
   pronounLead: RegExp;
   /** What follows "It is" where that points at nothing before: "clear that". */
@@ -166,6 +182,27 @@ const EN_REPORTED =
   `(?:theory|view|doctrine|hypothesis|opinion|creed|philosophy)(?!${WORD_CHAR})|as\\s+(?:the\\s+)?${EN_SOMEONE}\\S+\\s+${EN_HOLDS}(?!${WORD_CHAR})|` +
   `${EN_SOMEONE}\\S+\\s+${EN_HOLDS}\\s+that\\s)`;
 const EN_PARTICIPLE = `(?:${WORD_CHAR}+ed|found|made|given|known|seen|held|taken|built|shown|kept|born|brought|sent|sold|lost|won)`;
+const EN_CALLS =
+  '(?:(?:may|might|can|could|will|would|shall|should|must|now|usually|often|commonly|generally|sometimes|still|also)\\s+){0,2}call(?:s|ed)?\\s+';
+/** Who gives a name: "we", "potters", "the older potters". */
+const EN_CALLERS =
+  `(?:(?:we|us|I|you|they|he|she|one|people|some|many|most|others)|(?:(?:the|some|many|most|modern|early|old|older|other)\\s+){0,2}` +
+  `(?!(?:this|his|its|always|sometimes|perhaps|thus|is|was|has|does|makes|lets)\\s)${WORD_CHAR}+(?:s|men))`;
+/** "Which in the trade we call". Not "for which we call". */
+const EN_CALLED_BY =
+  `(?<!${WORD_CHAR})(?:(?:is|are)\\s+what|(?<bare>what)|(?<!(?:in|on|at|by|for|from|to|with|of|upon|under|after|before|through)\\s+)which)\\s+` +
+  `(?:in\\s+(?:the\\s+)?${WORD_CHAR}+,?\\s+)?${EN_CALLERS}\\s+${EN_CALLS}(?:(?:the|a|an)\\s+)?`;
+/** "This dust we call", unlike "in this case we call". */
+const EN_CALLED_SO =
+  `(?<!${WORD_CHAR})(?<!(?:in|on|at|by|for|from|to|with|of|upon|under|after|before|through)\\s+)(?:this|that|these|those)\\s+(?:${WORD_CHAR}+\\s+){0,2}` +
+  `(?:we|they|people|men)\\s+${EN_CALLS}(?:(?:the|a|an)\\s+)?`;
+/** "We call this", "they call this kind of rock a": never "call him", nor "call it a", which judges ("call it a day"). */
+const EN_CALL_THIS =
+  `(?<!${WORD_CHAR})${EN_CALLERS}\\s+${EN_CALLS}(?:(?:it|them)\\s+(?:the\\s+)?|(?:this|that|these|those)\\s+` +
+  `(?:(?:kind|sort|class|state|process|substance|material|body|force|power|property|quality|practice|condition|method|action|instrument|machine)s?\\s+(?:of\\s+${WORD_CHAR}+\\s+)?)?(?:(?:the|a|an)\\s+)?)`;
+const EN_TITLED_SORTS =
+  'book essay treatise tract pamphlet poem play novel paper article speech sermon letter report memoir diary journal newspaper magazine chronicle ballad song hymn opera symphony ' +
+  'painting picture portrait statue sculpture engraving';
 const OPEN_QUOTE = '["\'\u201C\u2018\u00AB]?';
 const CLOSE_QUOTE = '["\'\u201D\u2019\u00BB]?';
 
@@ -179,13 +216,14 @@ const eitherCase = (list: string) =>
     .map((word) => `[${word[0].toUpperCase()}${word[0]}]${word.slice(1)}`)
     .join('|')})`;
 const EN_KIN = `(?<relation>${eitherCase(EN_KIN_WORDS)})`;
-const EN_LISTED_SORTS = 'coin banknote month weekday horse hawk falcon hound dog cat ship vessel';
+const EN_LISTED_SORTS = 'coin banknote month weekday horse hawk falcon hound dog cat ship';
 /** "Coin of Leeds", "Old name for June", "Name of a farmer's horse": the sort is the last word of a short phrase. */
-const EN_LISTED_THING = new RegExp(
-  `^(?:(?:the\\s+)?${WORD_CHAR}*\\s*[Nn]ames?\\s+(?:of|for)\\s+(?:[^\\s,.;]+\\s+){0,5})?(?:(?!(?:of|for|in|on|that|which|who)\\s)[^\\s,.;]+\\s+){0,3}` +
-    `${eitherCase(EN_LISTED_SORTS)}s?(?=[,.;]|$|\\s+(?:of|in|on|at|that|which|whose|so|he|she|they|it|many|the|a|named|called|listed|\\p{Lu}|${WORD_CHAR}+(?:ed|ing)\\s))`,
-  'u',
-);
+const listedThing = (sorts: string) =>
+  new RegExp(
+    `^(?:(?:the\\s+)?${WORD_CHAR}*\\s*[Nn]ames?\\s+(?:of|for)\\s+(?:[^\\s,.;]+\\s+){0,5})?(?:(?!(?:of|for|in|on|that|which|who)\\s)[^\\s,.;]+\\s+){0,3}` +
+      `${eitherCase(sorts)}s?(?=[,.;]|$|\\s+(?:of|in|on|at|that|which|whose|so|he|she|they|it|many|the|a|named|called|listed|\\p{Lu}|${WORD_CHAR}+(?:ed|ing)\\s))`,
+    'u',
+  );
 const EN_HOLDER = '(?<holder>\\p{Lu}[\\p{L}.-]*(?:\\s+\\p{Lu}[\\p{L}.-]*){0,3})';
 
 const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
@@ -211,6 +249,7 @@ const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
   adjectiveEnding: /(?:al|ic|ous|ive|ary|able|ible|ful|less|ish|ian|ean)$/u,
   capitalMarksTerm: true,
   termMark: new RegExp(`(?<!${WORD_CHAR})${EN_NAMING}\\s+(?:(?:the|a|an)\\s+)?${OPEN_QUOTE}$`, 'iu'),
+  calling: new RegExp(`(?:${EN_CALLED_BY}|${EN_CALLED_SO}|${EN_CALL_THIS})${OPEN_QUOTE}$`, 'iu'),
   defining: {
     link: new RegExp(`^${CLOSE_QUOTE}(?:,?${EN_GAP}|${EN_ASIDE})${EN_LINK}(?=\\s|,|$)`, 'iu'),
     apart: new RegExp(
@@ -238,6 +277,10 @@ const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
       `^[.;!?]?${CLOSE_QUOTE}\\s+${EN_ANAPHOR}\\s+(?:is|are)\\s+(?:the\\s+)?(?:(?:what\\s+(?:${WORD_CHAR}+\\s+){1,3})?${EN_NAMING}\\s+(?:the\\s+)?)?(?:${EN_NAME_OF}\\s+)?${OPEN_QUOTE}$`,
       'iu',
     ),
+    callingNext: new RegExp(
+      `^[.;!?]?${CLOSE_QUOTE}\\s+(?:${EN_CALL_THIS}|${EN_CALLED_SO}|${EN_ANAPHOR}\\s+(?:is|are)\\s+what\\s+${EN_CALLERS}\\s+${EN_CALLS}(?:(?:the|a|an)\\s+)?)${OPEN_QUOTE}$`,
+      'iu',
+    ),
     pronounLead: new RegExp(`^\\s*(?:(?:and|but|now),?\\s+)?${EN_ANAPHOR}\\s+(?:is|are|means?|consists?\\s+(?:in|of))\\s+`, 'iu'),
     expletive: new RegExp(`^(?:${WORD_CHAR}+ly\\s+)?(?!(?:an?|the|what|that|all|one|this|such|any)\\s)${WORD_CHAR}+\\s+(?:that|to)\\s`, 'iu'),
     senseLead:
@@ -252,7 +295,14 @@ const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
   },
   saints: words('st saint'),
   clauseWords: words('who whom whose which that when where while with from in at on to and or is was named called'),
-  listedThing: EN_LISTED_THING,
+  listedThing: listedThing(EN_LISTED_SORTS),
+  listedNamedThing: listedThing('vessel'),
+  titledWork: new RegExp(
+    `(?<!${WORD_CHAR})(?:${eitherCase(EN_TITLED_SORTS)}s?(?!${WORD_CHAR})|(?:[Ww]ritten|[Pp]ainted|[Cc]omposed|[Pp]ublished|[Aa]uthor)(?!${WORD_CHAR})|by\\s+\\p{Lu}|\\p{Lu}[\\p{L}.-]*['\u2019]s?\\s)`,
+    'u',
+  ),
+  titleBy: /^["'\u201D\u2019\u00BB]?,?\s+(?:written\s+)?by\s+\p{Lu}/u,
+  alsoCalled: /(?<!\p{L})(?:(?:also|otherwise)\s+(?:called|named|termed|known\s+as)|another\s+(?:name|word|term)\s+for)\s+(.+)$/iu,
 };
 
 const NONE: Omit<NonFictionCastLexicon, 'language'> = {
@@ -278,11 +328,16 @@ const NONE: Omit<NonFictionCastLexicon, 'language'> = {
   adjectiveEnding: null,
   capitalMarksTerm: false,
   termMark: null,
+  calling: null,
   defining: null,
   kin: null,
   saints: new Set(),
   clauseWords: new Set(),
   listedThing: null,
+  listedNamedThing: null,
+  titledWork: null,
+  titleBy: null,
+  alsoCalled: null,
 };
 
 /** The cast words for a book's language. A book with no language is read as English, as the other lexicons read it. */

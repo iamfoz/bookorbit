@@ -144,6 +144,47 @@ describe('assembleNonFictionGuide', () => {
     expect(joinNames(assembleNonFictionGuide(joinedInput).payload)).toEqual(['Drifts', 'losses']);
   });
 
+  describe('the title of a file of several chapters', () => {
+    const long = (seed: string) => `${seed} ${'and so the talk went on about it '.repeat(8).trim()}.`;
+    const preface = ['PREFACE', long('I gave these talks in winter')];
+    const contents = ['CONTENTS', 'LECTURE I.', 'LECTURE II.', 'LECTURE III.', 'LECTURE IV.'];
+    const talks = ['LECTURE I.', long('Salt'), 'LECTURE II.', long('Wool'), long('Wool'), 'LECTURE III.', long('Glass')];
+    const built = (lines: string[], more: { left?: string[]; notes?: string[] } = {}) => {
+      const cast = essayCast({}, () => [], [lines, ['LECTURE IV.', long('Iron')]]);
+      const passages = cast.text.passages.map((passage) =>
+        passage.chapter === 1 ? { ...passage, text: lines.filter((line) => !more.left?.includes(line)).join('\n') } : passage,
+      );
+      const body = passages.find((passage) => passage.chapter === 1)!;
+      const noteRanges = more.notes
+        ? { [body.id]: more.notes.map((note) => ({ start: body.text.indexOf(note), end: body.text.indexOf(note) + note.length })) }
+        : {};
+      const chapters = cast.text.chapters.map((chapter, index) => ({ ...chapter, title: index === 0 ? 'LECTURE II.' : 'LECTURE IV.' }));
+      const text = { ...cast.text, chapters, passages, noteRanges };
+      const before = JSON.stringify(text);
+      const titles = assembleNonFictionGuide({ ...essayAssembleInput(cast), text }).payload.sections.map((item) => item.title);
+      expect(JSON.stringify(text)).toBe(before);
+      return titles;
+    };
+
+    it('is their range, and the text result keeps its own', () => {
+      expect(built(talks)).toEqual(['LECTURE I. \u2013 LECTURE III.', 'LECTURE IV.']);
+      expect(built([...preface, ...talks])).toEqual(['LECTURE I. \u2013 LECTURE III.', 'LECTURE IV.']);
+    });
+
+    it('is not read from what was left out or from notes', () => {
+      const cut = [...preface, ...contents.filter((line) => !talks.includes(line))];
+      expect(built([...cut, ...talks], { left: cut })[0]).toBe('LECTURE I. \u2013 LECTURE III.');
+      const note = `LECTURE V.`;
+      const body = long('A note on tin');
+      expect(built([...talks, note, body], { notes: [note, body] })[0]).toBe('LECTURE I. \u2013 LECTURE III.');
+      expect(built([...talks, note, body])[0]).toBe('LECTURE I. \u2013 LECTURE V.');
+    });
+
+    it('stays the chapter\u2019s own where the file holds the end of one chapter and the start of the next', () => {
+      expect(built([long('Salt'), long('Salt'), 'LECTURE II.', long('Wool')])[0]).toBe('LECTURE II.');
+    });
+  });
+
   it('titles a section by the chapter read from it, and leaves a section with no chapter its own title', () => {
     const sections = [
       { ...input.sections[0], title: 'FOOTNOTES:' },
@@ -442,6 +483,21 @@ describe('assembleNonFictionGuide', () => {
       expect(first.at).toMatchObject({ s: 2, q: 'habit' });
       const raw = cast.raw.get(2)!;
       expect('o' in first.at && first.at.o).toBe(raw.indexOf('habit grew'));
+    });
+
+    it('is so for a substance or an apparatus too, which keeps its subkind, and for no work', () => {
+      const first = (subkind: string) => {
+        const listed = essayCast({ c1p1: [], c2p1: [{ name: 'madder', subkind }] }, undefined, [
+          ['Then madder grew by the wall.'],
+          ['By madder I mean a red root. The madder is red.'],
+        ]);
+        const [item] = assembleNonFictionGuide(essayAssembleInput(listed)).payload.entities;
+        return [item.kind, item.subkind, item.names[0].at.s];
+      };
+      expect(first('concept')).toEqual(['idea', 'concept', 2]);
+      expect(first('substance')).toEqual(['object', 'substance', 2]);
+      expect(first('apparatus')).toEqual(['object', 'apparatus', 2]);
+      expect(first('work')).toEqual(['object', 'work', 3]);
     });
 
     it('leaves the heading the names step found it in for its first use in that passage', () => {

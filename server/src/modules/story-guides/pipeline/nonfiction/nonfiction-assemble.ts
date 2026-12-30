@@ -11,15 +11,17 @@ import {
 
 import { TIE_QUOTES, assembleStoryGuide, type AssembleDropped, type AssembleInput, type AssemblePlaced } from '../assemble-step';
 import { citationSpans } from '../../text/citations';
+import { countWords } from '../../text/section-parts';
 import { StoryAnchors } from '../anchors';
 import { nameKey, namePattern } from '../name-text';
 import { passageOrder } from '../step-context';
 import type { PassageSpan, StoryMergedEntity } from '../story-guide.types';
 import { nonFictionCastLexicon } from './nonfiction-cast-lexicon';
+import { chapterRangeTitle } from './nonfiction-chapter-titles';
 import { nonFictionLexicon } from './nonfiction-lexicon';
 import { beforeNoun, capitalisedInside } from './nonfiction-names-step';
 import type { NonFictionTextResult } from './nonfiction-text-step';
-import type { NonFictionMergeResult, NonFictionSummaryResult, NonFictionTiesResult } from './nonfiction.types';
+import { isIdeaLike, type NonFictionMergeResult, type NonFictionSummaryResult, type NonFictionTiesResult } from './nonfiction.types';
 
 /** An entry carries at most this many places where the book defines it. */
 export const DEFINITION_ANCHORS = 3;
@@ -138,7 +140,7 @@ function firstUses(input: NonFictionAssembleInput): Map<number, Map<string, Pass
 
   const found = new Map<number, Map<string, PassageSpan>>();
   for (const { id, kind } of review.cast) {
-    if (kind !== 'idea') continue;
+    if (!isIdeaLike(kind, merge.subkinds?.[id])) continue;
     const entity = merge.entities[id];
     const places = new Map<string, PassageSpan>();
     for (const name of entity.names) {
@@ -185,12 +187,11 @@ function firstUses(input: NonFictionAssembleInput): Map<number, Map<string, Pass
  */
 function namedEntities(input: NonFictionAssembleInput): StoryMergedEntity[] {
   const uses = firstUses(input);
-  const ideas = new Map(
-    input.review.cast.filter((cast) => cast.kind === 'idea').map((cast) => [nameKey(input.merge.entities[cast.id].name), cast.id]),
-  );
-  const member = new Map(input.review.cast.flatMap((cast) => cast.members.map((id) => [id, cast] as const)));
+  const cast = input.review.cast.filter(({ id, kind }) => isIdeaLike(kind, input.merge.subkinds?.[id]));
+  const ideas = new Map(cast.map(({ id }) => [nameKey(input.merge.entities[id].name), id]));
+  const members = new Set(cast.flatMap((item) => item.members));
   return input.merge.entities.map((entity) => {
-    if (member.get(entity.id)?.kind !== 'idea') return entity;
+    if (!members.has(entity.id)) return entity;
     const own = nameKey(entity.name);
     const names = entity.names.filter((name) => name.key === own || (ideas.get(name.key) ?? entity.id) === entity.id);
     const places = uses.get(entity.id);
@@ -236,14 +237,30 @@ function firstMentions(payload: StoryGuidePayloadV1, order: AnchorOrder): Map<st
 }
 
 /**
+ * The range of chapters a chapter's file holds, where its one title would name only one of them;
+ * read from its passages, which hold nothing that was left out.
+ */
+function rangeTitle(text: NonFictionAssembleInput['text'], chapter: number): string | null {
+  const lines = text.passages
+    .filter((passage) => passage.chapter === chapter)
+    .flatMap((passage) => {
+      const notes = text.noteRanges?.[passage.id] ?? [];
+      return [...passage.text.matchAll(/[^\n]+/gu)]
+        .filter(({ index }) => !notes.some(({ start, end }) => start <= index && index < end))
+        .map(([line]) => ({ text: line, words: countWords(line) }));
+    });
+  return chapterRangeTitle(lines);
+}
+
+/**
  * The story payload in the shape a client reads today, then what only a non-fiction guide has, in
  * optional fields: the variant, each entry's subkind where its kind agrees with it, where the book
  * defines it, the links between entries and each summary's claim. A member's definitions count for
  * its entity from its join on, so they never show a join early. Three plain fields differ from the
  * story assembly: a section a chapter was read from carries the chapter's title, which is the
  * heading its text prints and not the first contents entry of its file (often the notes of the
- * chapter before), a tie whose end is named only after its quote holds from there (see `heldFrom`), and every entry
- * lists its names in reading order, an idea from its first use on (see `namedEntities`).
+ * chapter before), or the range of its chapters where it holds several (see `rangeTitle`); a tie
+ * whose end is named only after its quote holds from there (see `heldFrom`); and every entry lists its names in reading order, an idea from its first use on (see `namedEntities`).
  */
 export function assembleNonFictionGuide(input: NonFictionAssembleInput): {
   payload: StoryGuidePayloadV1;
@@ -263,7 +280,8 @@ export function assembleNonFictionGuide(input: NonFictionAssembleInput): {
 
   const chapterTitle = new Map<number, string>();
   for (const chapter of input.text.chapters) {
-    if (chapter.title && !chapterTitle.has(chapter.s)) chapterTitle.set(chapter.s, chapter.title);
+    const title = rangeTitle(input.text, chapter.number) ?? chapter.title;
+    if (title && !chapterTitle.has(chapter.s)) chapterTitle.set(chapter.s, title);
   }
   payload.sections = payload.sections.map((section) => ({ ...section, title: chapterTitle.get(section.s) ?? section.title }));
   const sectionOrder = new Map(payload.sections.map((section, index) => [section.s, index]));

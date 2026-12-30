@@ -30,6 +30,8 @@ describe('nonFictionLexicon', () => {
       expect(lexicon.linkMisread).toBeNull();
       expect(lexicon.linkCues).toEqual({});
       expect(lexicon.linkStructures).toEqual({});
+      expect(lexicon.linkStated).toEqual({});
+      expect(lexicon.linkDoubted).toEqual({});
       expect(lexicon.cueDenied).toBeNull();
       expect(lexicon.linkPhrases).toEqual({});
       expect(lexicon.definitionCue).toBeNull();
@@ -111,6 +113,7 @@ describe('nonFictionLexicon', () => {
       `${A} is nothing more than ${B}`,
       `${B} is no less a right than ${A}`,
       `${A} and ${B} alike keep a people from extremes`,
+      `with ${A} we see more \u2014 here is a quicker way than ${B}`,
     ]) {
       expect(contrasts(sentence)).toBe(false);
     }
@@ -205,5 +208,25 @@ describe('nonFictionLexicon', () => {
       'natural law',
     ]);
     expect([...'what is known as the general will of a people'.matchAll(lexicon.definitionCue!)][0][1]).toBe('the general will of a people');
+  });
+
+  it('takes the words after "which we call" for a term, and none after a call for, upon or to something', () => {
+    const after = (text: string) => [...text.matchAll(nonFictionLexicon('en').definitionCue!)].map((match) => match[1]);
+    expect(after('a grey earth which we call veldrite.')).toEqual(['veldrite']);
+    expect(after('This is what the older dyers call the slow blue.')).toEqual(['the slow blue']);
+    expect(after('We now call this glimmer.')).toEqual(['glimmer']);
+    for (const text of [
+      'the help for which we call upon friends',
+      'a matter which we call attention to',
+      'the aid which men call for in need',
+      'We call upon the guild',
+      'They call it a day',
+      'They call this meeting to order.',
+      'what we call him',
+      'which did not call veldrite',
+      'the guild which I will call tomorrow',
+    ]) {
+      expect([text, after(text)]).toEqual([text, []]);
+    }
   });
 });

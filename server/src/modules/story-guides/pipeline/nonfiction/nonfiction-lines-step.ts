@@ -192,6 +192,30 @@ export function vagueLineWords(language: string | null | undefined): RegExp | nu
   return nonFictionLexicon(language).vagueLine;
 }
 
+/** A whole text that says only that nothing was given, beside the forms the story lexicon has. */
+const EN_MISSING =
+  '(?:none|nothing|not)(?: yet)? (?:given|stated|provided|available|specified|mentioned|described|defined|recorded)|' +
+  'no (?:description|definition|information|details?|profile|notes?)(?: (?:is |are )?(?:yet )?(?:given|stated|provided|available))?';
+const EN_MISSING_WHERE = '(?: (?:here|(?:in|by) the (?:book|text|chapter|notes)))?';
+
+const withMissing = new WeakMap<StoryLexicon, StoryLexicon>();
+
+/**
+ * The names a text is checked against, their lexicon also reading "None given" and the like as no
+ * text at all. Only a whole text is one: "None of the towns kept its walls" is a sentence. Unchanged
+ * for a language without cue words.
+ */
+export function withMissingForms(names: LineNames, language: string | null | undefined): LineNames {
+  if (!nonFictionLexicon(language).supported) return names;
+  const lexicon = names.lexicon ?? ENGLISH_STORY_LEXICON;
+  let extended = withMissing.get(lexicon);
+  if (!extended) {
+    extended = { ...lexicon, placeholder: new RegExp(`${lexicon.placeholder.source}|^(?:${EN_MISSING})${EN_MISSING_WHERE}$`, 'iu') };
+    withMissing.set(lexicon, extended);
+  }
+  return { ...names, lexicon: extended };
+}
+
 const NOTE_MARKERS = 'new|defined|glossary';
 const LEADING_MARKERS = new RegExp(`^(?:(?:${NOTE_MARKERS})\\s*:\\s*)+`, 'iu');
 const INNER_MARKERS = new RegExp(`([;:,.]\\s+)(?:(?:${NOTE_MARKERS})\\s*:\\s*)+`, 'giu');
@@ -353,6 +377,7 @@ export function fallbackNonFictionLine(
   for (const note of row.notes) {
     if (MARKED_NOTE.test(note)) continue;
     const text = cleanNonFictionLine(note);
+    if (isPlaceholder(text, names.lexicon)) continue;
     const line = text && (splitWords(text).length > NON_FICTION_LINE_MAX_WORDS ? trimNonFictionLine(text, names) : capitalised(text));
     if (line && !nonFictionLineProblem(line, names, { vague: check.vague, row: { name: row.name } })) return line;
   }
@@ -462,8 +487,9 @@ export async function writeNonFictionLines(
 ): Promise<NonFictionLinesResult> {
   const result: NonFictionLinesResult = { through, lines: [], dropped: [], rewritten: 0 };
   const vague = vagueLineWords(language);
+  const names = withMissingForms(later, language);
   for (let at = 0; at < rows.length; at += NON_FICTION_LINES_BATCH) {
-    await writeLinesBatch(ctx, rows.slice(at, at + NON_FICTION_LINES_BATCH), later, vague, result);
+    await writeLinesBatch(ctx, rows.slice(at, at + NON_FICTION_LINES_BATCH), names, vague, result);
   }
   return result;
 }
@@ -486,7 +512,7 @@ export function nonFictionLinesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'lines',
-    version: 2,
+    version: 3,
     slot: 'fast',
     dependsOn: ['text', 'merge', 'review'],
     sequential: true,

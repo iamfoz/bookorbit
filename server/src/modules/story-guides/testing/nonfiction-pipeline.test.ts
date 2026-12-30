@@ -973,7 +973,9 @@ describe('On Liberty, the first three sections, with hand-written answers', () =
     ]);
     expect(summaries.map((summary) => summary.through.s)).toEqual([1, 2, 2, 3]);
     const asked = (unit: string) => run.requests.filter((item) => item.step === 'summaries' && item.unit === unit).length;
-    expect(asked('c2p2')).toBe(2);
+    // The summary, its rewrite and the check of what is stored.
+    expect(asked('c2p2')).toBe(3);
+    expect((run.results.summaries.get('c2p2') as NonFictionSummaryStepResult).check?.outcome).toBe('unchanged');
     const last = run.results.summaries.get('c3p2') as StorySummaryResult;
     expect(last.text).toBe('Individuality is one of the elements of well-being.');
     expect(last.dropped?.reason).toBe('too-long');

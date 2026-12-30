@@ -33,7 +33,8 @@ describe("the non-fiction vocabulary", () => {
     expect(Object.keys(STORY_GUIDE_SUBKIND_KINDS).sort()).toEqual([...STORY_GUIDE_SUBKINDS].sort());
     for (const subkind of STORY_GUIDE_SUBKINDS) expect(STORY_GUIDE_ENTITY_KINDS).toContain(STORY_GUIDE_SUBKIND_KINDS[subkind]);
     expect(STORY_GUIDE_SUBKIND_KINDS).toMatchObject({ person: "character", organisation: "group", school: "group", concept: "idea", term: "idea" });
-    expect(STORY_GUIDE_SUBKIND_KINDS).toMatchObject({ work: "object", law: "object", place: "place", event: "event", experiment: "event" });
+    expect(STORY_GUIDE_SUBKIND_KINDS).toMatchObject({ work: "object", law: "object", substance: "object", apparatus: "object" });
+    expect(STORY_GUIDE_SUBKIND_KINDS).toMatchObject({ place: "place", event: "event", experiment: "event" });
   });
 
   it("emits only tie types of the registry, and none that says love, friendship, enmity or owning", () => {
@@ -74,7 +75,8 @@ describe("the non-fiction vocabulary", () => {
       expect(info.symmetric).toBe(info.type === "contrasts_with");
     }
     expect(storyGuideLinkType("wrote")).toMatchObject({ from: ["person"], to: ["work", "law"], label: "wrote" });
-    expect(storyGuideLinkType("contrasts_with")).toMatchObject({ from: ["concept", "term", "school"], to: ["concept", "term", "school"] });
+    const opposable = ["concept", "term", "substance", "apparatus", "school"];
+    expect(storyGuideLinkType("contrasts_with")).toMatchObject({ from: opposable, to: opposable });
     expect(storyGuideLinkType("enemy_of")).toBeUndefined();
     expect(storyGuideLinkType("unknown")).toBeUndefined();
   });

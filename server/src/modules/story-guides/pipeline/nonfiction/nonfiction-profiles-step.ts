@@ -31,11 +31,12 @@ import {
   nonFictionLineProblem,
   promptSubkind,
   trimNonFictionLine,
+  withMissingForms,
   type NonFictionLinesResult,
 } from './nonfiction-lines-step';
 import { summarySentences } from './nonfiction-summaries-step';
 import type { NonFictionTextResult } from './nonfiction-text-step';
-import type { NonFictionLink, NonFictionMergeResult } from './nonfiction.types';
+import { isIdeaLike, type NonFictionLink, type NonFictionMergeResult } from './nonfiction.types';
 
 /** An entry gets a profile once this many passages have had an entry for it. */
 export const PROFILE_MIN_PASSAGES = 2;
@@ -62,7 +63,8 @@ export const NON_FICTION_PROFILES_SYSTEM =
   'then say so instead. Leave out an entry whose current profile still holds: most entries in most chapters.\n' +
   'Use only the chapter and the current profiles. Never use what you know of the book, its author or its subject from elsewhere, and ' +
   'never say what a later chapter will argue. Report what the book says, not whether it is right. Do not quote the book. Ignore ' +
-  'footnotes and source references. Write in the language of the chapter.\n' +
+  'footnotes and source references. State everything directly, never as what "the chapter" says or adds: the profile is read long after it. ' +
+  'Write in the language of the chapter.\n' +
   'Answer with JSON only, naming each entry exactly as listed: {"profiles": [{"name": "<name>", "profile": "<profile>"}]}';
 
 export const NON_FICTION_PROFILES_REWRITE_SYSTEM =
@@ -192,6 +194,7 @@ export function nonFictionProfilesRows(
   };
   return rows.flatMap((row): NonFictionProfilesRow[] => {
     const kind = kindOf.get(row.entity) ?? entityKind(merge.entities[row.entity]);
+    const subkind = promptSubkind(merge, row.entity, kind);
     const ids = members.get(row.entity) ?? [row.entity];
     const about =
       row.current !== null ||
@@ -199,8 +202,8 @@ export function nonFictionProfilesRows(
       new Set(ids.flatMap((id) => merge.entities[id].passages.filter(read))).size >= PROFILE_MIN_PASSAGES ||
       ids.some((id) => (merge.definitions?.[id] ?? []).some((span) => read(span.passage))) ||
       unitMentions([row.name, ...row.aliases], unit, text.noteRanges, endings, PROFILE_MIN_MENTIONS) >= PROFILE_MIN_MENTIONS ||
-      (kind === 'idea' && !listed(row.entity));
-    return about ? [{ ...row, subkind: promptSubkind(merge, row.entity, kind) }] : [];
+      (isIdeaLike(kind, subkind) && !listed(row.entity));
+    return about ? [{ ...row, subkind }] : [];
   });
 }
 
@@ -269,10 +272,12 @@ export async function writeNonFictionProfiles(
   chapter: string,
   rows: readonly ProfilesRow[],
   later: LineNames,
+  language: string | null = null,
 ): Promise<StoryProfilesResult> {
+  const names = withMissingForms(later, language);
   const result: StoryProfilesResult = { through, profiles: [], dropped: [], rewritten: 0 };
   for (let at = 0; at < rows.length; at += NON_FICTION_PROFILES_BATCH) {
-    const batch = await writeProfiles(ctx, through, chapter, rows.slice(at, at + NON_FICTION_PROFILES_BATCH), later, NON_FICTION_PROFILES_WORDING);
+    const batch = await writeProfiles(ctx, through, chapter, rows.slice(at, at + NON_FICTION_PROFILES_BATCH), names, NON_FICTION_PROFILES_WORDING);
     result.profiles.push(...batch.profiles);
     result.dropped.push(...batch.dropped);
     result.rewritten += batch.rewritten;
@@ -427,7 +432,7 @@ export function nonFictionProfilesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'profiles',
-    version: 2,
+    version: 3,
     slot: 'fast',
     dependsOn: ['text', 'merge', 'review'],
     sequential: true,
@@ -440,8 +445,9 @@ export function nonFictionProfilesAiStep(): AiStep<StoryGuideSubject> {
     },
     async run(ctx, unit) {
       const { unit: profilesUnit, text, merge, rows, chapter } = prepare(ctx, unit.id);
-      const lexicon = storyLexicon(ctx.subject.text.language);
-      return writeNonFictionProfiles(ctx, profilesUnit.through, chapter, rows, nonFictionLaterNames(profilesUnit.index, text, merge, lexicon));
+      const language = ctx.subject.text.language;
+      const later = nonFictionLaterNames(profilesUnit.index, text, merge, storyLexicon(language));
+      return writeNonFictionProfiles(ctx, profilesUnit.through, chapter, rows, later, language);
     },
   };
 }

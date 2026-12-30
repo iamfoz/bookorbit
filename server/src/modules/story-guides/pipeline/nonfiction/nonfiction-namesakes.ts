@@ -10,6 +10,10 @@ import type { NonFictionApartPair, NonFictionNameEntry, NonFictionSplit } from '
 type Described = StoryNameEntry & Partial<Pick<NonFictionNameEntry, 'subkind' | 'definition'>>;
 type Names = ReadonlyMap<string, StoryNamesResult>;
 
+/** Entries that must not join what else has their name: works called after something, and ideas or stuff called as a person, place or body is. */
+const NAMESAKE_GROUPS = ['work', 'idea'] as const;
+export type NamesakeGroup = (typeof NAMESAKE_GROUPS)[number];
+
 export interface NamesakeMerge extends StoryMergeResult {
   /** Pairs of people of one first name that the passages do not show to be one, by entity id. */
   apart: NonFictionApartPair[];
@@ -421,12 +425,13 @@ function group(all: readonly Namesake[], surnames: ReadonlyMap<string, number>, 
  * their descriptions agree, that person is the one the whole book calls by it (see `mainBearer`), or
  * is the only one the name can mean in its chapter; and never one listed beside them in a passage or shown to be another relative of the same person.
  * Everyone else stays an entry of their own, which `split` records, and `apart` lists the pairs
- * for the steps that join later, with a relative and others of the first name (see `relativesApart`). Works, merged on their own, keep their entries too.
+ * for the steps that join later, with a relative and others of the first name (see `relativesApart`). Entries `apartAs` gives a group are merged within
+ * it, and keep their entries too.
  */
 export function mergeNamesakes(
   passages: readonly StoryPassage[],
   names: Names,
-  isApart: (entry: Described) => boolean,
+  apartAs: (entry: Described) => NamesakeGroup | null,
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
   cast: NonFictionCastLexicon,
 ): NamesakeMerge {
@@ -434,11 +439,11 @@ export function mergeNamesakes(
   const mentioned = new Set<StoryNameEntry>(contested.map((mention) => mention.entry));
   const part = (keep: (entry: Described) => boolean): Names =>
     new Map([...names].map(([id, result]) => [id, { ...result, entries: (result.entries as Described[]).filter(keep) }]));
-  const main = part((entry) => !mentioned.has(entry) && !isApart(entry));
-  const works = part((entry) => !mentioned.has(entry) && isApart(entry));
+  const main = part((entry) => !mentioned.has(entry) && apartAs(entry) === null);
+  const own = (group: NamesakeGroup) => part((entry) => !mentioned.has(entry) && apartAs(entry) === group);
   const sources = [
     { names: main, merge: mergeNames(passages, main, lexicon), mention: null as Mention | null },
-    { names: works, merge: mergeNames(passages, works, lexicon), mention: null },
+    ...NAMESAKE_GROUPS.map(own).map((names) => ({ names, merge: mergeNames(passages, names, lexicon), mention: null })),
     ...contested.map((mention) => {
       const one: Names = new Map([[mention.passage.id, { ...names.get(mention.passage.id)!, entries: [mention.entry] }]]);
       return { names: one, merge: mergeNames([mention.passage], one, lexicon), mention };

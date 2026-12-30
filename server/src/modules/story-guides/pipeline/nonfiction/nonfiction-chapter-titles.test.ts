@@ -1,4 +1,4 @@
-import { chapterMark, chapterTitles, numeralValue, type HeadingKind, type TitledSection } from './nonfiction-chapter-titles';
+import { chapterMark, chapterRangeTitle, chapterTitles, numeralValue, type HeadingKind, type TitledSection } from './nonfiction-chapter-titles';
 
 /** Lines as `[text, words]`, with the contents titles the text prints given by their line. */
 function file(s: number, lines: [string, number][], more: Partial<TitledSection> & { kinds?: Record<string, HeadingKind> } = {}): TitledSection {
@@ -35,6 +35,77 @@ describe('chapterMark', () => {
       null,
     ]);
     expect(['iv', '12', 'civil', 'mix'].map(numeralValue)).toEqual([4, 12, null, null]);
+  });
+});
+
+describe('chapterRangeTitle', () => {
+  const range = (...lines: [string, number][]) => chapterRangeTitle(lines.map(([text, words]) => ({ text, words })));
+
+  it('names the first and the last of several chapters by their printed numbers, when none covers half', () => {
+    expect(range(['TALK I.', 2], [TEXT, 400], ['TALK II.', 2], [TEXT, 400], ['TALK III.', 2], [TEXT, 400])).toBeNull();
+    expect(range(['LECTURE I.', 2], [TEXT, 400], ['LECTURE II.', 2], [TEXT, 500], ['LECTURE III.', 2], [TEXT, 400])).toBe(
+      'LECTURE I. \u2013 LECTURE III.',
+    );
+    expect(range(['Chapter Two: Salt', 3], [TEXT, 400], ['Chapter Three: Wool', 3], [TEXT, 400], ['Chapter Four', 2], [TEXT, 400])).toBe(
+      'Chapter Two \u2013 Chapter Four',
+    );
+    expect(range(['IV. FEJEZET', 2], [TEXT, 400], ['V. FEJEZET', 2], [TEXT, 400], ['VI. FEJEZET', 2], [TEXT, 400])).toBe(
+      'IV. FEJEZET \u2013 VI. FEJEZET',
+    );
+    expect(
+      range(['Cap\u00EDtulo 1. La sal', 4], [TEXT, 400], ['Cap\u00EDtulo 2. La lana', 4], [TEXT, 400], ['Cap\u00EDtulo 3', 2], [TEXT, 400]),
+    ).toBe('Cap\u00EDtulo 1. \u2013 Cap\u00EDtulo 3');
+  });
+
+  it('gives none where one chapter, or what stands before the first, covers half of the words', () => {
+    expect(range(['CHAPTER I', 2], [TEXT, 98], ['CHAPTER II', 2], [TEXT, 48], ['CHAPTER III', 2], [TEXT, 48])).toBeNull();
+    expect(range(['CHAPTER I', 2], [TEXT, 97], ['CHAPTER II', 2], [TEXT, 49], ['CHAPTER III', 2], [TEXT, 48])).toBe('CHAPTER I \u2013 CHAPTER III');
+    expect(range([TEXT, 700], ['CHAPTER II', 2], [TEXT, 300], ['CHAPTER III', 2], [TEXT, 300])).toBeNull();
+    expect(range([TEXT, 200], ['CHAPTER II', 2], [TEXT, 300], ['CHAPTER III', 2], [TEXT, 300])).toBe('CHAPTER II \u2013 CHAPTER III');
+  });
+
+  it('gives none for the end of one chapter and the start of the next', () => {
+    expect(range([TEXT, 500], ['CHAPTER III', 2], [TEXT, 400])).toBeNull();
+    expect(range([TEXT, 400], ['CHAPTER III', 2], [TEXT, 500])).toBeNull();
+  });
+
+  it('takes no list of contents, no part, no prose and no number that starts again for a chapter', () => {
+    const list: [string, number][] = [
+      ['CHAPTER I', 2],
+      ['Salt', 1],
+      ['CHAPTER II', 2],
+      ['Wool', 1],
+      ['CHAPTER III', 2],
+    ];
+    expect(range([TEXT, 400], ...list, [TEXT, 400], [TEXT, 100])).toBeNull();
+    expect(range(...list, ['CHAPTER I', 2], [TEXT, 400], ['CHAPTER II', 2], [TEXT, 400], ['CHAPTER III', 2], [TEXT, 400])).toBe(
+      'CHAPTER I \u2013 CHAPTER III',
+    );
+    expect(range(['I.', 1], [TEXT, 400], ['II.', 1], [TEXT, 400], ['III.', 1], [TEXT, 400])).toBeNull();
+    expect(range(['Chapter 1 shows the cost.', 5], [TEXT, 400], ['Chapter 2 shows the gain.', 5], [TEXT, 400], [TEXT, 100])).toBeNull();
+    expect(range(['CHAPTER I', 2], [TEXT, 400], ['CHAPTER II', 2], [TEXT, 400], ['CHAPTER I', 2], [TEXT, 400])).toBeNull();
+    expect(range(['LECTURE I', 2], [TEXT, 400], ['CHAPTER II', 2], [TEXT, 400], ['LECTURE III', 2], [TEXT, 400])).toBeNull();
+    expect(range()).toBeNull();
+  });
+
+  it('gives none where a chapter has no paragraph, whether it is the longest, the first or the last', () => {
+    const short: [string, number][] = Array.from({ length: 30 }, () => [TEXT, 30]);
+    const few = short.slice(0, 5);
+    expect(range(['CHAPTER I', 2], [TEXT, 300], ['CHAPTER II', 2], ...short, ['CHAPTER III', 2], [TEXT, 300])).toBeNull();
+    expect(range(['CHAPTER I', 2], ...few, ['CHAPTER II', 2], [TEXT, 300], ['CHAPTER III', 2], [TEXT, 300])).toBeNull();
+    expect(range(['CHAPTER I', 2], [TEXT, 300], ['CHAPTER II', 2], [TEXT, 300], ['CHAPTER III', 2], ...few)).toBeNull();
+  });
+
+  it('gives none where a number is spelled in two words, which it cannot count', () => {
+    for (const last of ['Chapter Twenty-One', 'Chapter Twenty One', 'CHAPTER TWENTY-ONE. Tin'])
+      expect(range(['Chapter Eighteen', 2], [TEXT, 300], ['Chapter Nineteen', 2], [TEXT, 300], [last, 3], [TEXT, 300])).toBeNull();
+    expect(range(['Chapter Eighteen', 2], [TEXT, 300], ['Chapter Nineteen', 2], [TEXT, 300], ['Chapter Twenty', 2], [TEXT, 300])).toBe(
+      'Chapter Eighteen \u2013 Chapter Twenty',
+    );
+  });
+
+  it('counts a heading printed twice as one chapter', () => {
+    expect(range(['CHAPTER I', 2], [TEXT, 300], ['CHAPTER I', 2], [TEXT, 300], ['CHAPTER II', 2], [TEXT, 400])).toBeNull();
   });
 });
 

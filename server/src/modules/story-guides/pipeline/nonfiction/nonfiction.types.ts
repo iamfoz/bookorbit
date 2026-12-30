@@ -1,4 +1,4 @@
-import type { StoryGuideLinkType, StoryGuideSubkind } from '@bookorbit/types';
+import type { StoryGuideEntityKind, StoryGuideLinkType, StoryGuideSubkind } from '@bookorbit/types';
 
 import type {
   PassageSpan,
@@ -9,6 +9,17 @@ import type {
   StorySummaryResult,
   StoryTiesResult,
 } from '../story-guide.types';
+
+/**
+ * What passages file one and the same thing under, now as this and now as that. They are held to the
+ * same checks, and entries of one wording join across them.
+ */
+export const IDEA_LIKE_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['concept', 'term', 'substance', 'apparatus']);
+
+/** Whether an entry is held to the rules for ideas: by its subkind, or by its kind where it has none. */
+export function isIdeaLike(kind: StoryGuideEntityKind | undefined, subkind: string | undefined): boolean {
+  return subkind ? (IDEA_LIKE_SUBKINDS as ReadonlySet<string>).has(subkind) : kind === 'idea';
+}
 
 /** One entry of a passage's cast in a non-fiction guide. Its `kind` is the kind its subkind is filed under. */
 export interface NonFictionNameEntry extends StoryNameEntry {

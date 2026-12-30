@@ -51,6 +51,8 @@ export type NonFictionLinkRule =
   | 'written by someone else'
   | 'a fight and no argument'
   | 'a contrast of two others'
+  | 'put together with the other, no part of it'
+  | 'no part stated of the two'
   | 'already kept from the same words';
 
 export type NonFictionCheckedDrop = NonFictionDroppedTie & { rule?: NonFictionLinkRule };
@@ -89,10 +91,12 @@ export const NON_FICTION_LINKS_SYSTEM =
   '- influenced: a (a person, school or work) influenced b (a person or school).\n' +
   '- wrote: a (a person) wrote b (a work or law).\n' +
   '- founded: a (a person) founded b (an organisation or school).\n' +
-  '- defines: a (a person or work) defines or names b (a concept or term).\n' +
-  '- example_of: a is given as an example or a case of b (a concept or term).\n' +
-  '- part_of: a (a concept, term or organisation) is a part or a branch of b (a concept, term or organisation).\n' +
-  '- contrasts_with: the passage sets a against b (both concepts or terms) or tells them apart.\n' +
+  '- defines: a (a person or work) defines or names b (a concept, term, substance or apparatus).\n' +
+  '- example_of: a is given as an example, a case or a kind of b (a concept, term, substance or apparatus).\n' +
+  '- part_of: a (a concept, term, substance, apparatus or organisation) is a part or a branch of b (one of the same). a is the part, b ' +
+  'the whole. It also covers what a substance is composed of (a is one of its constituents) and the parts of an apparatus. A thing ' +
+  'only needed for, used in, mixed with, held in or produced by another is not a part of it.\n' +
+  '- contrasts_with: the passage sets a against b (concepts, terms, substances, apparatus or schools of thought) or tells them apart.\n' +
   'Rules:\n' +
   '- The passage must state it in words. Never use what you know about the people, the book or its subject from elsewhere.\n' +
   '- Never use a type for something like it. Disagreeing with someone is argues_against, never a personal tie. Writing a book is ' +
@@ -130,6 +134,8 @@ export function nonFictionLinkMinor(merge: Pick<NonFictionMergeResult, 'placemen
 const TIE_TYPES: ReadonlySet<string> = new Set(STORY_GUIDE_NONFICTION_TIE_TYPES);
 const FAMILY: ReadonlySet<string> = new Set(['parent_of', 'spouse_of', 'sibling_of', 'betrothed_to']);
 const PEOPLE: ReadonlySet<StoryGuideSubkind> = new Set(['person']);
+/** Things of matter: "8 parts of" shows no part of one, nor "different kinds of burning" a contrast. */
+const MATERIAL: ReadonlySet<StoryGuideSubkind> = new Set(['substance', 'apparatus']);
 
 /** The passage's entries as the links step reads them. */
 export interface NonFictionLinksCast {
@@ -206,7 +212,8 @@ function typeOf(value: unknown): string {
   return (typeof value === 'string' ? value : '').split(':').at(-1)!.trim().toLowerCase();
 }
 
-const SENTENCE_END = /[.!?\u2026]["'\u201D\u2019)\]]*\s/u;
+/** Not the full stop of "per cent. of", which cannot end a sentence. */
+const SENTENCE_END = /(?:[!?\u2026]["'\u201D\u2019)\]]*\s|\.["'\u201D\u2019)\]]*\s(?!\p{Ll}))/u;
 
 /** The sentence or sentences a span lies in, inside its block. */
 function sentenceAround(text: string, start: number, end: number, blockStart: number, blockEnd: number): [number, number] {
@@ -295,34 +302,66 @@ function markEnds(sentence: string, a: LinkEnd, b: LinkEnd, lexicon: NonFictionL
   return text.replace(/\u0000(\d+)\u0000/gu, (_all, place: string) => kept[Number(place)]);
 }
 
-/** The words from `LINK_CUE_REACH` before the nearer pair of the two ends to as many after it, without the ends; empty when they lie too far apart. */
-function betweenEnds(marked: string): string {
-  const words = splitWords(marked);
-  const at = (mark: string) => words.flatMap((word, index) => (word.includes(mark) ? [index] : []));
+/** A text and the stretch of it in which a cue is looked for, so that a denial is heard from outside the stretch. */
+interface Stretch {
+  text: string;
+  start: number;
+  end: number;
+}
+
+/** The words from `LINK_CUE_REACH` before the nearer pair of the two ends to as many after it, the ends blanked; empty when they lie too far apart. */
+function betweenEnds(marked: string): Stretch {
+  const words = [...marked.matchAll(/\S+/gu)];
+  const text = marked.replaceAll(LINK_END_A, ' ').replaceAll(LINK_END_B, ' ');
+  const at = (mark: string) => words.flatMap(([word], index) => (word.includes(mark) ? [index] : []));
   let best: [number, number] | null = null;
   for (const i of at(LINK_END_A)) {
     for (const j of at(LINK_END_B)) {
       if (!best || Math.abs(i - j) < Math.abs(best[0] - best[1])) best = [i, j];
     }
   }
-  if (!best || Math.abs(best[0] - best[1]) > LINK_ENDS_MAX_APART) return '';
-  const [low, high] = [Math.min(...best), Math.max(...best)];
-  return words
-    .slice(Math.max(0, low - LINK_CUE_REACH), high + LINK_CUE_REACH + 1)
-    .join(' ')
-    .replaceAll(LINK_END_A, ' ')
-    .replaceAll(LINK_END_B, ' ');
+  if (!best || Math.abs(best[0] - best[1]) > LINK_ENDS_MAX_APART) return { text, start: 0, end: 0 };
+  const first = words[Math.max(0, Math.min(...best) - LINK_CUE_REACH)];
+  const last = words[Math.min(words.length - 1, Math.max(...best) + LINK_CUE_REACH)];
+  return { text, start: first.index, end: last.index + last[0].length };
 }
 
-/** How often a stretch holds the cue as said, and how often with the words around it denying it. */
-function readCue(stretch: string, cue: RegExp, denied: NonFictionLexicon['cueDenied']): { shown: number; denied: number } {
+/** Whether the clause a cue stands in denies it. A denial in another clause of the sentence says nothing of it. */
+function isDenied(text: string, start: number, end: number, denied: NonFictionLexicon['cueDenied']): boolean {
+  if (!denied) return false;
+  const clauseOf = (before: string) => {
+    const last = [...before.matchAll(denied.clause)].at(-1);
+    return last ? before.slice(last.index + last[0].length) : before;
+  };
+  const before = text.slice(0, start);
+  const clauses = [before, before.replace(denied.aside, ' ')].map(clauseOf);
+  return clauses.some((clause) => denied.before.test(clause) || denied.within.test(clause)) || denied.after.test(text.slice(end));
+}
+
+/** How often a stretch holds the cue as said, and how often denied. */
+function readCue({ text, start, end }: Stretch, cue: RegExp, denied: NonFictionLexicon['cueDenied']): { shown: number; denied: number } {
   const count = { shown: 0, denied: 0 };
-  for (const match of stretch.matchAll(new RegExp(cue.source, 'giu'))) {
-    const isDenied =
-      !!denied && (denied.before.test(stretch.slice(0, match.index)) || denied.after.test(stretch.slice(match.index + match[0].length)));
-    count[isDenied ? 'denied' : 'shown']++;
+  for (const match of text.slice(start, end).matchAll(new RegExp(cue.source, 'giu'))) {
+    const at = start + match.index;
+    count[isDenied(text, at, at + match[0].length, denied) ? 'denied' : 'shown']++;
   }
   return count;
+}
+
+/** Whether a sentence says in so many words that a link of the type runs from a to b, neither denied nor doubted. */
+function linkStated(type: StoryGuideLinkType, marked: string, holds: boolean, lexicon: NonFictionLexicon): boolean {
+  const doubted = lexicon.linkDoubted[type];
+  return (lexicon.linkStated[type] ?? []).some((pattern) =>
+    [...marked.matchAll(pattern)].some((match) => {
+      const end = match.index + match[0].length;
+      return (
+        (!holds || match.groups?.holds === undefined) &&
+        !isDenied(marked, match.index, end, lexicon.cueDenied) &&
+        !doubted?.before.test(marked.slice(clauseStart(marked, match.index), end)) &&
+        !doubted?.after.test(marked.slice(end))
+      );
+    }),
+  );
 }
 
 /**
@@ -461,7 +500,24 @@ function misread(
   if (type === 'contrasts_with') {
     const match = words.contrastOf.exec(said);
     const pair = match?.groups?.pair ?? '';
-    const both = pair.includes(LINK_END_A) && pair.includes(LINK_END_B);
+    const parts = (whole: string) => {
+      const [one, ...other] = whole.split(words.pairJoin);
+      const sides = other.length > 0 ? [one, other.join(' ')] : [whole, whole];
+      return [
+        [LINK_END_A, LINK_END_B],
+        [LINK_END_B, LINK_END_A],
+      ].some((marks) => marks.every((mark, index) => sides[index].includes(mark)));
+    };
+    const both = parts(pair);
+    const apart = words.contrastApart.exec(marked)?.groups?.pair;
+    if (apart !== undefined && !parts(apart) && !words.pointsBack.test(apart)) return 'a contrast of two others';
+    const from = words.contrastFrom.exec(marked);
+    if (from) {
+      const other = from.groups?.other ?? '';
+      const subject = marked.slice(clauseStart(marked, from.index), from.index);
+      const told = (one: string, two: string) => other.includes(two) && (subject.includes(one) || words.pointsBack.test(subject));
+      if (!told(LINK_END_A, LINK_END_B) && !told(LINK_END_B, LINK_END_A) && !words.pointsBack.test(other)) return 'a contrast of two others';
+    }
     if (match && !both && !words.pointsBack.test(pair) && !cue.test(said.replace(match[0], ' ').replace(words.contrastAlone, ' ')))
       return 'a contrast of two others';
   }
@@ -485,6 +541,11 @@ function overlapsAny(start: number, end: number, ranges: readonly { start: numbe
  * sentence between the two ends and `LINK_CUE_REACH` words either side of them, or by a structure
  * of the lexicon over the sentence. A cue that the words near it deny, in the quote or beside the
  * ends, drops a tie as well as a link. A language without cue words keeps nothing.
+ *
+ * What a thing is composed of is read only where the sentence states it of the two (see `linkStated`),
+ * and a pair given the wrong way round is dropped. A substance or an apparatus is part of something
+ * only so, and what an apparatus contains is no part of it unless it is an apparatus too. Either is
+ * set against something only by such a wording or a word that says nothing else.
  *
  * A tie is also shown by a structure of the lexicon over the sentence, and one of family only so (see
  * `tieStated`). A quote someone says of themselves or to another shows no tie unless it names both.
@@ -598,11 +659,26 @@ export function checkNonFictionLinks(
       } else if (!reason) {
         const marked = evidence === 'quote' ? markEnds(sentence, endA, endB, lexicon) : '';
         const said = text.slice(span[0], span[1]);
+        const is = (name: string, subkind: StoryGuideSubkind) => cast.subkindOf.get(name) === subkind || cast.bookSubkindOf.get(name) === subkind;
+        /** A vessel contains what is no part of it. */
+        const holds = (part: string, whole: string) => is(whole, 'apparatus') && !is(part, 'apparatus');
+        /** The sentence with longer names of other entries left whole: "oil of cloves" is no oil, and no cloves. */
+        const strictly = (one: LinkEnd, other: LinkEnd) =>
+          evidence === 'quote'
+            ? markEnds(
+                sentence,
+                one,
+                other,
+                lexicon,
+                [...cast.namesOf.values()].filter((names) => names !== one.names && names !== other.names).flat(),
+              )
+            : '';
         const structure = family
           ? stated
           : tie
             ? tieStated(type as StoryGuideNonFictionTieType, sentence, endA, endB, cast, lexicon)
-            : (lexicon.linkStructures[type as StoryGuideLinkType] ?? []).some((pattern) => pattern.test(marked));
+            : (lexicon.linkStructures[type as StoryGuideLinkType] ?? []).some((pattern) => pattern.test(marked)) ||
+              linkStated(type as StoryGuideLinkType, strictly(endA, endB), holds(a, b), lexicon);
         if (tie && lexicon.addressed?.test(said) && !(inA(said) && inB(said))) {
           reason = 'type not shown by the quote';
           rule = 'said by someone in a quote';
@@ -612,6 +688,12 @@ export function checkNonFictionLinks(
         } else if (!structure && tie && lexicon.tieReversed[type as StoryGuideNonFictionTieType]?.some((pattern) => pattern.test(marked))) {
           reason = 'type not shown by the quote';
           rule = 'stated the other way round';
+        } else if (type === 'part_of' && !structure && linkStated(type, strictly(endB, endA), holds(b, a), lexicon)) {
+          reason = 'type not shown by the quote';
+          rule = 'stated the other way round';
+        } else if (type === 'part_of' && !structure && lexicon.linkMisread?.joined.test(marked)) {
+          reason = 'type not shown by the quote';
+          rule = 'put together with the other, no part of it';
         } else if (!tie) {
           const target = cast.bookSubkindOf.get(b) ?? cast.subkindOf.get(b)!;
           rule =
@@ -619,12 +701,22 @@ export function checkNonFictionLinks(
           if (rule) reason = 'type not shown by the quote';
         }
         if (!reason && !structure) {
-          const words = withoutNames(said, [...endA.names, ...endB.names], lexicon);
-          const [inQuote, beside] = [words, betweenEnds(marked)].map((stretch) => readCue(stretch, cue!, lexicon.cueDenied));
-          if (inQuote.denied + beside.denied > 0) {
+          const [head, words, tail] = [text.slice(from, span[0]), said, text.slice(span[1], to)].map((part) =>
+            withoutNames(part, [...endA.names, ...endB.names], lexicon),
+          );
+          const quoted = { text: head + words + tail, start: head.length, end: head.length + words.length };
+          const material = [a, b].some((name) => [...MATERIAL].some((subkind) => is(name, subkind)));
+          const sure = (type === 'contrasts_with' && material && lexicon.linkMisread?.contrastSure) || cue!;
+          const stretches = [quoted, betweenEnds(marked)];
+          const [inQuote, beside] = stretches.map((stretch) => readCue(stretch, sure, lexicon.cueDenied));
+          if (stretches.some((stretch) => readCue(stretch, cue!, lexicon.cueDenied).denied > 0)) {
             reason = 'type not shown by the quote';
             rule = 'cue negated';
           } else if (inQuote.shown + (tie ? 0 : beside.shown) === 0) reason = 'type not shown by the quote';
+          else if (type === 'part_of' && material) {
+            reason = 'type not shown by the quote';
+            rule = 'no part stated of the two';
+          }
         }
       }
       if (!reason && (cast.minor.has(a) || cast.minor.has(b))) {
@@ -739,7 +831,7 @@ export function nonFictionLinksAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'ties',
-    version: 4,
+    version: 5,
     slot: 'fast',
     dependsOn: ['text', 'names', 'merge', 'review'],
     units: (ctx) => passagesWithCast(textResult(ctx), namesResults(ctx)).map((passage) => ({ id: passage.id })),

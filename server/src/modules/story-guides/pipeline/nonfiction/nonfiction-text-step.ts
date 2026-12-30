@@ -23,7 +23,7 @@ import {
   type TextStepResult,
 } from '../text-step';
 
-export const NON_FICTION_TEXT_VERSION = 3;
+export const NON_FICTION_TEXT_VERSION = 4;
 
 export type NonFictionFrontReason =
   /** A line that names front matter: "With an Introduction by ...", a copyright line, a contents heading. */
@@ -111,6 +111,7 @@ const THANKS = new RegExp(`(?<![\\p{L}\\p{N}])(?:${alternatives(NON_FICTION_FRON
 /** A name with an initial in it ("B. R. Hale", "MARY K. LOWE"), which is what a signature must have to be told from a place. */
 const INITIAL = /^\p{Lu}\.$/u;
 const NAME_WORD = /^\p{Lu}[\p{L}'\u2019-]{2,}$/u;
+const CLOSED_NAME = /(?<=\p{L}{3})\.$/u;
 const SIGNATURE_MAX_WORDS = 6;
 /** A preface that says its author's full name this many times speaks of someone else. */
 const THIRD_PERSON_MENTIONS = 2;
@@ -286,19 +287,23 @@ function namesFrontMatter(line: string): boolean {
   return (isMatterTitle(line) && matterRoleOfTitle(folded) === null) || NON_FICTION_FRONT.lists.includes(folded);
 }
 
-/** Whether a short line is a person's name with an initial in it, alone or before a comma. */
+/**
+ * Whether a short line is a person's name with an initial in it, alone or before a comma, with or
+ * without a full stop. One initial and one word not in capitals is as well a place or a degree
+ * ("N. York.", "M. Phil."), so it is no signature with a full stop or before a date.
+ */
 function isSignature(line: string): boolean {
-  const words = line
-    .split(',')[0]
+  const [name, ...rest] = line.trim().split(',');
+  const words = name
+    .replace(CLOSED_NAME, '')
     .replace(/(?<=\p{L}\.)(?=\p{L})/gu, ' ')
     .trim()
     .split(/\s+/u);
   if (words.length < 2 || words.length > SIGNATURE_MAX_WORDS) return false;
-  return (
-    words.every((word) => INITIAL.test(word) || NAME_WORD.test(word)) &&
-    words.some((word) => INITIAL.test(word)) &&
-    NAME_WORD.test(words[words.length - 1])
-  );
+  const last = words[words.length - 1];
+  const doubtful = CLOSED_NAME.test(name) || /\p{N}/u.test(rest.join());
+  if (doubtful && words.length === 2 && last !== last.toUpperCase()) return false;
+  return words.every((word) => INITIAL.test(word) || NAME_WORD.test(word)) && words.some((word) => INITIAL.test(word)) && NAME_WORD.test(last);
 }
 
 /**
@@ -408,6 +413,20 @@ function sectionShape(
   return { lines, words, contents, headings };
 }
 
+/**
+ * Where a stretch of front matter from `from` on turns to a chapter the contents titles do not name:
+ * a line that numbers a chapter with a paragraph under it before the next such line. A list of
+ * chapters has no paragraphs.
+ */
+function unlistedChapter(lines: readonly StoryLine[], words: readonly number[], from: number, to: number): number {
+  let mark: number | null = null;
+  for (let index = from; index < to; index++) {
+    if (isShort(words[index], HEADING_LINE_MAX_WORDS) && chapterMark(lines[index].text)) mark = index;
+    else if (mark !== null && words[index] >= PARAGRAPH_MIN_WORDS) return mark;
+  }
+  return to;
+}
+
 interface FrontPiece extends LineRange {
   /** Null for the author's own introduction, which stays. */
   reason: NonFictionFrontReason | null;
@@ -419,7 +438,8 @@ interface FrontPiece extends LineRange {
  * introductions by another hand with their numbered parts (numerals that go on rising), stretches
  * under a matter title, contents blocks, lines that name matter, and the notes right after any of
  * these. A stretch under a heading is taken only when the next contents title was found, since it
- * ends there; otherwise it could hold a chapter whose heading the text prints another way. The
+ * ends there; otherwise it could hold a chapter whose heading the text prints another way. It also
+ * ends where a chapter the contents titles do not name begins (see `unlistedChapter`). The
  * author's own introduction is a range of its own, which is kept, and front matter goes on after it
  * up to the next chapter heading. A piece counts only while the words before it that nothing names
  * stay within `FRONT_LOOSE_WORDS`, so a contents block or a copyright line deep in a chapter is
@@ -436,8 +456,10 @@ function frontPieces(shape: SectionShape): FrontPiece[] {
     else if (heading.kind === 'numeral' && inherited?.numbered && part > inherited.part) inherited = { ...inherited, part };
     else inherited = null;
     if (heading.open) inherited = null;
-    if (inherited)
-      found.push({ from: heading.line, to: headings[position + 1]?.line ?? lines.length, reason: inherited.reason, heading: heading.title });
+    if (inherited) {
+      const to = unlistedChapter(lines, words, heading.line + 1, headings[position + 1]?.line ?? lines.length);
+      found.push({ from: heading.line, to, reason: inherited.reason, heading: heading.title });
+    }
     const end = heading.kind === 'introduction' ? introductionEnd(headings, position, lines.length) : null;
     if (end !== null) found.push({ from: heading.line, to: end, reason: null, heading: heading.title });
   });

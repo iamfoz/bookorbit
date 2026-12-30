@@ -528,6 +528,37 @@ describe('nonFictionTextStep front matter', () => {
     expect(unfound.chapters[0].title).toBe('Chapter 2: Genes');
   });
 
+  it('ends a contents list at the first chapter with text under it when no contents title follows the list', () => {
+    const paragraph = `${'The kiln is lit at dusk and cools by the third morning, as every potter of the town knows. '.repeat(4)}\n`;
+    const build = (lines: string[], titles = ['A Book of Pots', 'Table of Contents']) => {
+      const book: BookText = {
+        kind: 'epub',
+        languages: ['en'],
+        sections: [section(0, titles, lines), section(1, ['Talk III'], ['Talk III\n', ...prose('Glazes.', 90)])],
+      };
+      return nonFictionTextStep(book, storySections(book), 'key');
+    };
+    const list = ['A Book of Pots\n', 'Table of Contents\n', 'Chapter I    Clay and Water\n', 'Chapter II    The Kiln\n', 'Chapter III    Glazes\n'];
+    const body = [
+      'Week 1\n',
+      'CHAPTER I\n',
+      'CLAY AND WATER\n',
+      ...Array<string>(6).fill(paragraph),
+      'CHAPTER II\n',
+      ...Array<string>(6).fill(paragraph),
+    ];
+    const text = build([...list, ...body]);
+    expect(text.frontMatter!.map((item) => [item.reason, item.heading, item.words])).toEqual([
+      ['before-front-matter', null, 4],
+      ['matter-heading', 'Table of Contents', 17],
+    ]);
+    expect(text.passages[0].text.startsWith('CHAPTER I\nCLAY AND WATER\nThe kiln is lit')).toBe(true);
+    // A list alone in its file goes whole, and so does a dedication with a paragraph of its own.
+    expect(build(list).passages[0].text.startsWith('Talk III')).toBe(true);
+    const dedication = build(['Dedication\n', paragraph, 'CHAPTER I\n', ...Array<string>(6).fill(paragraph)], ['Dedication', 'CHAPTER I']);
+    expect(dedication.passages[0].text.startsWith('CHAPTER I\nThe kiln')).toBe(true);
+  });
+
   it('knows the author by a surname written before a comma', () => {
     const attribution = 'With an Introduction by A. Author';
     expect(fronted({ attribution }, ['Author, Ann Beatrice']).all).toContain('Mrs. Marginal');
@@ -820,6 +851,36 @@ describe('nonFictionTextStep around a preface', () => {
     expect(prefaced({ heading, lines: named }, []).all).toContain('began this book');
   });
 
+  it('reads a signature that ends in a full stop, and no place, degree or date line as one', () => {
+    const heading = 'Preface to the Third Edition';
+    const closed = (lines: string[], authors?: string[]) => {
+      const { all, text } = prefaced({ heading, lines: [...about, ...lines.map((line) => `${line}\n`)] }, authors);
+      const gone = !all.includes('She left it unfinished');
+      expect((text.frontMatter ?? []).some((item) => item.reason === 'introduction-by-another')).toBe(gone);
+      return gone;
+    };
+    for (const name of ['B. HOLLIS.', 'B.R. Hollis.', 'B. R. HOLLIS.', 'Bertram R. Hollis.', 'B. HOLLIS, Harrow.', 'B. Hollis', 'B. Hollis, Harrow'])
+      expect([name, closed([name])]).toEqual([name, true]);
+    for (const line of [
+      'N. York.',
+      'N. York, May 1958.',
+      'N. York, 3 May 1958',
+      'M. Phil.',
+      'B. Sc.',
+      'St. Albans.',
+      'Harrow, London.',
+      'B. R. Hist. Soc.',
+      'The End.',
+      'April, 1958.',
+    ])
+      expect([line, closed([line])]).toEqual([line, false]);
+    expect(closed(['E. MARLOW.'])).toBe(false);
+    expect(closed(['J. S. HALE.'], ['John Hale'])).toBe(false);
+    expect(closed(['J. S. HALE.'], ['Edith Marlow', 'Hale, John S.'])).toBe(false);
+    expect(closed(['J. S. HALE.'])).toBe(true);
+    expect(closed(['J. S. HALE.'], [])).toBe(false);
+  });
+
   it('marks the lines of thanks in the author\u2019s preface, so a name found only there makes no entry', () => {
     const { text } = prefaced(signed);
     const [[id, ranges], ...rest] = Object.entries(text.noteRanges);
@@ -955,7 +1016,7 @@ describe('nonFictionTextAiStep', () => {
       sequential: fiction.sequential,
       optional: fiction.optional,
     });
-    expect(step.version).toBe(3);
+    expect(step.version).toBe(4);
     const ctx = context({ key: 'key' }) as AiRunContext<StoryGuideSubject>;
     expect(step.units(ctx)).toEqual([{ id: 'book' }]);
     expect(step.fingerprint(ctx, { id: 'book' })).toBe('key');

@@ -38,19 +38,22 @@ import { findQuote } from '../ties-step';
 import { nonFictionCastLexicon, type NonFictionCastLexicon, type NonFictionDefiningCues } from './nonfiction-cast-lexicon';
 import { nonFictionLexicon, type NonFictionLexicon } from './nonfiction-lexicon';
 import type { NonFictionTextResult } from './nonfiction-text-step';
-import type { NonFictionNameDropReason, NonFictionNameEntry, NonFictionNamesResult } from './nonfiction.types';
+import { IDEA_LIKE_SUBKINDS, type NonFictionNameDropReason, type NonFictionNameEntry, type NonFictionNamesResult } from './nonfiction.types';
 
 /** Any change to it bumps the step's version. */
 export const NON_FICTION_NAMES_SYSTEM =
-  'You build the reference list for one passage of a non-fiction book: the people, organisations, places, works and ideas a reader of the ' +
-  'book may want to look up later, grouped by what each refers to.\n\n' +
+  'You build the reference list for one passage of a non-fiction book: the people, organisations, places, works, ideas, substances and ' +
+  'apparatus a reader of the book may want to look up later, grouped by what each refers to.\n\n' +
   'List:\n' +
   '- every person, organisation, school of thought, place, work, law and event the passage names;\n' +
   '- the few terms and concepts the passage defines or its argument turns on, about eight at most, even when they are written without a ' +
-  'capital ("the tyranny of the majority", "natural selection"). Leave out abstract nouns the passage merely uses.\n\n' +
+  'capital ("the tyranny of the majority", "natural selection"). Leave out abstract nouns the passage merely uses;\n' +
+  '- the few substances and pieces of apparatus the passage itself is about, about eight more at most, also without a capital. Leave out ' +
+  'materials, goods and tools it merely mentions or uses in passing: most passages of most books have none to list.\n\n' +
   'For each entry give:\n' +
-  '- "name": its fullest name, exactly as the passage prints it. For a term or concept, the shortest wording the passage itself uses for ' +
-  'it, at most six words, without "the" or "a" in front.\n' +
+  '- "name": its fullest name, exactly as the passage prints it. For a term, concept, substance or apparatus, the shortest wording ' +
+  'the passage itself uses for it, at most six words, without "the" or "a" in front; for a substance its plain name, not a piece of it ' +
+  '("slate", not "slate roof").\n' +
   '- "aliases": every other wording the passage uses for the same one, exactly as printed. Never a description, a pronoun or a role such ' +
   'as "the author" or "this principle". Each alias belongs to one entry only. Only join two names when the passage shows they are the ' +
   'same one.\n' +
@@ -60,27 +63,30 @@ export const NON_FICTION_NAMES_SYSTEM =
   '  organisation: a company, government body, church as an institution, university, court or other body that acts as one.\n' +
   '  school: a school of thought, movement, sect, creed or party of opinion.\n' +
   '  place: a country, region, city, building or other place.\n' +
-  '  work: a book, paper, essay, speech, poem or other titled work.\n' +
+  '  work: a book, paper, essay, speech, poem, picture or other titled piece of writing or art, never a device or a ship.\n' +
   '  law: a statute, treaty, constitution, code or doctrine named as a legal text.\n' +
   '  event: a war, revolution, trial, council, period or other event.\n' +
-  '  experiment: a named experiment, study, survey or case.\n' +
+  '  experiment: a trial, demonstration, study, survey or case the passage gives a name of its own.\n' +
+  '  substance: a material, chemical, gas, metal or other stuff the passage describes, tests, makes or explains, not one it merely ' +
+  'mentions.\n' +
+  '  apparatus: a device, instrument, machine or lamp the passage describes or uses to show something.\n' +
   '  concept: an idea, principle, theory or distinction the argument uses.\n' +
   '  term: a word or phrase the passage gives a meaning of its own.\n' +
   '- "what": what it is and what the passage uses it for, in at most twelve words, from this passage only.\n' +
-  '- "definition": for a term or concept the passage defines, the exact words of the passage that define it, at most thirty, copied ' +
-  'character for character from one paragraph that also names it. An empty string when the passage does not define it.\n\n' +
+  '- "definition": for a term, concept, substance or apparatus the passage defines, the exact words of the passage that define it, ' +
+  'at most thirty, copied character for character from one paragraph that also names it. An empty string when the passage does not define it.\n\n' +
   'Ignore footnote and endnote markers (a number in square brackets, a small number after a word). Never list a name that appears only ' +
   'in a note, a source reference or a citation in brackets. ' +
   "The book's title and its author are given before the passage: neither is ever an entry, but a concept the title names is still listed as a concept. Leave out days, months, chapter headings and " +
   'words capitalised only because they start a sentence.\n\n' +
   'After the passage comes a checklist of capitalised and quoted words and phrases found in it. Use it so that nothing is missed. Many ' +
-  'items are not entries; leave those out. Never add a name the passage does not use.\n\n' +
+  'items are not entries; leave those out. What the passage writes without a capital is mostly not in it. Never add a name the passage does not use.\n\n' +
   'Describe each entry only from what this passage states. Never use what you know about the book, its author or its subject from ' +
   'elsewhere.';
 
 export const NON_FICTION_NAMES_SHAPE =
   '\n\nAnswer with JSON only, in this shape: {"entries": [{"name": "...", "aliases": ["..."], "subkind": "person, organisation, school, ' +
-  'place, work, law, event, experiment, concept or term", "what": "...", "definition": "..."}]}';
+  'place, work, law, event, experiment, substance, apparatus, concept or term", "what": "...", "definition": "..."}]}';
 
 export const NON_FICTION_NAMES_SCHEMA: NonNullable<AiStepRequest['schema']> = {
   type: 'object',
@@ -105,7 +111,7 @@ export const NON_FICTION_NAMES_SCHEMA: NonNullable<AiStepRequest['schema']> = {
   additionalProperties: false,
 };
 
-/** A term or concept is at most this many words. */
+/** A term, concept, substance or apparatus is at most this many words. */
 export const TERM_MAX_WORDS = 6;
 /** A work, law, event, experiment or school goes by its title, which may be longer. */
 export const TITLE_MAX_WORDS = 16;
@@ -115,7 +121,14 @@ export const DEFINITION_MAX_WORDS = 60;
 const MAX_TERM_CANDIDATES = 80;
 
 const SUBKINDS: ReadonlySet<string> = new Set(STORY_GUIDE_SUBKINDS);
-const SUBKIND_SPELLINGS: Readonly<Record<string, StoryGuideSubkind>> = { organization: 'organisation', 'school of thought': 'school' };
+const SUBKIND_SPELLINGS: Readonly<Record<string, StoryGuideSubkind>> = {
+  organization: 'organisation',
+  'school of thought': 'school',
+  material: 'substance',
+  chemical: 'substance',
+  device: 'apparatus',
+  instrument: 'apparatus',
+};
 /** Subkinds named by a proper name, which the story checks on names fit. The others may be written without a capital. */
 const PROPER_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['person', 'organisation', 'place']);
 const TERM_EDGE_CHARS = ' \t"\'.,;:!?()[]\u201C\u201D\u2018\u2019\u00AB\u00BB';
@@ -142,11 +155,9 @@ function termWords(name: string): string[] {
     .filter(Boolean);
 }
 
-const WORDED_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['concept', 'term']);
-
 /** The most words a name of this subkind may have. */
 export function nameMaxWords(subkind: StoryGuideSubkind): number {
-  return WORDED_SUBKINDS.has(subkind) ? TERM_MAX_WORDS : TITLE_MAX_WORDS;
+  return IDEA_LIKE_SUBKINDS.has(subkind) ? TERM_MAX_WORDS : TITLE_MAX_WORDS;
 }
 
 /** Whether a wording can name a term: one to `maxWords` words, not a number, and not made only of pronouns, calendar words and connectives. */
@@ -366,7 +377,7 @@ export function placeAdjective(name: string, found: readonly Occurrence[], passa
 export type NonFictionNameDropDetail = 'leading-determiner' | 'finite-verb' | 'unbalanced-bracket' | 'adjective-of-a-place' | 'book-title';
 
 /**
- * Why a wording cannot name a term or concept, or null when it can: it points instead of naming
+ * Why a wording cannot name a term, concept, substance or apparatus, or null when it can: it points instead of naming
  * ("this doctrine"), it is a clause ("freedom cannot require"), or a bracket in it never closes. A
  * word in capitals is an abbreviation, never a verb ("IS curve"). Whether a one-word name is only
  * an adjective is for the merge to say, which sees every use in the book.
@@ -437,9 +448,20 @@ const SINGLE_QUOTE_BEFORE = /(?:^|[\s([\u2014-])'$/u;
 const SINGLE_QUOTE_AFTER = /^[.,;:!?]?'(?![\p{L}\p{N}])/u;
 
 /**
+ * Whether the clause ends with a wording or goes on without it, as after "which we call X": in
+ * "which we call X to order" or "for ..." X is what is called on, and no name.
+ */
+function namedLast(text: string, end: number, cast: NonFictionCastLexicon): boolean {
+  const rest = text.slice(end);
+  if (PREDICATE_ENDS.test(rest)) return true;
+  const next = WORD_AFTER.exec(rest)?.[1].toLowerCase();
+  return !!next && (cast.finiteVerbs.has(next) || !!cast.defining?.clauseOpeners.has(next));
+}
+
+/**
  * A test for whether a text marks a wording as a term at one place: it stands in quotation marks,
  * alone or after an article, or right after words that announce a term ("so-called", "what is meant
- * by", "the doctrine of").
+ * by", "the doctrine of", "which we call").
  */
 export function termMarks(text: string, lexicon: NonFictionLexicon, cast: NonFictionCastLexicon): (occurrence: Occurrence) => boolean {
   const announced = new Set<number>();
@@ -459,6 +481,8 @@ export function termMarks(text: string, lexicon: NonFictionLexicon, cast: NonFic
     const before = text.slice(Math.max(0, start - 60), start);
     if (quoteBefore.test(before) && QUOTE_AFTER.test(text.slice(end, end + 4))) return true;
     if (SINGLE_QUOTE_BEFORE.test(before) && SINGLE_QUOTE_AFTER.test(text.slice(end, end + 4))) return true;
+    // The checklist cue takes the words after "call" for a term wherever the clause goes.
+    if (cast.calling?.test(before)) return namedLast(text, end, cast);
     return announced.has(start) || !!cast.termMark?.test(before);
   };
 }
@@ -571,7 +595,7 @@ export function definitionLead(text: string, [from, to]: Occurrence, terms: read
 /** Whether a term is the subject of the clause it stands in, and not a part of it ("whatever crushes X", "the evidence of X"). */
 export function subjectOfClause(text: string, start: number, link: string, cues: NonFictionDefiningCues, cast: NonFictionCastLexicon): boolean {
   const line = text.slice(text.lastIndexOf('\n', start - 1) + 1, start);
-  if (cues.nameOf.test(line)) return true;
+  if (cues.nameOf.test(line) || cast.calling?.test(line)) return true;
   const words = line.replace(/["\u201C\u2018\u00AB]$/u, '').match(/[^\s\u2014]+|\u2014/gu) ?? [];
   while (words.length > 0 && cast.articles.has(words[words.length - 1].toLowerCase())) words.pop();
   const last = words.at(-1)?.toLowerCase();
@@ -587,7 +611,7 @@ export function subjectOfClause(text: string, start: number, link: string, cues:
  * word whose predicate is quoted ("X means ...", "By X is meant ..."), named before a colon, a comma
  * or "namely" with what it is after it, named by a word before it and described right after ("those
  * called X, who were ..."), or named last, after a naming word or as the whole predicate
- * ("... is called X", "whatever does this is X", "... This is the so-called X"). A quote may also open with
+ * ("... is called X", "... which we call X", "whatever does this is X", "... This is the so-called X"). A quote may also open with
  * "It is" where the sentence before ends with the term. A predicate that only denies, only judges
  * the term ("a legitimate ...") or only puts something in its class ("this is an X") defines
  * nothing, and neither does a sentence that gives what someone else holds ("on the ... theory").
@@ -642,8 +666,9 @@ export function definesTerm(
       const base = start >= to ? to : from;
       const before = text.slice(base, start);
       if (start >= to && before.length > DEFINITION_REACH) continue;
-      if (start >= to && cues.following.test(before)) return null;
-      const naming = cues.naming.exec(before);
+      if (start >= to && (cues.following.test(before) || (cues.callingNext.test(before) && namedLast(text, end, cast)))) return null;
+      const calling = namedLast(text, end, cast) ? cast.calling?.exec(before) : null;
+      const naming = cues.naming.exec(before) ?? (calling?.groups?.bare ? null : calling);
       const identity = cues.identity.exec(before);
       const equative = PREDICATE_ENDS.test(text.slice(end)) ? cues.equative.exec(before) : null;
       const cue = naming ?? (identity && identity.index + identity[0].length === before.trimEnd().length ? identity : equative);
@@ -698,7 +723,6 @@ export interface NonFictionCastNamesResult extends NonFictionNamesResult {
   droppedDefinitions: { name: string; quote: string; reason: NonFictionDefinitionDropReason }[];
 }
 
-const IDEA_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['concept', 'term']);
 const TITLED_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['work', 'law']);
 /** What a group of people the model filed as a person is filed as. */
 const GROUP_SUBKIND: StoryGuideSubkind = 'school';
@@ -755,7 +779,7 @@ export function checkNonFictionNames(
     let fault: NonFictionNameDropDetail | null = null;
     const faulty = (name: string): NonFictionNameDropDetail | null => {
       if (entry.subkind === 'place') return placeAdjective(name, found(name), passage.text, cast) ? 'adjective-of-a-place' : null;
-      return IDEA_SUBKINDS.has(entry.subkind) ? termFragment(name, cast) : null;
+      return IDEA_LIKE_SUBKINDS.has(entry.subkind) ? termFragment(name, cast) : null;
     };
     if (names[0]) fault = faulty(names[0]);
     const others = names.slice(1).filter((name) => nameKey(name) !== nameKey(names[0]) && !faulty(name));
@@ -782,10 +806,14 @@ export function checkNonFictionNames(
     lexicon,
   );
   const named = dropRoleNames(bookFilter(proper, book, story), story) as RawNonFictionEntry[];
-  // A concept may have the very name of its book.
+  // A concept or a substance may have the very name of its book.
   const ideas = terms.flatMap(
     (entry) =>
-      bookFilter([entry], IDEA_SUBKINDS.has((entry as RawNonFictionEntry).subkind) ? { ...book, title: '' } : book, story) as RawNonFictionEntry[],
+      bookFilter(
+        [entry],
+        IDEA_LIKE_SUBKINDS.has((entry as RawNonFictionEntry).subkind) ? { ...book, title: '' } : book,
+        story,
+      ) as RawNonFictionEntry[],
   );
   const position = (entry: RawNonFictionEntry) =>
     worded.findIndex((item) => [item.name, ...item.aliases].some((name) => nameKey(name) === nameKey(entry.name)));
@@ -857,7 +885,7 @@ function bookOf(subject: StoryGuideSubject): NamesBook {
 export function nonFictionNamesAiStep(): AiStep<StoryGuideSubject> {
   return {
     id: 'names',
-    version: 4,
+    version: 5,
     slot: 'fast',
     dependsOn: ['text'],
     units: (ctx) => textResult(ctx).passages.map((passage) => ({ id: passage.id })),

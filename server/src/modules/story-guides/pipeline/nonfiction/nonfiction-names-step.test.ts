@@ -34,6 +34,7 @@ import {
   nonFictionNamesRequest,
   readNonFictionNamesAnswer,
   termCandidates,
+  termMarks,
 } from './nonfiction-names-step';
 import type { NonFictionNamesResult } from './nonfiction.types';
 
@@ -69,7 +70,7 @@ describe('non-fiction names prompt', () => {
         .update(NON_FICTION_NAMES_SYSTEM + NON_FICTION_NAMES_SHAPE)
         .digest('hex')
         .slice(0, 16),
-    ).toBe('94bb5f1a2e595de4');
+    ).toBe('a45c9e332833cb7d');
   });
 
   it('names every subkind and tells the model to leave notes and citations out', () => {
@@ -82,6 +83,13 @@ describe('non-fiction names prompt', () => {
   it('asks for the few ideas the passage turns on, and for a concept the title names', () => {
     expect(NON_FICTION_NAMES_SYSTEM).toContain('the few terms and concepts the passage defines or its argument turns on, about eight at most');
     expect(NON_FICTION_NAMES_SYSTEM).toContain('neither is ever an entry, but a concept the title names is still listed as a concept');
+  });
+
+  it('gives substances and apparatus a number of their own, so that they push out no idea, and only where the passage is about them', () => {
+    expect(NON_FICTION_NAMES_SYSTEM).toContain('the few substances and pieces of apparatus the passage itself is about, about eight more at most');
+    expect(NON_FICTION_NAMES_SYSTEM).toContain('it merely mentions or uses in passing: most passages of most books have none to list');
+    expect(NON_FICTION_NAMES_SYSTEM).toContain('titled piece of writing or art, never a device or a ship');
+    for (const subkind of STORY_GUIDE_SUBKINDS) expect(NON_FICTION_NAMES_SHAPE).toContain(subkind);
   });
 
   it('tells the model that a plural or collective noun for people is never a person', () => {
@@ -140,6 +148,29 @@ describe('isTerm and entrySubkind', () => {
     expect(isTerm('1859', lexicon)).toBe(false);
     expect(isTerm('a very long phrase that runs to eight words', lexicon)).toBe(false);
     expect(isTerm('', lexicon)).toBe(false);
+  });
+
+  it('holds a substance or apparatus to the length and shape of a term, and never a work or an experiment', () => {
+    for (const subkind of ['substance', 'apparatus'] as const) expect(nameMaxWords(subkind)).toBe(TERM_MAX_WORDS);
+    for (const subkind of ['work', 'experiment'] as const) expect(nameMaxWords(subkind)).toBe(TITLE_MAX_WORDS);
+    expect(['Material', 'chemical', 'device', 'instrument'].map(entrySubkind)).toEqual(['substance', 'substance', 'apparatus', 'apparatus']);
+    const body = 'The kiln is hot. This slip is wet clay, and slip dries. Potters use the kiln they built of brick and lined with clay.';
+    const result = checkText(body, [
+      { name: 'the kiln', subkind: 'apparatus', what: 'oven for pots' },
+      { name: 'This slip', aliases: ['slip'], subkind: 'substance' },
+      { name: 'kiln they built of brick and lined with clay', subkind: 'apparatus' },
+      { name: 'glaze', subkind: 'substance' },
+    ]);
+    expect(result.entries.map(({ name, kind, subkind, mentions }) => [name, kind, subkind, mentions])).toEqual([
+      ['kiln', 'object', 'apparatus', 2],
+      ['slip', 'object', 'substance', 2],
+    ]);
+    expect(result.dropped.map(({ name, reason }) => [name, reason])).toEqual([
+      ['This slip', 'not-a-term'],
+      ['kiln they built of brick and lined with clay', 'not-a-term'],
+      ['glaze', 'not-in-passage'],
+    ]);
+    expect(result.refiled).toEqual([]);
   });
 
   it('files a subkind it does not know as a term', () => {
@@ -662,6 +693,47 @@ describe('definitions', () => {
     ).toBeNull();
   });
 
+  it('reads a name someone gives in the active voice, where the clause ends with it', () => {
+    const quote = 'the wet clay that joins two pots, which';
+    for (const by of ['we call', 'potters call', 'the older potters called', 'in the trade we call', 'you may call the', 'he calls'])
+      expect(why(`He used the wet clay that joins two pots, which ${by} slip, and waited.`, 'slip', `${quote} ${by} slip`), by).toBeNull();
+    expect(whole('The wet clay that joins two pots is what potters call slip', 'slip')).toBeNull();
+    expect(whole('Wet clay joins two pots, and we call this slip', 'slip')).toBeNull();
+    expect(whole('Wet clay joins two pots; they call this kind of clay slip', 'slip')).toBeNull();
+    expect(whole('Wet clay joins two pots, and this clay we call slip', 'slip')).toBeNull();
+    expect(why('Wet clay joins two pots. This paste they call slip.', 'slip', 'Wet clay joins two pots')).toBeNull();
+    expect(whole('What potters call slip is the wet clay that joins two pots', 'slip')).toBeNull();
+    expect(why('Here is what we call the slip\u2014the wet clay that joins two pots.', 'slip', 'the wet clay that joins two pots')).toBeNull();
+    expect(why('Wet clay joins two pots. We call this slip.', 'slip', 'Wet clay joins two pots')).toBeNull();
+    expect(why('Wet clay joins two pots. This is what potters call slip.', 'slip', 'Wet clay joins two pots')).toBeNull();
+    const kept = checkText('Of the wet clay that joins two pots, which we call slip, he said much.', [
+      { name: 'slip', subkind: 'substance', definition: 'the wet clay that joins two pots, which we call slip' },
+    ]);
+    expect(kept.entries[0].definition?.text).toBe('the wet clay that joins two pots, which we call slip');
+  });
+
+  it('takes no other use of "call" for a name', () => {
+    for (const [sentence, term] of [
+      ['The old guild of the town, which we call upon prudence', 'prudence'],
+      ['These are hard and weighty matters to which we call attention', 'attention'],
+      ['There are long hard winters in which we call for patience', 'patience'],
+      ['The jar leaks and the wet clay falls, and in this case we call slip', 'slip'],
+      ['The jar leaks and the wet clay falls, and this time we call for slip', 'slip'],
+      ['The work was long and the light was gone, so we call it a day', 'day'],
+      ['The tall boy who sold the bread was known, and we call him Slip', 'Slip'],
+      ['The old crown had a council of peers, which they call parliament to advise', 'parliament'],
+      ['The hill fort sounds a horn, which daily calls labour into the field', 'labour'],
+      ['The tired master of the works now knows what we call slip', 'slip'],
+    ])
+      expect(whole(sentence, term), sentence).toBe('no-defining-predicate');
+    const marked = (body: string, term: string, language = 'en') =>
+      termMarks(body, nonFictionLexicon(language), nonFictionCastLexicon(language))(uses(body, term)[0]);
+    expect(marked('Here is what we call slip.', 'slip')).toBe(true);
+    expect(marked('Here is what we call slip.', 'slip', 'de')).toBe(false);
+    expect(marked('Let us call it a day.', 'day')).toBe(false);
+    expect(marked('They call this parliament to order.', 'parliament')).toBe(false);
+  });
+
   it('takes no classing, denial or judgment for a definition', () => {
     expect(whole('Prudence is essential in a merchant of wool', 'prudence')).toBe('no-defining-predicate');
     expect(whole('All silencing of debate is an assumption of prudence', 'prudence')).toBe('no-defining-predicate');
@@ -740,7 +812,7 @@ describe('nonFictionNamesAiStep', () => {
   const results = { text: { book: text } };
 
   it('is the names step of the story pipeline in id, slot and what it reads', () => {
-    expect(step).toMatchObject({ id: 'names', version: 4, slot: 'fast', dependsOn: ['text'] });
+    expect(step).toMatchObject({ id: 'names', version: 5, slot: 'fast', dependsOn: ['text'] });
     expect(step.sequential).toBeUndefined();
     expect(step.units(fakeStepContext(results))).toEqual([{ id: 'c1p1' }, { id: 'c2p1' }]);
   });

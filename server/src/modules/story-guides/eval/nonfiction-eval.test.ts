@@ -743,6 +743,13 @@ describe('how much of the cast the book only touches', () => {
     const measures = castSalienceMeasures(built, book);
     expect(measure(measures, 'cast.single-mention')).toMatchObject({ value: 2, of: 5, items: ['place 1, idea 1'] });
     expect(measure(measures, 'cast.single-mention.idea')).toMatchObject({ value: 1, of: 3, items: ['social-tyranny'] });
+    const stuff = cast().map((item) => (item.kind === 'idea' ? { ...item, kind: 'object' as const, subkind: 'substance' as const } : item));
+    const again = essayIndex(essay({ entities: stuff }));
+    expect(measure(castSalienceMeasures(again.index, again.book), 'cast.single-mention.idea')).toMatchObject({
+      value: 1,
+      of: 3,
+      items: ['social-tyranny'],
+    });
   });
 
   it('has no front matter to count without a heading that opens with a chapter word, and says when it has no words', () => {
@@ -966,6 +973,28 @@ describe('links with a negated cue', () => {
     const negated = negatedLinkMeasure(built, book);
     expect(negated).toMatchObject({ value: 1, of: 2 });
     expect(negated.items[0]).toMatch(/^duty part_of christian-ethics .*: "scarcely" by "department"$/u);
+  });
+
+  it('reads a denial beside a word that says what a thing is made of, for no other type of link', () => {
+    const [text] = ['Pewter does not contain resin. Pewter contains tin.'];
+    const at = (q: string) => ({ s: 0, o: text.indexOf(q), q });
+    const link = (type: string, b: string, q: string): StoryGuideLink => ({
+      key: `pewter|${type}|${b}`,
+      a: 'pewter',
+      type,
+      b,
+      label: type,
+      at: at(q),
+      quotes: [at(q)],
+      count: 1,
+    });
+    const value = (...links: StoryGuideLink[]) => {
+      const built = essayIndex(essay({ links }), [{ ...ESSAY[0], text, blocks: undefined }]);
+      return negatedLinkMeasure(built.index, built.book).value;
+    };
+    expect(value(link('part_of', 'resin', 'Pewter does not contain resin'))).toBe(1);
+    expect(value(link('part_of', 'tin', 'Pewter contains tin'))).toBe(0);
+    expect(value(link('example_of', 'resin', 'Pewter does not contain resin'))).toBe(0);
   });
 
   it('does not read the sentence of the word a link holds from', () => {

@@ -8,8 +8,9 @@ import {
   type StoryGuideSubkind,
 } from '@bookorbit/types';
 
-import { escapeRegExp, nameKey, ownWords, WORD_CHAR } from '../pipeline/name-text';
+import { escapeRegExp, nameKey, ownWords, WORD_CHAR, WORD_EDGE } from '../pipeline/name-text';
 import { nonFictionLexicon } from '../pipeline/nonfiction/nonfiction-lexicon';
+import { isIdeaLike } from '../pipeline/nonfiction/nonfiction.types';
 import { storyLexicon, type StoryLexicon } from '../pipeline/story-lexicon';
 import { storyLines } from '../pipeline/text-step';
 import type { BookText } from '../text/book-text.types';
@@ -54,6 +55,8 @@ interface NonFictionEvalWords {
   /** The words a plural may come from: its singular, or the word its ending was added to. `marked` where the plural is not made by an ending a surname may also have ("-men", not "-s"). */
   singulars: (word: string) => { form: string; marked: boolean }[];
   negation: RegExp;
+  /** Words that say what a thing is made of, which show a `part_of` link beside its cue words. */
+  composition: string;
   /** Words that make a clause of the words around them. */
   finiteVerbs: ReadonlySet<string>;
 }
@@ -77,6 +80,7 @@ const ENGLISH_EVAL_WORDS: NonFictionEvalWords = {
     if (!word.endsWith('s') || /(?:ss|us|is)$/u.test(word)) return [];
     return word.endsWith('es') ? forms(false, word.slice(0, -1), word.slice(0, -2)) : forms(false, word.slice(0, -1));
   },
+  composition: `${WORD_EDGE}(?:consist|contain|compris|compos|compound|constituent|includ)`,
   negation: new RegExp(`^(?:not|no|never|nor|neither|scarcely|hardly|barely|seldom|rarely|without|nothing|none|${WORD_CHAR}+n't)$`, 'iu'),
   finiteVerbs: wordSet('is are was were be has have had can cannot could may might must shall should will would do does did'),
 };
@@ -141,7 +145,7 @@ function namesPattern(index: GuideIndex, entity: StoryGuideEntity, flags = 'u'):
     .sort((a, b) => b.length - a.length)
     .map(phraseSource)
     .join('|');
-  return source ? new RegExp(`${BEFORE}(?:${source})${AFTER}`, entity.kind === 'idea' ? `i${flags}` : flags) : null;
+  return source ? new RegExp(`${BEFORE}(?:${source})${AFTER}`, isIdeaLike(entity.kind, entity.subkind) ? `i${flags}` : flags) : null;
 }
 
 /** A section's block starts: the reader's own, or one block per line where the input has none. */
@@ -284,7 +288,7 @@ export function definitionMeasures(index: GuideIndex, book: EvalBook): Measure[]
       }
     }
   }
-  const terms = index.guide.entities.filter((entity) => entity.kind === 'idea');
+  const terms = index.guide.entities.filter((entity) => isIdeaLike(entity.kind, entity.subkind));
   const bare = terms.filter((entity) => [entity, ...entity.joins].every((holder) => holder.lines.length === 0));
   return [
     { id: 'definitions.entries', label: 'Entries with a definition anchor', value: defined, of: index.guide.entities.length, items: [] },
@@ -729,7 +733,7 @@ export function castSalienceMeasures(index: GuideIndex, book: EvalBook, mentions
   const once = entities.filter((entity) => mentions(entity).length === 1);
   const kinds = new Map<string, number>();
   for (const entity of once) kinds.set(entity.kind, (kinds.get(entity.kind) ?? 0) + 1);
-  const ideas = entities.filter((entity) => entity.kind === 'idea');
+  const ideas = entities.filter((entity) => isIdeaLike(entity.kind, entity.subkind));
   return [
     words
       ? {
@@ -752,9 +756,9 @@ export function castSalienceMeasures(index: GuideIndex, book: EvalBook, mentions
     {
       id: 'cast.single-mention.idea',
       label: '  ideas among them',
-      value: once.filter((entity) => entity.kind === 'idea').length,
+      value: once.filter((entity) => ideas.includes(entity)).length,
       of: ideas.length,
-      items: once.filter((entity) => entity.kind === 'idea').map((entity) => entity.key),
+      items: once.filter((entity) => ideas.includes(entity)).map((entity) => entity.key),
     },
   ];
 }
@@ -977,6 +981,7 @@ export function negatedLinkMeasure(index: GuideIndex, book: EvalBook): Measure {
   for (const link of links) {
     const cue = cues[link.type as keyof typeof cues];
     if (!cue) continue;
+    const shown = link.type === 'part_of' ? `${cue.source}|${words.composition}` : cue.source;
     let found: string | null = null;
     for (const quote of linkQuotes(link)) {
       if (found || !isQuote(quote) || !resolves(book, quote)) continue;
@@ -988,7 +993,7 @@ export function negatedLinkMeasure(index: GuideIndex, book: EvalBook): Measure {
         at: from + match.index,
       }));
       const inQuote = (token: { at: number }) => token.at >= quote.o && token.at < quote.o + quote.q.length;
-      const cueAt = [...text.slice(from, to).matchAll(new RegExp(cue.source, 'giu'))]
+      const cueAt = [...text.slice(from, to).matchAll(new RegExp(shown, 'giu'))]
         .map((match) => tokens.findIndex((token) => token.at + token.word.length > from + match.index))
         .filter((at) => at >= 0);
       const read = cueAt.some((at) => inQuote(tokens[at])) ? cueAt.filter((at) => inQuote(tokens[at])) : cueAt;

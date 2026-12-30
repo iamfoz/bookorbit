@@ -24,12 +24,19 @@ export interface TitledSection {
 /** Headings count as chapters by their number only in a book that numbers at least this many. */
 const MARKED_MIN_CHAPTERS = 2;
 const TITLE_LINE_MAX_WORDS = 14;
+/** A chapter in a range of chapters holds a line of at least this many words, which an entry in a list of contents does not. */
+const PARAGRAPH_MIN_WORDS = 40;
 const ROMAN_NUMERAL = /^(?=[ivxlc])(c{0,3})(xc|xl|l?x{0,3})(ix|iv|v?i{0,3})$/u;
 const ARABIC_NUMERAL = /^\d{1,3}$/u;
 const ROMAN_DIGITS: Readonly<Record<string, number>> = { i: 1, v: 5, x: 10, l: 50, c: 100 };
 const WORDS = NON_FICTION_CHAPTER.words.join('|');
 const NUMBER = `(\\d{1,3}|[ivxlc]+|${NON_FICTION_CHAPTER.numbers.join('|')})`;
 const CHAPTER_MARK = new RegExp(`^(?:(?:${WORDS})\\s+${NUMBER}|${NUMBER}[.\\s]+(?:${WORDS}))(?![\\p{L}\\p{N}])(.*)$`, 'u');
+/** A number spelled in two words ("Chapter Twenty-One"), which the lexicon does not count. */
+const COMPOUND_MARK = new RegExp(
+  `^(?:${WORDS})\\s+(?:${NON_FICTION_CHAPTER.numbers.join('|')})[\\s\\p{Pd}]+(?:${NON_FICTION_CHAPTER.numbers.join('|')})(?![\\p{L}\\p{N}])`,
+  'u',
+);
 const SEPARATOR = /^\s*[.:\u2013\u2014-]/u;
 /** A heading with a number of its own ("4. The Wool Trade", "II. Costs"): a part of a chapter where chapters are numbered by word. */
 const NUMBERED = /^(?:\d{1,3}(?:[.)]|\s)|[ivxlc]+[.)])/u;
@@ -60,6 +67,60 @@ export function chapterMark(heading: string): 'bare' | 'titled' | 'loose' | null
   if (/^[ivxlc]+$/u.test(number) && numeralValue(number) === null) return null;
   if (!/[\p{L}\p{N}]/u.test(found[3])) return 'bare';
   return SEPARATOR.test(found[3]) ? 'titled' : 'loose';
+}
+
+/** The first two words of a heading that numbers its chapter, with the full stop after them. */
+const PRINTED_MARK = /^[^\p{L}\p{N}]*([\p{L}\p{M}\p{N}]+[^\p{L}\p{N}]+[\p{L}\p{M}\p{N}]+\.?)/u;
+
+/** A heading's chapter word, number and the two as printed ("CHAPTER IV."); null unless it is `bare` or `titled`. */
+function chapterNumber(heading: string): { word: string; number: number; printed: string } | null {
+  const mark = chapterMark(heading);
+  const printed = PRINTED_MARK.exec(heading)?.[1];
+  if (!printed || (mark !== 'bare' && mark !== 'titled')) return null;
+  const parts = foldTitle(printed).match(/[\p{L}\p{N}]+/gu) ?? [];
+  const word = parts.find((part) => (NON_FICTION_CHAPTER.words as readonly string[]).includes(part));
+  const value = parts.find((part) => part !== word);
+  if (!word || !value) return null;
+  const spelled = (NON_FICTION_CHAPTER.numbers as readonly string[]).indexOf(value) + 1;
+  const number = spelled || numeralValue(value);
+  return number ? { word, number, printed } : null;
+}
+
+/**
+ * The title of a file that holds several chapters numbered by word, from the first and the last
+ * number it prints ("CHAPTER I. \u2013 CHAPTER VI."); the dash is there because it reads the same in any
+ * language. Null, so that the file keeps the title it has, when one chapter or what stands before
+ * the first covers at least half of the words, or when the numbers do not go on rising under one
+ * word. Headings with no paragraph under them are passed over only as a list of contents before the
+ * first chapter, whose numbers then start again.
+ * `lines` are what the guide reads of the file, without its notes.
+ */
+export function chapterRangeTitle(lines: readonly { text: string; words: number }[]): string | null {
+  const chapters: { mark: NonNullable<ReturnType<typeof chapterNumber>>; words: number; prose: boolean }[] = [];
+  let before = 0;
+  let total = 0;
+  for (const { text, words } of lines) {
+    const short = words > 0 && words <= TITLE_LINE_MAX_WORDS;
+    if (short && COMPOUND_MARK.test(foldTitle(text))) return null;
+    const mark = short ? chapterNumber(text) : null;
+    const last = chapters[chapters.length - 1];
+    if (mark && !(last && last.mark.word === mark.word && last.mark.number === mark.number)) chapters.push({ mark, words: 0, prose: false });
+    const current = chapters[chapters.length - 1];
+    if (current) {
+      current.words += words;
+      current.prose ||= words >= PARAGRAPH_MIN_WORDS;
+    } else before += words;
+    total += words;
+  }
+  if ([before, ...chapters.map((chapter) => chapter.words)].some((words) => words * 2 >= total)) return null;
+  const first = chapters.findIndex((chapter) => chapter.prose);
+  const held = chapters.slice(Math.max(first, 0));
+  if (held.length < 2 || held.some((chapter) => !chapter.prose)) return null;
+  if (first > 0 && chapters[first - 1].mark.number < held[0].mark.number) return null;
+  const rising = held.every(
+    ({ mark }, index) => index === 0 || (mark.word === held[index - 1].mark.word && mark.number > held[index - 1].mark.number),
+  );
+  return rising ? `${held[0].mark.printed} \u2013 ${held[held.length - 1].mark.printed}` : null;
 }
 
 function readsAsTitle(line: string, words: number): boolean {

@@ -1,6 +1,9 @@
 import { createHash } from 'crypto';
 
+import { STORY_GUIDE_SUBKIND_KINDS } from '@bookorbit/types';
+
 import { AiUnitSkipped } from '../../../ai-jobs/ai-feature';
+import { entityKind } from '../merge-step';
 import { REVIEW_SCHEMA, REVIEW_SYSTEM, applyReview, reviewGroups, reviewRequests } from '../review-step';
 import { fakeStepContext } from '../step-context.testing';
 import type { StoryReviewResult } from '../story-guide.types';
@@ -40,7 +43,7 @@ function society() {
 
 describe('non-fiction review prompt', () => {
   it('is the pinned prompt: a change to it bumps the step version', () => {
-    expect(createHash('sha256').update(NON_FICTION_REVIEW_SYSTEM).digest('hex').slice(0, 16)).toBe('71b55d0d5b823458');
+    expect(createHash('sha256').update(NON_FICTION_REVIEW_SYSTEM).digest('hex').slice(0, 16)).toBe('d09a3495674da174');
   });
 
   it('is not the story prompt and asks for the same answer shape', () => {
@@ -594,12 +597,56 @@ describe('plain duplicates', () => {
   });
 });
 
+describe('concepts, terms, substances and apparatus in the review', () => {
+  const dye = (first: string, second: string, names = ['orchil water', 'orchil waters']) =>
+    essayCast(
+      { c1p1: [{ name: names[0], subkind: first }], c2p1: [{ name: names[1], subkind: second }] },
+      (id) => [{ ids: [id(names[0]), id(names[1])], from: 2 }],
+      [[`He drew ${names[0]}, and ${names[0]} stank.`], [`She sold ${names[1]}, and ${names[1]} sold.`]],
+    );
+
+  it('joins two of them the review lists as one, whatever passages filed them under, with the kind of the entry it is shown as', () => {
+    for (const [first, second] of [
+      ['substance', 'concept'],
+      ['concept', 'apparatus'],
+      ['term', 'substance'],
+      ['substance', 'apparatus'],
+    ]) {
+      const { review, merge } = dye(first, second);
+      expect(review.cast.map((entity) => entity.members)).toEqual([[0, 1]]);
+      expect(review.cast[0].kind).toBe(entityKind(merge.entities[review.cast[0].id]));
+      expect(STORY_GUIDE_SUBKIND_KINDS[merge.subkinds[review.cast[0].id]]).toBe(review.cast[0].kind);
+    }
+  });
+
+  it('joins none of them with a work, a law or a place', () => {
+    for (const other of ['work', 'law', 'place']) expect(dye('substance', other).review.cast, other).toHaveLength(2);
+  });
+
+  it('keeps a substance of one word apart from a phrase that has it, as it does an idea', () => {
+    const { review } = dye('substance', 'substance', ['orchil', 'orchil gas']);
+    expect(review.cast.map((entity) => [entity.kind, entity.members])).toEqual([
+      ['object', [0]],
+      ['object', [1]],
+    ]);
+  });
+
+  it('lists all four under one kind and asks for them again together', () => {
+    const { merge, text } = dye('substance', 'concept');
+    expect(NON_FICTION_REVIEW_SYSTEM).toContain('The kind "idea" covers concepts, terms, substances and apparatus.');
+    const kinds = (user: string) => user.split('\n').map((line) => line.split(' | ')[3]);
+    expect(kinds(nonFictionReviewRequests(merge, text)[0].user)).toEqual(['idea', 'idea']);
+    const retries = nonFictionReviewRetries([0, 1], merge, text);
+    expect(retries.map((request) => kinds(request.user))).toEqual([['idea', 'idea']]);
+  });
+});
+
 describe('nonFictionReviewAiStep', () => {
   const step = nonFictionReviewAiStep();
 
   it('is the review step of the story pipeline in id, slot and what it reads', () => {
     const { text, merge } = essayCast();
-    expect(step).toMatchObject({ id: 'review', version: 5, slot: 'careful', dependsOn: ['text', 'merge'] });
+    expect(step).toMatchObject({ id: 'review', version: 6, slot: 'careful', dependsOn: ['text', 'merge'] });
     const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } });
     expect(step.units(ctx)).toEqual([{ id: 'cast' }]);
     expect(step.fingerprint(ctx, { id: 'cast' })).toMatch(/^[0-9a-f]{64}$/u);

@@ -37,13 +37,14 @@ describe('non-fiction profiles prompt', () => {
         .update(NON_FICTION_PROFILES_SYSTEM + NON_FICTION_PROFILES_REWRITE_SYSTEM)
         .digest('hex')
         .slice(0, 16),
-    ).toBe('f823a4446d2ac222');
+    ).toBe('e10de395bea99755');
   });
 
   it('is not the story prompt, and asks for the definition as refined and its part in the argument', () => {
     expect(NON_FICTION_PROFILES_SYSTEM).not.toBe(PROFILES_SYSTEM);
     expect(NON_FICTION_PROFILES_SYSTEM).toContain('the definition as the book has refined it so far');
     expect(NON_FICTION_PROFILES_SYSTEM).toContain('at most 80 words');
+    expect(NON_FICTION_PROFILES_SYSTEM).toContain('never as what "the chapter" says or adds');
     expect(NON_FICTION_PROFILES_SYSTEM).not.toContain('novel');
   });
 
@@ -102,6 +103,14 @@ describe('nonFictionProfilesRows', () => {
       ['Vance', 'person'],
       ['Effort', 'concept'],
     ]);
+  });
+
+  it('gives a substance or an apparatus of one passage a profile as it does an idea, and a work none', () => {
+    const rows = (subkind: string) => {
+      const listed = essayCast({ c1p1: [{ name: 'madder', subkind }] }, undefined, [['By madder I mean a red root.']]);
+      return nonFictionProfilesRows(0, listed.text, { ...listed.merge, definitions: {} }, listed.review, new Map()).map((row) => row.subkind);
+    };
+    expect(['concept', 'substance', 'apparatus', 'work'].map(rows)).toEqual([['concept'], ['substance'], ['apparatus'], []]);
   });
 
   it('keeps an entry that has a profile already, whatever the unit says of it', () => {
@@ -202,6 +211,22 @@ describe('writeNonFictionProfiles', () => {
     expect(result.profiles).toEqual([{ entity: cast.id('habit loop'), name: 'habit loop', text: profile }]);
     expect(result.dropped).toEqual([]);
     expect(ctx.requests[0].system).toBe(NON_FICTION_PROFILES_SYSTEM);
+  });
+
+  it('takes "None given" for no profile, so the current one stands, and keeps a real sentence that starts so', async () => {
+    const [loop, willpower] = rows;
+    const current = [
+      { ...loop, current: 'A cue, a routine and a reward.' },
+      { ...willpower, current: null, joined: [{ name: 'resolve', profile: 'The will to act.' }] },
+    ];
+    const ctx = fakeStepContext({}, () => reply({ 'habit loop': 'None given.', willpower: 'No description.' }));
+    const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', current, later, 'en');
+    expect(result.profiles.map((item) => [item.name, item.text])).toEqual([['willpower', 'The will to act.']]);
+    expect([result.dropped, result.rewritten, ctx.requests.length]).toEqual([[], 0, 1]);
+    const real = 'None of the Stoics doubted it.';
+    const kept = fakeStepContext({}, () => reply({ willpower: real }));
+    expect((await writeNonFictionProfiles(kept, through, 'The chapter.', rows, later, 'en')).profiles[0].text).toBe(real);
+    expect((await writeNonFictionProfiles(ctx, through, 'The chapter.', rows, later, 'de')).profiles[0].text).toBe('None given.');
   });
 
   it('gives a profile that names a later term or runs too long one rewrite, then drops what still fails', async () => {
@@ -390,7 +415,7 @@ describe('nonFictionProfilesAiStep', () => {
   });
 
   it('is the profiles step of the story pipeline in id, slot, order and what it reads', () => {
-    expect(step).toMatchObject({ id: 'profiles', version: 2, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
+    expect(step).toMatchObject({ id: 'profiles', version: 3, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
     expect(step.optional).toBeUndefined();
     expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
   });

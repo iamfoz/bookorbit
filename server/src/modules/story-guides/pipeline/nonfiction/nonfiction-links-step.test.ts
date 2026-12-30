@@ -131,7 +131,7 @@ const GOOD_TWO: Relation[] = [
 
 describe('non-fiction links prompt', () => {
   it('is the pinned prompt: a change to it bumps the step version', () => {
-    expect(createHash('sha256').update(NON_FICTION_LINKS_SYSTEM).digest('hex').slice(0, 16)).toBe('1db6d584fd3559d2');
+    expect(createHash('sha256').update(NON_FICTION_LINKS_SYSTEM).digest('hex').slice(0, 16)).toBe('c670e7d848654982');
   });
 
   it('offers the literal tie types and the link vocabulary, and no love, friendship or ownership type', () => {
@@ -849,6 +849,298 @@ describe('checkNonFictionLinks: how a type is shown', () => {
   });
 });
 
+/** One relation proposed of a one-paragraph text, with what each entry named in it is: the ends kept, or why it was dropped. */
+function verdict(
+  text: string,
+  [a, type, b]: [string, string, string],
+  kinds: Readonly<Record<string, StoryGuideSubkind>>,
+  quote = text,
+  book: Omit<NonFictionLinksBook, 'placement'> = {},
+): string {
+  const result = handCast(
+    [text],
+    Object.entries(kinds).map(([name, subkind]) => ({ name, subkind })),
+  ).run([{ a, type, b, quote }], book);
+  const [link] = result.links;
+  return link ? `${link.a} > ${link.b}` : (result.droppedLinks[0].rule ?? result.droppedLinks[0].detail ?? result.droppedLinks[0].reason);
+}
+
+const NOT_SHOWN = 'type not shown by the quote';
+
+describe('checkNonFictionLinks: a denial in the clause of the cue', () => {
+  const kinds: Record<string, StoryGuideSubkind> = { 'house rule': 'concept', 'guild law': 'concept' };
+  const part = (text: string, quote?: string) => verdict(text, ['house rule', 'part_of', 'guild law'], kinds, quote);
+
+  it('hears a denial that stands further off than the words beside the ends', () => {
+    expect(part('It is not a true or settled part of the guild law, this house rule.')).toBe('cue negated');
+    expect(part('The house rule has not since been a part of the guild law.')).toBe('cue negated');
+    expect(part('No master has yet shown the house rule to be a part of the guild law.')).toBe('cue negated');
+    expect(part('The town rule, not the house rule, is a part of the guild law.')).toBe('cue negated');
+    const guild = handCast(
+      ['Penn was not yet a member of the Trade League.'],
+      [
+        { name: 'Penn', subkind: 'person' },
+        { name: 'Trade League', subkind: 'organisation' },
+      ],
+    ).run([{ a: 'Penn', type: 'member_of', b: 'Trade League', quote: 'a member of the Trade League' }]);
+    expect(guild.kept).toEqual([]);
+    expect(guild.dropped.map((item) => item.rule)).toEqual(['cue negated']);
+    expect(part('Nobody doubts it, yet it is never quite a part of all that old and venerable guild law which the house rule serves.')).toBe(
+      'cue negated',
+    );
+    expect(part('It is not, as some of the masters have long supposed, a part of the guild law that the house rule serves.')).toBe('cue negated');
+    expect(part('It is not (whatever the masters say) a part of the guild law that the house rule serves.')).toBe('cue negated');
+  });
+
+  it('hears a denial that the quote is cut short of', () => {
+    expect(part('The house rule is not a part of the guild law.', 'a part of the guild law')).toBe('cue negated');
+    expect(part('The house rule as a part of the guild law is not known.', 'The house rule as a part of the guild law')).toBe('cue negated');
+  });
+
+  it('takes no denial from another clause of the sentence', () => {
+    for (const text of [
+      'It is not old; part of the guild law is the house rule.',
+      'No one wrote it down.[1] Part of the guild law is the house rule.',
+      'It is not old, but part of the guild law is the house rule.',
+      'It is not old, and part of the guild law is the house rule.',
+      'The masters did not agree: part of the guild law is the house rule.',
+      'The house rule is a part of the guild law, which no master has ever read.',
+      'The house rule is a part of the guild law, though it is not written there.',
+    ]) {
+      expect(part(text)).toBe('house rule > guild law');
+    }
+  });
+});
+
+describe('checkNonFictionLinks: what a thing is composed of', () => {
+  const kinds: Record<string, StoryGuideSubkind> = {
+    glimmer: 'substance',
+    veldrite: 'substance',
+    'oil of veldrite': 'substance',
+    tharn: 'substance',
+    osk: 'term',
+    kiln: 'apparatus',
+    grate: 'apparatus',
+  };
+  const part = (text: string, a = 'veldrite', b = 'glimmer', quote?: string) => verdict(text, [a, 'part_of', b], kinds, quote);
+
+  const STATED = [
+    'Glimmer is composed of veldrite and tharn.',
+    'Glimmer is chiefly composed of tharn and veldrite.',
+    'Glimmer consists of tharn, osk and veldrite.',
+    'Glimmer consists of tharn, osk, and pure veldrite, as every dyer knows.',
+    'Glimmer is made up of tharn and the veldrite.',
+    'Glimmer is a compound of veldrite and tharn.',
+    'Glimmer, a white mixture of tharn and veldrite, melts early.',
+    'Glimmer, which is composed of veldrite, melts early.',
+    'Glimmer is a body composed of tharn and veldrite.',
+    'Glimmer contains veldrite.',
+    'Ten pints of glimmer contain only 1 pint of tharn, and 9 pints, or 9 parts, of veldrite by weight.',
+    'We learn the nature of glimmer as consisting of tharn and veldrite.',
+    'Being a mixed body, consisting of veldrite and tharn, glimmer is soon parted.',
+    'Veldrite is a constituent of glimmer.',
+    'Veldrite is one of the constituents of glimmer.',
+    'Veldrite and tharn are the constituents of glimmer.',
+    'Veldrite forms a part of glimmer.',
+    'Veldrite, a constituent of glimmer, burns early.',
+    'Veldrite is contained in glimmer.',
+    'The constituents of glimmer are tharn and veldrite.',
+    'Glimmer has two components: tharn and veldrite.',
+    "Glimmer's elements are veldrite and tharn.",
+    'Glimmer contains from 3 to 4 per cent. of veldrite.',
+    'Glimmer contains, besides tharn and osk, veldrite.',
+    'Glimmer contains not only veldrite, but tharn.',
+    'Glimmer contains one part, known as veldrite.',
+    'Glimmer was found to contain veldrite.',
+    'Glimmer is known to be composed of tharn and veldrite.',
+    'Glimmer, dried in the sun, consists of tharn and veldrite.',
+    'Glimmer\u2014which is a compound of tharn and veldrite\u2014melts early.',
+    'The whole mass of glimmer consists of veldrite.',
+  ];
+
+  it('keeps the part the sentence states, first or last of a list', () => {
+    for (const text of STATED) expect([text, part(text)]).toEqual([text, 'veldrite > glimmer']);
+  });
+
+  it('refuses the same pair given the wrong way round', () => {
+    for (const text of STATED) expect([text, part(text, 'glimmer', 'veldrite')]).toEqual([text, 'stated the other way round']);
+  });
+
+  it('makes no part of what stands beside another in the list', () => {
+    const text = 'Glimmer is composed of tharn, osk and veldrite.';
+    for (const a of ['tharn', 'osk', 'veldrite']) expect(part(text, a)).toBe(`${a} > glimmer`);
+    expect(part(text, 'tharn', 'veldrite')).toBe(NOT_SHOWN);
+    expect(part(text, 'osk', 'veldrite')).toBe(NOT_SHOWN);
+  });
+
+  it('keeps nothing of two things put together', () => {
+    for (const text of [
+      'Veldrite combined with glimmer burns.',
+      'Glimmer mixed with veldrite burns.',
+      'Eight parts of veldrite, united with one part of glimmer, burn.',
+      'He took a portion of veldrite mixed with glimmer.',
+      'Osk is a mixture of veldrite and glimmer.',
+      'Osk, composed of veldrite and glimmer, burns.',
+    ]) {
+      expect([text, part(text).includes('>')]).toEqual([text, false]);
+      expect([text, part(text, 'glimmer', 'veldrite').includes('>')]).toEqual([text, false]);
+    }
+    expect(part('Veldrite combined with glimmer burns.')).toBe('put together with the other, no part of it');
+  });
+
+  it('keeps nothing denied, doubted, reported or asked', () => {
+    for (const text of [
+      'Glimmer is not composed of veldrite.',
+      'Glimmer does not contain veldrite.',
+      'Glimmer contains no veldrite.',
+      'Glimmer never contains veldrite.',
+      'It is not true that glimmer contains veldrite.',
+      'No dyer has yet shown that glimmer contains veldrite.',
+      'Neither glimmer nor osk contains veldrite.',
+      'Glimmer consists of tharn without veldrite.',
+      'Glimmer consists of tharn, not veldrite.',
+      'Glimmer contains more tharn than veldrite.',
+      'Veldrite is not a constituent of glimmer.',
+      'Glimmer may be composed of veldrite.',
+      'Glimmer ought to contain veldrite.',
+      'Glimmer is said to be composed of veldrite.',
+      'Perhaps glimmer is composed of veldrite.',
+      'If glimmer contains veldrite, it will burn.',
+      'The old dyers believed that glimmer is composed of veldrite.',
+      'It was once held that glimmer consists of veldrite.',
+      'Glimmer is composed of veldrite, or so it was said.',
+      'Is glimmer composed of veldrite?',
+      'Were glimmer composed of veldrite, it would burn.',
+    ]) {
+      expect([text, part(text).includes('>')]).toEqual([text, false]);
+    }
+  });
+
+  it('keeps nothing said of something else than the two', () => {
+    for (const text of [
+      'The smoke of glimmer consists of veldrite.',
+      'The jars in the glimmer contain veldrite.',
+      'Glimmer consists of the salts of veldrite.',
+      'Glimmer is composed of veldrite wax.',
+      "Glimmer contains veldrite's enemy.",
+      'Glimmer is composed of oil of veldrite.',
+      'Glimmer that contains veldrite is brittle.',
+      'This glimmer contains veldrite.',
+      'Some glimmer contains veldrite.',
+      'They sold veldrite, a large part of glimmer, and tharn.',
+      'It smelt of tharn and glimmer, a strange mixture of veldrite and osk.',
+      "He tied the 'best' to glimmer consists of veldrite.",
+      'He burnt glimmer, and the ash contains veldrite.',
+      'Glimmer consists of tharn and dissolves veldrite.',
+      'Glimmer needs sufficient of the veldrite for its burning.',
+      'The parts of glimmer, warming veldrite, fell away.',
+      'Two parts of veldrite went to glimmer.',
+      'Glimmer contains, besides veldrite, tharn.',
+      'Glimmer, mixed with tharn, contains veldrite.',
+      'Glimmer, when mixed with tharn, contains veldrite.',
+      'Glimmer, being combined with tharn, consists of veldrite.',
+      'Glimmer, dissolved in tharn, contains veldrite.',
+      'Glimmer, melted over tharn, contains veldrite.',
+      'Glimmer, with tharn beside it, contains veldrite.',
+      'Glimmer, in tharn, contains veldrite.',
+      'Glimmer contains a jar called veldrite wax.',
+      'Glimmer was not found to contain veldrite.',
+      'Glimmer contains 3 per cent. The dyers sold veldrite.',
+    ]) {
+      expect([text, part(text).includes('>')]).toEqual([text, false]);
+    }
+    expect(part('Glimmer is composed of oil of veldrite.', 'oil of veldrite')).toBe('oil of veldrite > glimmer');
+  });
+
+  it('takes what a vessel holds for no part of it, and its own parts for parts', () => {
+    expect(part('The kiln contains veldrite.', 'veldrite', 'kiln')).toBe(NOT_SHOWN);
+    expect(part('Veldrite is contained in the kiln.', 'veldrite', 'kiln')).toBe(NOT_SHOWN);
+    expect(part('The kiln contains a grate.', 'grate', 'kiln')).toBe('grate > kiln');
+    expect(part('The grate is a part of the kiln.', 'grate', 'kiln')).toBe('grate > kiln');
+    const book = { subkinds: { 0: 'apparatus' as const } };
+    expect(verdict('The urn contains osk.', ['osk', 'part_of', 'urn'], { urn: 'term', osk: 'term' })).toBe('osk > urn');
+    expect(verdict('The urn contains osk.', ['osk', 'part_of', 'urn'], { urn: 'term', osk: 'term' }, undefined, book)).toBe(NOT_SHOWN);
+  });
+
+  it('shows no part of a thing of matter by a loose word, which an idea may still have', () => {
+    const text = (a: string, b: string) => `The ${a} is as much a part of the good ${b} as any other.`;
+    expect(part(text('veldrite', 'glimmer'))).toBe('no part stated of the two');
+    expect(verdict(text('thrift', 'household'), ['thrift', 'part_of', 'household'], { thrift: 'concept', household: 'concept' })).toBe(
+      'thrift > household',
+    );
+    expect(verdict('Of thrift, 9 parts of ten are household.', ['thrift', 'part_of', 'household'], { thrift: 'concept', household: 'concept' })).toBe(
+      NOT_SHOWN,
+    );
+  });
+
+  it('reads a long list in no time', () => {
+    const text = `Glimmer is composed of ${'a little very old dry red clay, and '.repeat(12)}it burns with veldrite.`;
+    const start = performance.now();
+    expect(part(text, 'veldrite', 'glimmer', 'it burns with veldrite')).toBe(NOT_SHOWN);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+});
+
+describe('checkNonFictionLinks: two things told apart', () => {
+  const kinds: Record<string, StoryGuideSubkind> = { glimmer: 'substance', veldrite: 'substance', kiln: 'apparatus', osk: 'term' };
+  const apart = (text: string, a = 'glimmer', b = 'veldrite', quote?: string) => verdict(text, [a, 'contrasts_with', b], kinds, quote);
+
+  it('keeps the pair a difference is said to be between, though the names stand again nearer each other', () => {
+    for (const [text, quote] of [
+      ['You must learn the difference between a glimmer and a veldrite: a glimmer lasts, a veldrite fades.', 'a glimmer lasts, a veldrite fades'],
+      ['The difference between glimmer, which osk makes, and veldrite is plain.', undefined],
+      ['One learns early to distinguish glimmer from veldrite.', undefined],
+      ['One learns to distinguish between glimmer and veldrite.', undefined],
+      ['Glimmer differs in weight from veldrite.', undefined],
+      ['Glimmer differs widely from veldrite.', undefined],
+      ['Glimmer is a very different thing from veldrite.', undefined],
+      ['In the kiln, glimmer and veldrite differ.', undefined],
+      ['The difference between glimmer and veldrite or osk is plain.', undefined],
+      ['Glimmer, unlike veldrite, lasts.', undefined],
+      ['Glimmer is easily distinguished from veldrite.', undefined],
+    ] as const) {
+      expect([text, apart(text, 'glimmer', 'veldrite', quote)]).toEqual([text, 'glimmer > veldrite']);
+      expect([text, apart(text, 'veldrite', 'glimmer', quote)]).toEqual([text, 'veldrite > glimmer']);
+    }
+  });
+
+  it('keeps no pair of which one or both are not what is told apart', () => {
+    for (const [text, a, b] of [
+      ['The difference between glimmer and osk is plain in veldrite.', 'glimmer', 'veldrite'],
+      ['We see the difference between osk and glimmer or veldrite.', 'glimmer', 'veldrite'],
+      ['We distinguish glimmer from osk by the use of veldrite.', 'glimmer', 'veldrite'],
+      ['Glimmer differs from osk, as veldrite shows.', 'glimmer', 'veldrite'],
+      ['In glimmer and veldrite the osk differs from the kiln.', 'glimmer', 'veldrite'],
+      ['The kiln shows the difference between osk and veldrite\u2014that one lasts beside glimmer.', 'glimmer', 'veldrite'],
+    ] as const) {
+      expect([text, apart(text, a, b)]).toEqual([text, 'a contrast of two others']);
+    }
+  });
+
+  it('sets no thing of matter against another by a loose word, which an idea may still have', () => {
+    for (const text of [
+      'For glimmer, or veldrite, we need different kinds of kiln.',
+      'The glimmer was driven against the veldrite.',
+      'I shall tell you more distinctly of glimmer and veldrite.',
+    ]) {
+      expect([text, apart(text)]).toEqual([text, NOT_SHOWN]);
+    }
+    const ideas = { thrift: 'concept', plenty: 'concept' } as const;
+    expect(verdict('Thrift is set against plenty.', ['thrift', 'contrasts_with', 'plenty'], ideas)).toBe('thrift > plenty');
+  });
+
+  it('keeps no contrast the clause denies', () => {
+    for (const text of [
+      'There is no difference between glimmer and veldrite.',
+      'Glimmer does not differ from veldrite.',
+      'Glimmer hardly differs from veldrite.',
+      'Nobody can tell them apart, and one cannot distinguish glimmer from veldrite.',
+    ]) {
+      expect([text, apart(text)]).toEqual([text, 'cue negated']);
+    }
+  });
+});
+
 describe('checkNonFictionLinks: what the whole book says of the ends', () => {
   const { id, run } = HABITS;
   const WROTE = { a: 'Clara Dunmore', type: 'wrote', b: 'The Quiet Engine', quote: 'described by Clara Dunmore in her essay The Quiet Engine' };
@@ -970,7 +1262,7 @@ describe('nonFictionLinksAiStep', () => {
   };
 
   it('is the ties step of the story pipeline in id, slot and what it reads', () => {
-    expect(step).toMatchObject({ id: 'ties', version: 4, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
+    expect(step).toMatchObject({ id: 'ties', version: 5, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
     expect(step.sequential).toBeUndefined();
     expect(step.units(fakeStepContext(results))).toEqual([{ id: 'c1p1' }, { id: 'c2p1' }]);
     expect(step.units(fakeStepContext({ ...results, names: { c2p1: cast.names.get('c2p1') } }))).toEqual([{ id: 'c2p1' }]);
