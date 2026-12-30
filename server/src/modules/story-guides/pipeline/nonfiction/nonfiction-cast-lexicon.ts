@@ -53,20 +53,22 @@ export interface NonFictionCastLexicon {
   termMark: RegExp | null;
   /** What makes a quote a definition; null without words, where every grounded quote is kept. */
   defining: NonFictionDefiningCues | null;
-  /** At the end of the text before a term that closes its clause, a subject that promises it: "the sole end for which ... is"; null without words. */
-  announced: RegExp | null;
-  /** What sets two terms against each other; null without words. */
-  antithesis: NonFictionAntithesisCues | null;
+  /** Whose relative a description says someone is; null without words. */
+  kin: NonFictionKinCues | null;
+  /** "who", "whose", "in": where a description stops saying what someone is. */
+  clauseWords: ReadonlySet<string>;
+  /** How a description starts of a thing whose sort a book only lists ("Coin of ...", "Name of ...'s horse"), not explains; null without words. */
+  listedThing: RegExp | null;
 }
 
-/** "X, not Y" and "not X but Y". */
-export interface NonFictionAntithesisCues {
-  /** All that stands between X and Y: ", not a". */
-  not: RegExp;
-  /** All that stands between X and Y after `denied`: ", but a". */
-  but: RegExp;
-  /** At the end of the text before X: "not a". */
-  denied: RegExp;
+/** Both patterns name their groups `holder`, the person whose relative it is, and `relation`. */
+export interface NonFictionKinCues {
+  /** "Marsh's little daughter". */
+  possessive: RegExp;
+  /** "son of Martin Hale". */
+  of: RegExp;
+  /** Relations that say the same: "widow" is "wife". */
+  same: ReadonlyMap<string, string>;
 }
 
 /**
@@ -76,12 +78,14 @@ export interface NonFictionAntithesisCues {
 export interface NonFictionDefiningCues {
   /** After the term as the subject, before what it is: "is", "means", "consists in". */
   link: RegExp;
-  /** After the term wherever it stands, before what it is: a colon, "namely", ", which is". */
+  /** After the term wherever it stands, before what it is: a colon, a dash, "namely", ", which is". */
   apart: RegExp;
   /** "mean": a linking word of this sort lets the term follow "by" ("By X is meant"). */
   meaning: RegExp;
   /** Right after the term, where what it is starts at once: a comma or an opening bracket before an article ("X, a ...", "X (the ..."). */
   apposition: RegExp;
+  /** Right after a term that a naming word stands before, what says what it is: ", who were" ("those called X, who were ..."). */
+  relative: RegExp;
   /** Words a clause may have right before its subject: "and", "that", "if". */
   clauseOpeners: ReadonlySet<string>;
   /** At the end of the text before a term, words that make it a subject though a preposition governs it: "the doctrine of". */
@@ -148,7 +152,7 @@ const EN_GAP = `(?:\\s+(?!of\\s)(?:(?!(?:and|or|but|nor|that|which|who|it|this|t
 /** ", when it means anything at all,": an aside between a term and its linking word. */
 const EN_ASIDE = ',\\s+(?:when|if|as|in|by|for|though)\\s+[^,.;:!?]{1,60},\\s+';
 const EN_JUDGMENT =
-  'very|mere|legitimate|illegitimate|lawful|unlawful|justifiable|unjustifiable|indispensable|necessary|desirable|undesirable|valuable|invaluable|important|useful|' +
+  'very|mere|essential|legitimate|illegitimate|lawful|unlawful|justifiable|unjustifiable|indispensable|necessary|desirable|undesirable|valuable|invaluable|important|useful|' +
   'useless|worthless|dangerous|harmful|noble|best|worst|excellent|admirable|deplorable';
 const EN_HOLDS =
   '(?:says?|said|holds?|held|teach(?:es)?|taught|maintains?|maintained|argues?|argued|believes?|believed|claims?|claimed|asserts?|asserted)';
@@ -160,9 +164,27 @@ const EN_REPORTED =
   `(?:theory|view|doctrine|hypothesis|opinion|creed|philosophy)(?!${WORD_CHAR})|as\\s+(?:the\\s+)?${EN_SOMEONE}\\S+\\s+${EN_HOLDS}(?!${WORD_CHAR})|` +
   `${EN_SOMEONE}\\S+\\s+${EN_HOLDS}\\s+that\\s)`;
 const EN_PARTICIPLE = `(?:${WORD_CHAR}+ed|found|made|given|known|seen|held|taken|built|shown|kept|born|brought|sent|sold|lost|won)`;
-const OPEN_QUOTE = '["\u201C\u2018\u00AB]?';
-const CLOSE_QUOTE = '["\u201D\u2019\u00BB]?';
-const EN_ANY_ARTICLE = '(?:(?:the|a|an)\\s+)?';
+const OPEN_QUOTE = '["\'\u201C\u2018\u00AB]?';
+const CLOSE_QUOTE = '["\'\u201D\u2019\u00BB]?';
+
+const EN_KIN_WORDS =
+  'son daughter child brother sister wife widow husband father mother nephew niece cousin uncle aunt grandson granddaughter grandfather grandmother ' +
+  'stepson stepdaughter stepfather stepmother';
+/** Words with or without a capital, for patterns that tell a name by its capital. */
+const eitherCase = (list: string) =>
+  `(?:${list
+    .split(' ')
+    .map((word) => `[${word[0].toUpperCase()}${word[0]}]${word.slice(1)}`)
+    .join('|')})`;
+const EN_KIN = `(?<relation>${eitherCase(EN_KIN_WORDS)})`;
+const EN_LISTED_SORTS = 'coin banknote month weekday horse hawk falcon hound dog cat ship vessel';
+/** "Coin of Leeds", "Old name for June", "Name of a farmer's horse": the sort is the last word of a short phrase. */
+const EN_LISTED_THING = new RegExp(
+  `^(?:(?:the\\s+)?${WORD_CHAR}*\\s*[Nn]ames?\\s+(?:of|for)\\s+(?:[^\\s,.;]+\\s+){0,5})?(?:(?!(?:of|for|in|on|that|which|who)\\s)[^\\s,.;]+\\s+){0,3}` +
+    `${eitherCase(EN_LISTED_SORTS)}s?(?=[,.;]|$|\\s+(?:of|in|on|at|that|which|whose|so|he|she|they|it|many|the|a|named|called|listed|\\p{Lu}|${WORD_CHAR}+(?:ed|ing)\\s))`,
+  'u',
+);
+const EN_HOLDER = '(?<holder>\\p{Lu}[\\p{L}.-]*(?:\\s+\\p{Lu}[\\p{L}.-]*){0,3})';
 
 const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
   supported: true,
@@ -190,11 +212,12 @@ const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
   defining: {
     link: new RegExp(`^${CLOSE_QUOTE}(?:,?${EN_GAP}|${EN_ASIDE})${EN_LINK}(?=\\s|,|$)`, 'iu'),
     apart: new RegExp(
-      `^${CLOSE_QUOTE}(?:\\s*[:\u2014]\\s*|,?\\s+(?:namely|that\\s+is|i\\.\\s?e\\.)(?=\\s|,|$)|,\\s+which\\s+${EN_LINK}(?=\\s|,|$)|,\\s+by\\s+which\\s+(?:(?:is|are|was|were)\\s+meant|\\S+\\s+means?)(?=\\s|,|$))`,
+      `^${CLOSE_QUOTE}(?:\\s*(?:[:\u2014]|--)\\s*|,?\\s+(?:namely|that\\s+is|i\\.\\s?e\\.)(?=\\s|,|$)|,\\s+which\\s+${EN_LINK}(?=\\s|,|$)|,\\s+by\\s+which\\s+(?:(?:is|are|was|were)\\s+meant|\\S+\\s+means?)(?=\\s|,|$))`,
       'iu',
     ),
     meaning: new RegExp(`(?<!${WORD_CHAR})mean(?:s|t)?(?!${WORD_CHAR})`, 'iu'),
     apposition: /^(?:,\s+|\s*\(\s*)(?=(?:the|a|an)\s)/iu,
+    relative: /^["'\u201D\u2019\u00BB]?,?\s+(?:who|which)\s+(?:is|are|was|were)\s+/iu,
     clauseOpeners: words('and or but that if when while because since though although as so then thus hence yet whereas unless'),
     nameOf: new RegExp(`(?<!${WORD_CHAR})(?:${EN_NAME_OF}|${EN_NAMING}(?:\\s+(?:the|a|an))?)\\s+${OPEN_QUOTE}$`, 'iu'),
     denial: /^[\s,]*(?:not|never|no|neither|nothing)\s/iu,
@@ -220,15 +243,13 @@ const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
     reported: new RegExp(EN_REPORTED, 'iu'),
     attributed: /,\s+according\s+to\s+(?!(?:me|us|my|our|which|whom)(?:\s|,))[^,.;:!?]{1,60}(?=[,.;:!?]|$)/iu,
   },
-  announced: new RegExp(
-    `(?<!${WORD_CHAR})the\\s+(?:${WORD_CHAR}+\\s+)?(?:sole|only|one|single|chief|main|central|fundamental|principal|ultimate)\\s+[^.;!?]{1,300}(?<!${WORD_CHAR})(?:is|are),?\\s+${EN_ANY_ARTICLE}${OPEN_QUOTE}$`,
-    'iu',
-  ),
-  antithesis: {
-    not: new RegExp(`^${CLOSE_QUOTE},?\\s+(?:(?:and|but)\\s+)?not\\s+${EN_ANY_ARTICLE}${OPEN_QUOTE}$`, 'iu'),
-    but: new RegExp(`^${CLOSE_QUOTE},?\\s+but\\s+${EN_ANY_ARTICLE}${OPEN_QUOTE}$`, 'iu'),
-    denied: new RegExp(`(?<!${WORD_CHAR})not\\s+${EN_ANY_ARTICLE}${OPEN_QUOTE}$`, 'iu'),
+  kin: {
+    possessive: new RegExp(`${EN_HOLDER}'s?\\s+(?:[\\p{Ll}-]+\\s+){0,3}?${EN_KIN}(?!\\p{L})`, 'gu'),
+    of: new RegExp(`(?<!\\p{L})${EN_KIN}\\s+of\\s+${EN_HOLDER}`, 'gu'),
+    same: new Map([['widow', 'wife']]),
   },
+  clauseWords: words('who whom whose which that when where while with from in at on to and or is was named called'),
+  listedThing: EN_LISTED_THING,
 };
 
 const NONE: Omit<NonFictionCastLexicon, 'language'> = {
@@ -255,8 +276,9 @@ const NONE: Omit<NonFictionCastLexicon, 'language'> = {
   capitalMarksTerm: false,
   termMark: null,
   defining: null,
-  announced: null,
-  antithesis: null,
+  kin: null,
+  clauseWords: new Set(),
+  listedThing: null,
 };
 
 /** The cast words for a book's language. A book with no language is read as English, as the other lexicons read it. */

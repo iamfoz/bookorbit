@@ -16,52 +16,52 @@ import type { NonFictionSummaryResult } from './nonfiction.types';
 export const NON_FICTION_SUMMARY_WORDS = 110;
 export const NON_FICTION_SUMMARY_MAX_WORDS = 140;
 
-const SHAPE = '{"claim": "<claim>", "support": "<support>", "link": "<link>"}';
+const SHAPE = '{"claim": "<claim>", "support": "<support>"}';
 
 /** Any change to it bumps the step's version. */
 export const NON_FICTION_SUMMARIES_SYSTEM =
-  'You write a short summary of one stretch of a non-fiction book, for a reader who has just read it and wants to recall its argument. ' +
+  'You write a short summary of one stretch of a non-fiction book, for a reader who has just read it and wants to recall what it said. ' +
   'The stretch is a chapter, or one part of a long chapter, given between <chapter> tags. Before it may come, between <before> tags, ' +
-  'the summary of the stretch just before it: use that only to see how the argument goes on, and do not retell it.\n' +
-  'Give three things:\n' +
-  '- "claim": the main claim the stretch argues for, in one sentence.\n' +
-  '- "support": the chief reasons, evidence or examples it gives for that claim, in one or two sentences.\n' +
-  '- "link": how it connects to what came before (what it takes up, answers or builds on), in one sentence; an empty string for the ' +
-  'first stretch or when the text shows no connection.\n' +
-  `Together they are at most ${NON_FICTION_SUMMARY_WORDS} words. Report what the book argues, not whether it is right, and add no ` +
-  'argument of your own.\n' +
+  'the summary of the stretch just before it: use that only to understand who and what the stretch speaks of.\n' +
+  'Give two things:\n' +
+  '- "claim": the main point of the stretch, in one sentence. Where it argues, that is what it argues for. Where it mostly tells of ' +
+  'people and events, that is what happens and to whom.\n' +
+  '- "support": what stands behind that point, in one to three sentences: the chief reasons, evidence or examples, or the chief events ' +
+  'in their order, with the people in them.\n' +
+  `Together they are at most ${NON_FICTION_SUMMARY_WORDS} words. Report what the book says, not whether it is right, and add no ` +
+  "argument of your own. State it directly: do not write about the chapter, the stretch, the author's plan or an earlier summary, and " +
+  'do not say how the stretch connects to what came before.\n' +
   'Use only the chapter and the summary before it. Never use what you know of the book, its author or its subject from elsewhere. Name ' +
   'only people, works and terms that the chapter or the summary before it names, by the names used there, and never say what a later ' +
-  'chapter will argue. Ignore footnotes and source references. Do not quote the book. Write in the language of the chapter.\n' +
-  'When the stretch argues nothing (a list of contents, a dedication, a list of sources), answer with an empty claim.\n' +
+  'chapter will say. Ignore footnotes and source references. Do not quote the book. Write in the language of the chapter.\n' +
+  'Only when the stretch says nothing to recall (a list of contents, a dedication, a list of sources), answer with an empty claim.\n' +
   `Answer with JSON only: ${SHAPE}`;
 
 export const NON_FICTION_SUMMARIES_REWRITE_SYSTEM =
-  'The summary below, of one stretch of a non-fiction book, broke a rule. Write its three parts again so that they follow every rule, ' +
+  'The summary below, of one stretch of a non-fiction book, broke a rule. Write its two parts again so that they follow every rule, ' +
   `keeping only what they already state and adding nothing: together at most ${NON_FICTION_SUMMARY_WORDS} words; no name listed as not ` +
   'introduced yet. Keep the language of the summary.\n' +
   `Answer with JSON only: ${SHAPE}`;
 
 /**
  * What a stretch answered with an empty claim is asked again with, once: a unit of the book's own
- * text can open with a title page or a dedication and still argue something after it.
+ * text can open with a title page or a dedication and still say something after it.
  */
 export const NON_FICTION_SUMMARIES_EMPTY_RETRY =
   '(Your last answer had an empty claim. Leave out any title page, dedication, list of contents or notes in the stretch and summarise ' +
-  'what the rest argues or explains. Answer with an empty claim only when nothing in the stretch argues or explains anything.)';
+  'what the rest argues, explains or tells. Answer with an empty claim only when nothing in the stretch does any of these.)';
 
 export const NON_FICTION_SUMMARIES_SCHEMA: NonNullable<AiStepRequest['schema']> = {
   type: 'object',
-  properties: { claim: { type: 'string' }, support: { type: 'string' }, link: { type: 'string' } },
-  required: ['claim', 'support', 'link'],
+  properties: { claim: { type: 'string' }, support: { type: 'string' } },
+  required: ['claim', 'support'],
   additionalProperties: false,
 };
 
 export interface NonFictionSummaryParts {
   claim: string;
   support: string;
-  link: string;
-  /** What the guide stores: the three joined. Empty when there is no claim. */
+  /** What the guide stores: the two joined. Empty when there is no claim. */
   text: string;
 }
 
@@ -81,15 +81,14 @@ function part(value: unknown): string {
 }
 
 /**
- * The answer's three parts and the text they make, or null when it has no `claim` string. An empty
+ * The answer's two parts and the text they make, or null when it has no `claim` string. An empty
  * claim makes an empty text, whatever the other parts hold: a stretch with no claim has no summary.
  */
 export function readNonFictionSummaryAnswer(answer: Record<string, unknown>): NonFictionSummaryParts | null {
   if (typeof answer.claim !== 'string') return null;
   const claim = part(answer.claim);
   const support = part(answer.support);
-  const link = part(answer.link);
-  return { claim, support, link, text: claim ? [claim, support, link].filter(Boolean).join(' ') : '' };
+  return { claim, support, text: claim ? [claim, support].filter(Boolean).join(' ') : '' };
 }
 
 export function nonFictionSummariesRewriteSystem(lexicon: StoryLexicon = ENGLISH_STORY_LEXICON): string {
@@ -98,13 +97,13 @@ export function nonFictionSummariesRewriteSystem(lexicon: StoryLexicon = ENGLISH
 
 /** The one rewrite of a summary that failed a check, its parts given apart. */
 export function nonFictionSummariesRewriteRequest(
-  parts: Pick<NonFictionSummaryParts, 'claim' | 'support' | 'link'>,
+  parts: Pick<NonFictionSummaryParts, 'claim' | 'support'>,
   detail: string,
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
 ): AiStepRequest {
   return {
     system: nonFictionSummariesRewriteSystem(lexicon),
-    user: `claim: "${parts.claim}"\nsupport: "${parts.support}"\nlink: "${parts.link}"\n(${detail})`,
+    user: `claim: "${parts.claim}"\nsupport: "${parts.support}"\n(${detail})`,
     schema: NON_FICTION_SUMMARIES_SCHEMA,
     maxOutputTokens: SUMMARIES_MAX_OUTPUT_TOKENS,
     effort: 'medium',
@@ -144,14 +143,11 @@ export function summarySentences(text: string, lexicon: StoryLexicon = ENGLISH_S
 
 /**
  * What of a summary that fails the checks can still be shown: its claim, with every sentence of the
- * support and the link that names nothing met later, cut from the end until the whole fits. The link
- * goes first, then the support's last sentences, and the claim stands alone as the last resort. Null
+ * support that names nothing met later, cut from the end until the whole fits; the claim stands alone
+ * as the last resort. Null
  * when the claim itself names something met later, or is too long even as its first sentence.
  */
-export function fitNonFictionSummary(
-  parts: Pick<NonFictionSummaryParts, 'claim' | 'support' | 'link'>,
-  names: LineNames,
-): NonFictionSummaryParts | null {
+export function fitNonFictionSummary(parts: Pick<NonFictionSummaryParts, 'claim' | 'support'>, names: LineNames): NonFictionSummaryParts | null {
   const lexicon = names.lexicon ?? ENGLISH_STORY_LEXICON;
   const early = (text: string) => namedLater(text, names).length > 0;
   const size = (texts: readonly string[]) => splitWords(texts.join(' ')).length;
@@ -159,10 +155,8 @@ export function fitNonFictionSummary(
   if (size([claim]) > NON_FICTION_SUMMARY_MAX_WORDS) claim = summarySentences(claim, lexicon)[0] ?? '';
   if (!claim || early(claim) || size([claim]) > NON_FICTION_SUMMARY_MAX_WORDS) return null;
   const support = summarySentences(parts.support, lexicon).filter((sentence) => !early(sentence));
-  let link = parts.link && !early(parts.link) ? parts.link : '';
-  if (link && size([claim, ...support, link]) > NON_FICTION_SUMMARY_MAX_WORDS) link = '';
   while (support.length > 0 && size([claim, ...support]) > NON_FICTION_SUMMARY_MAX_WORDS) support.pop();
-  return { claim, support: support.join(' '), link, text: [claim, ...support, link].filter(Boolean).join(' ') };
+  return { claim, support: support.join(' '), text: [claim, ...support].join(' ') };
 }
 
 export type NonFictionSummaryDropReason = StorySummaryDropReason | 'no-claim';
@@ -177,7 +171,7 @@ export interface NonFictionSummaryStepResult extends Omit<NonFictionSummaryResul
 }
 
 /**
- * Writes one unit's summary: a claim, its support and its link to what came before, stored joined,
+ * Writes one unit's summary: a claim and its support, stored joined,
  * with the claim kept beside the text. An empty claim is asked for once more and then recorded as
  * `no-claim`. A summary that fails a check gets one rewrite, told its word count; one that still
  * fails keeps what passes of it, so a unit with a claim is never left without a summary for its length.
@@ -216,7 +210,7 @@ export async function writeNonFictionSummary(
   return { ...result, text: kept?.text ?? null, claim: kept?.claim ?? null, dropped: { text: parts.text, reason: problem.reason } };
 }
 
-/** `summaries` for non-fiction: each unit's argument, chained so each sees the summary before it, on the fast slot. */
+/** `summaries` for non-fiction: each unit's main point and what stands behind it, chained so each sees the summary before it, on the fast slot. */
 export function nonFictionSummariesAiStep(): AiStep<StoryGuideSubject> {
   const prepare = (ctx: Parameters<AiStep<StoryGuideSubject>['fingerprint']>[0], id: string) => {
     const text = textResult(ctx);
@@ -227,7 +221,7 @@ export function nonFictionSummariesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'summaries',
-    version: 2,
+    version: 3,
     slot: 'fast',
     dependsOn: ['text', 'merge'],
     sequential: true,

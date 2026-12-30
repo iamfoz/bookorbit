@@ -3,7 +3,7 @@ import { fakeStepContext } from '../step-context.testing';
 import { ESSAY_BLOCKS, ESSAY_NAMES, essayCast } from './nonfiction-book.testing';
 import { nonFictionCastLexicon } from './nonfiction-cast-lexicon';
 import {
-  headWord,
+  PASSAGE_IDEAS,
   mergeNonFictionNames,
   nonFictionMergeAiStep,
   wordBesidePhrase,
@@ -17,8 +17,19 @@ describe('mergeNonFictionNames', () => {
     const { text, names, merge } = essayCast();
     const story = mergeNames(text.passages, names);
     expect({ entities: merge.entities, placement: merge.placement }).toEqual(story);
-    expect(Object.keys(merge).sort()).toEqual(['definitions', 'dropped', 'entities', 'joined', 'placement', 'salience', 'subkinds']);
-    expect(merge).toMatchObject({ dropped: [], joined: [] });
+    expect(Object.keys(merge).sort()).toEqual([
+      'apart',
+      'definitions',
+      'dropped',
+      'entities',
+      'joined',
+      'placement',
+      'plainNames',
+      'salience',
+      'split',
+      'subkinds',
+    ]);
+    expect(merge).toMatchObject({ dropped: [], joined: [], apart: [], split: [], plainNames: {} });
   });
 
   it('joins a term written with and without a capital, and a surname to the full name', () => {
@@ -139,7 +150,7 @@ function tract(): { merge: NonFictionCastMergeResult; id(name: string): number }
   return { merge: merge as NonFictionCastMergeResult, id };
 }
 
-describe('wordingKey and headWord', () => {
+describe('wordingKey', () => {
   it('reads two wordings as one when they differ only by case, a hyphen, an article or "X of Y" for "Y X"', () => {
     expect(wordingKey('non-conformity', cast)).toBe(wordingKey('Nonconformity', cast));
     expect(wordingKey('the Reformation', cast)).toBe(wordingKey('Reformation', cast));
@@ -153,13 +164,6 @@ describe('wordingKey and headWord', () => {
     expect(wordingKey('liberty of the individual', nonFictionCastLexicon('de'))).not.toBe(
       wordingKey('individual liberty', nonFictionCastLexicon('de')),
     );
-  });
-
-  it('finds the word a term is a kind of', () => {
-    expect(headWord('social tyranny', cast)).toBe('tyranny');
-    expect(headWord('tyranny of the majority', cast)).toBe('tyranny');
-    expect(headWord('self-regarding virtues', cast)).toBe('virtue');
-    expect(headWord('the law', cast)).toBeNull();
   });
 });
 
@@ -213,23 +217,19 @@ describe('the cast of ideas', () => {
     ]);
   });
 
-  it('keeps an idea only when the book does more than use the words once, and says why', () => {
+  it('keeps an idea a passage lists, says why, and drops a bare adjective', () => {
     const { merge, id } = tract();
     const why = (name: string) => merge.salience[id(name)];
     expect(why('Nonconformity')).toBe('recurs');
     expect(why('drift')).toBe('defined');
     expect(why('moral police')).toBe('marked');
     expect(why('tyranny of the majority')).toBe('discussed');
-    expect(why('social tyranny')).toBe('family');
+    expect(why('social tyranny')).toBe('proposed');
+    expect(why('property')).toBe('proposed');
     expect(why('experiments in living')).toBe('recurs');
-    expect(merge.dropped).toEqual([
-      { name: 'property', subkind: 'concept', passages: ['c1p1'], reason: 'not-salient' },
-      { name: 'equality', subkind: 'concept', passages: ['c1p1'], reason: 'not-salient' },
-      { name: 'social', subkind: 'concept', passages: ['c1p1'], reason: 'bare-adjective' },
-    ]);
-    const names = merge.entities.map((entity) => entity.name);
-    for (const gone of merge.dropped) expect(names).not.toContain(gone.name);
-    expect(merge.placement.c1p1.property).toBeUndefined();
+    expect(merge.dropped).toEqual([{ name: 'social', subkind: 'concept', passages: ['c1p1'], reason: 'bare-adjective' }]);
+    expect(merge.entities.map((entity) => entity.name)).not.toContain('social');
+    expect(merge.placement.c1p1.social).toBeUndefined();
     expect(
       Object.values(merge.placement)
         .flatMap((placed) => Object.values(placed))
@@ -238,9 +238,9 @@ describe('the cast of ideas', () => {
   });
 
   /** Why each of the ideas is kept, or why not, in a book of these passages where the first lists them. */
-  const reasons = (ideas: readonly string[], passages: readonly string[]) => {
+  const reasons = (ideas: readonly (string | { name: string; what?: string; definition?: string })[], passages: readonly string[]) => {
     const { merge } = essayCast(
-      { c1p1: ideas.map((name) => ({ name, subkind: 'concept' })) },
+      { c1p1: ideas.map((idea) => ({ ...(typeof idea === 'string' ? { name: idea } : idea), subkind: 'concept' })) },
       undefined,
       passages.map((passage) => [passage]),
     );
@@ -252,50 +252,81 @@ describe('the cast of ideas', () => {
   it('counts a hyphenated word like a term of several words, with or without its hyphen', () => {
     expect(reasons(['half-truths', 'commerce'], ['Of half-truths and commerce.', 'Half truths again, and commerce.'])).toEqual({
       'half-truths': 'recurs',
-      commerce: 'not-salient',
+      commerce: 'proposed',
     });
   });
 
-  it('keeps a plain word only when several passages are about it, not when they use it once', () => {
+  it('drops a plain word many passages write in passing, and keeps one the book is about or that is its own', () => {
     const about = 'Of commerce: commerce grows, and commerce falls.';
-    expect(reasons(['commerce'], [about.replace('Of', 'On'), about])).toEqual({ commerce: 'discussed' });
+    expect(reasons(['commerce'], [about, about])).toEqual({ commerce: 'discussed' });
     expect(reasons(['commerce'], ['Of commerce.', about, about])).toEqual({ commerce: 'recurs' });
-    expect(reasons(['commerce'], ['Of commerce.', about, 'No commerce.', 'More commerce.'])).toEqual({ commerce: 'not-salient' });
-    const verb = 'He will go, and she will stay.';
-    expect(reasons(['will'], ['Of the will.', verb, verb])).toEqual({ will: 'not-salient' });
+    expect(reasons(['commerce'], ['Of commerce.', 'No commerce.', 'More commerce.', 'Less commerce.'])).toEqual({ commerce: 'common-word' });
+    expect(reasons(['glebeland'], ['The glebeland was his.', 'Nothing here.', 'Nothing there.'])).toEqual({ glebeland: 'proposed' });
   });
 
   it('asks more passages of a plain word the longer the book is', () => {
     const about = 'Commerce grows, and commerce falls.';
-    const book = (times: number) => ['Of commerce.', ...Array.from({ length: 99 }, (_, index) => (index < times ? about : 'Nothing here.'))];
-    expect(reasons(['commerce'], book(4))).toEqual({ commerce: 'not-salient' });
+    const book = (times: number, word = about) => [
+      'Of commerce.',
+      ...Array.from({ length: 99 }, (_, index) => (index < times ? word : 'Nothing here.')),
+    ];
+    expect(reasons(['commerce'], book(4))).toEqual({ commerce: 'proposed' });
     expect(reasons(['commerce'], book(5))).toEqual({ commerce: 'recurs' });
+    expect(reasons(['commerce'], book(8, 'Some commerce.'))).toEqual({ commerce: 'proposed' });
+    expect(reasons(['commerce'], book(9, 'Some commerce.'))).toEqual({ commerce: 'common-word' });
   });
 
-  it('keeps an idea its own sentence leads up to or gives the meaning of, and none that only stands in one', () => {
-    const lead = 'The sole end for which mankind are warranted in using force, is';
-    expect(reasons(['prudence'], [`${lead} prudence.`])).toEqual({ prudence: 'announced' });
-    expect(reasons(['prudence'], [`${lead} the prudence of kings.`])).toEqual({ prudence: 'not-salient' });
-    expect(reasons(['prudence'], ['What he lacked was prudence.'])).toEqual({ prudence: 'not-salient' });
-    expect(reasons(['prudence'], ['By prudence is meant the habit of weighing costs.'])).toEqual({ prudence: 'announced' });
-    expect(reasons(['prudence'], ['The want of prudence means ruin.'])).toEqual({ prudence: 'not-salient' });
+  it('drops a name of one letter, whatever marks it', () => {
+    expect(reasons(['K', 'day work'], ["Fells were marked 'K' and 'K' again. Day work was owed."])).toEqual({
+      K: 'one-letter',
+      'day work': 'proposed',
+    });
   });
 
-  it('keeps an idea set against a kept one, once and without a chain', () => {
-    const kept = 'What is called living truth is rare.';
-    expect(reasons(['living truth', 'dead dogma'], [`${kept} It is held as a dead dogma, not a living truth.`])).toEqual({
-      'living truth': 'marked',
-      'dead dogma': 'contrasted',
-    });
-    expect(reasons(['living truth', 'dead dogma'], [`${kept} It is not a dead dogma but a living truth.`])['dead dogma']).toBe('contrasted');
-    expect(reasons(['living truth', 'dead dogma'], [`${kept} It is a dead dogma but a living truth.`])['dead dogma']).toBe('not-salient');
-    expect(reasons(['living truth', 'dead dogma'], ['It is held as a dead dogma, not a living truth.'])).toEqual({
-      'living truth': 'not-salient',
-      'dead dogma': 'not-salient',
-    });
+  it('marks a term in straight single quotes opened after a space, and not one after an apostrophe', () => {
+    expect(reasons(['day work'], ["He owed what they called, he says, a 'day work' each week."])).toEqual({ 'day work': 'marked' });
+    expect(reasons(['day work'], ["The tenants' day work was long."])).toEqual({ 'day work': 'proposed' });
+  });
+
+  it('drops the members of a long list, unless the book defines or uses them elsewhere', () => {
+    const months = ['Frostmonth', 'Mudmonth', 'Springmonth', 'Grassmonth', 'Joymonth', 'Ploughmonth', 'Haymonth', 'Reapmonth'];
+    const list = `He named the months ${months.join(', ')}.`;
+    expect(new Set(Object.values(reasons(months, [list])))).toEqual(new Set(['list-member']));
+    expect(new Set(Object.values(reasons(months.slice(1), [list])))).toEqual(new Set(['marked']));
+    expect(reasons(months, [`${list} In Haymonth they mowed.`])).toMatchObject({ Haymonth: 'marked', Mudmonth: 'list-member' });
+    const defined = [{ name: 'Frostmonth', definition: 'the month of the long nights' }, ...months.slice(1)];
+    expect(reasons(defined, [`${list} Frostmonth means the month of the long nights.`])).toMatchObject({ Frostmonth: 'defined' });
+  });
+
+  it('drops a thing described as one of a sort a book only lists, and keeps what is only near one', () => {
+    const text = ['He paid a grey groat, rode Bramble and kept a tally board.'];
     expect(
-      reasons(['living truth', 'dead dogma', 'idle habit'], [`${kept} It is an idle habit, not a dead dogma, not a living truth.`])['idle habit'],
-    ).toBe('not-salient');
+      reasons(
+        [
+          { name: 'grey groat', what: 'Coin of Leeds' },
+          { name: 'Bramble', what: "Name of a farmer's horse" },
+          { name: 'tally board', what: 'Board on which coins were counted' },
+        ],
+        text,
+      ),
+    ).toEqual({ 'grey groat': 'named-thing', Bramble: 'named-thing', 'tally board': 'proposed' });
+  });
+
+  it('drops what nothing speaks for from a passage that lists far more ideas than asked for', () => {
+    const ideas = Array.from({ length: PASSAGE_IDEAS + 1 }, (_, index) => `craft ${'abcdefghijklmnopqrst'[index]}rule`);
+    const text = (count: number) =>
+      ideas
+        .slice(0, count)
+        .map((idea) => `Of ${idea} he wrote.`)
+        .join(' ');
+    expect(new Set(Object.values(reasons(ideas.slice(1), [text(ideas.length)])))).toEqual(new Set(['proposed']));
+    const over = reasons(ideas, [`${text(ideas.length)} The "${ideas[0]}" was old.`]);
+    expect(over[ideas[0]]).toBe('marked');
+    expect(ideas.filter((idea) => over[idea] === 'over-quota')).toEqual([ideas.at(-1)]);
+  });
+
+  it('keeps an entry whose definition was refused', () => {
+    expect(reasons([{ name: 'day work', definition: 'a duty of labour' }], ['Day work was owed.'])).toEqual({ 'day work': 'proposed' });
   });
 
   it('keeps an idea of one word apart from a phrase that has it, though a passage gave the word as its other name', () => {
@@ -339,10 +370,12 @@ describe('the cast of ideas', () => {
     );
     const merged = mergeNonFictionNames(text.passages, names, undefined, 'de');
     expect(merged.entities.map((entity) => [entity.name, merged.salience[entity.id]])).toEqual([
+      ['property', 'proposed'],
       ['moral police', 'marked'],
+      ['social tyranny', 'proposed'],
       ['tyranny of the majority', 'discussed'],
     ]);
-    expect(merged.dropped.map((item) => item.name)).toEqual(['property', 'social tyranny']);
+    expect(merged.dropped).toEqual([]);
   });
 });
 
@@ -350,7 +383,7 @@ describe('nonFictionMergeAiStep', () => {
   it('is the merge step of the story pipeline in id, slot and what it reads, and runs the non-fiction merge', async () => {
     const step = nonFictionMergeAiStep();
     const { text, names, merge } = essayCast();
-    expect(step).toMatchObject({ id: 'merge', version: 3, slot: null, dependsOn: ['text', 'names'] });
+    expect(step).toMatchObject({ id: 'merge', version: 4, slot: null, dependsOn: ['text', 'names'] });
     const ctx = fakeStepContext({ text: { book: text }, names: Object.fromEntries(names) });
     expect(step.units(ctx)).toEqual([{ id: 'book' }]);
     expect(step.fingerprint(ctx, { id: 'book' })).toBe(step.fingerprint(ctx, { id: 'book' }));

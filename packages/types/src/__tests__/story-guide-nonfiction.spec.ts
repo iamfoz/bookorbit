@@ -36,13 +36,23 @@ describe("the non-fiction vocabulary", () => {
     expect(STORY_GUIDE_SUBKIND_KINDS).toMatchObject({ work: "object", law: "object", place: "place", event: "event", experiment: "event" });
   });
 
-  it("emits only tie types of the registry, and none that says family, love, friendship, enmity or owning", () => {
+  it("emits only tie types of the registry, and none that says love, friendship, enmity or owning", () => {
     for (const type of STORY_GUIDE_NONFICTION_TIE_TYPES) {
       const info = storyGuideTieType(type);
       expect(info).toBeDefined();
-      expect(["work-and-study", "belongs-to", "lives-at"]).toContain(info!.group);
+      expect(["family", "work-and-study", "belongs-to", "lives-at"]).toContain(info!.group);
     }
-    expect([...STORY_GUIDE_NONFICTION_TIE_TYPES]).toEqual(["member_of", "works_for", "studies_at", "teaches", "lives_at"]);
+    expect([...STORY_GUIDE_NONFICTION_TIE_TYPES]).toEqual([
+      "member_of",
+      "works_for",
+      "studies_at",
+      "teaches",
+      "lives_at",
+      "parent_of",
+      "spouse_of",
+      "sibling_of",
+      "betrothed_to",
+    ]);
   });
 
   it("keeps link types apart from tie types, so a link can never be shown as a tie", () => {

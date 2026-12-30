@@ -163,6 +163,26 @@ describe('assembleNonFictionGuide', () => {
     expect(assembleStoryGuide({ ...input, sections, text }).payload.sections[0].title).toBe('FOOTNOTES:');
   });
 
+  it('ends a chapter at its own last words where its section goes on with matter left out', () => {
+    const [chapter] = input.text.chapters;
+    const text = {
+      ...input.text,
+      backMatter: [{ s: chapter.s, start: chapter.end, end: chapter.end + 100, role: 'notes' as const, heading: 'Notes' }],
+    };
+    const { payload: built } = assembleNonFictionGuide({ ...input, text });
+    const [summary, next] = built.summaries!;
+    const raw = input.raw.get(chapter.s)!;
+    expect(summary.claim).toBe('Habits run as loops.');
+    expect(summary.through).toMatchObject({ s: chapter.s, q: expect.any(String) });
+    const { o, q } = summary.through as { o: number; q: string };
+    expect(raw.slice(o)).toMatch(/\S/u);
+    expect(raw.slice(o + q.length).trim()).toBe('');
+    expect(next.through).toEqual({ s: input.text.chapters[1].s, end: true });
+    const ends = (part: StoryGuidePayloadV1) => (JSON.stringify(part).match(new RegExp(`"s":${chapter.s},"end":true`, 'gu')) ?? []).length;
+    expect(ends(payload)).toBeGreaterThan(0);
+    expect(ends(built)).toBe(0);
+  });
+
   it('files every entry under one of the six kinds and ships the subkind that maps to it', () => {
     expect(payload.entities.map((item) => [item.key, item.kind, item.subkind])).toEqual([
       ['habit-loop', 'idea', 'term'],
@@ -237,7 +257,7 @@ describe('assembleNonFictionGuide', () => {
     expect(built.payload.entities.find((item) => item.key === 'willpower')!.defined).toHaveLength(1);
   });
 
-  it('keeps only the five literal tie types among the ties, and the rest as links', () => {
+  it('keeps only the literal tie types among the ties, and the rest as links', () => {
     expect(payload.ties.map((tie) => tie.key)).toEqual([
       'clara-dunmore|studies_at|harrow-college',
       'peter-vance|teaches|clara-dunmore',
@@ -403,19 +423,20 @@ describe('assembleNonFictionGuide', () => {
       expect([at('On Habit'), at('Another Book')]).toEqual(['habit', 'HABIT']);
     });
 
-    it('is not first named by another word of its letters: one without the capital it has inside a sentence, or a function word', () => {
+    it('stays where the names step found it when only a capital marks it, or it is a function word or very short', () => {
       const listed = essayCast(
         {
-          c2p1: ['State', 'Will'].map((name) => ({ name, subkind: 'concept' })),
+          c2p1: ['State', 'Will', 'law'].map((name) => ({ name, subkind: 'concept' })),
         },
         undefined,
         [
-          ['The state of the roads will improve.', 'So the State will act.'],
-          ['Here the State rules men. In all things the Will is lord, and the Will is blind.'],
+          ['The state of the roads will improve.', 'So the State will act.', 'Dunmore, LAW clerk, met his brother in law.'],
+          ['Here the State rules men. In all things the Will is lord, and the Will is blind. There is law in it.'],
         ],
       );
       const { payload } = assembleNonFictionGuide(essayAssembleInput(listed));
-      expect(entry(payload, 'State').names[0].at).toMatchObject({ s: 2, o: listed.raw.get(2)!.indexOf('State will act'), q: 'State' });
+      expect(entry(payload, 'State').names[0].at).toMatchObject({ s: 3, q: 'State' });
+      expect(entry(payload, 'law').names[0].at).toMatchObject({ s: 3, q: 'law' });
       expect(entry(payload, 'Will').names[0].at).toMatchObject({ s: 3, q: 'Will' });
     });
 

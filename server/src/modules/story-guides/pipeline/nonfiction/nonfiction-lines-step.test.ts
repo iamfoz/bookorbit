@@ -229,6 +229,19 @@ describe('writeNonFictionLines', () => {
     expect(result).toMatchObject({ through, dropped: [], rewritten: 0 });
   });
 
+  it('gives each entry of one name its own line, by the name it is listed under', async () => {
+    const named = [
+      { entity: 1, name: 'Tom', current: null, notes: ['new: a note'] },
+      { entity: 2, name: "Tom (Marsh's son)", current: null, notes: ['new: a note'] },
+    ];
+    const ctx = fakeStepContext({}, () => reply({ "Tom (Marsh's son)": 'A boy who rowed on the river.', Tom: 'A ship that carried wool.' }));
+    const result = await writeNonFictionLines(ctx, through, named, later);
+    expect(result.lines.map((line) => [line.entity, line.text])).toEqual([
+      [1, 'A ship that carried wool.'],
+      [2, 'A boy who rowed on the river.'],
+    ]);
+  });
+
   it('keeps a good line under its entity, a term included', async () => {
     const ctx = fakeStepContext({}, () =>
       reply({

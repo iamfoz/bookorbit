@@ -2,23 +2,24 @@ import { STORY_GUIDE_SUBKIND_KINDS, type StoryGuideSubkind } from '@bookorbit/ty
 
 import type { AiStep } from '../../../ai-jobs/ai-feature';
 import { hashOf } from '../../../ai-jobs/ai-fingerprint';
-import { entityKind, mergeNames } from '../merge-step';
-import { WORD_CHAR, escapeRegExp, mostCommon, nameKey, namePattern } from '../name-text';
+import { entityKind } from '../merge-step';
+import { WORD_CHAR, escapeRegExp, mostCommon, nameKey, namePattern, ownWords } from '../name-text';
 import { namesResults, passageOrder, textResult } from '../step-context';
-import { storyLexicon, type StoryLexicon } from '../story-lexicon';
+import { ENGLISH_STORY_LEXICON, storyLexicon, type StoryLexicon } from '../story-lexicon';
 import type { StoryGuideSubject } from '../story-guide-subject';
-import type { PassageSpan, StoryMergedEntity, StoryMergeResult, StoryNameEntry, StoryNamesResult } from '../story-guide.types';
+import type { PassageSpan, StoryMergedEntity, StoryNameEntry, StoryNamesResult } from '../story-guide.types';
 import type { StoryPassage } from '../text-step';
 import { nonFictionCastLexicon, type NonFictionCastLexicon } from './nonfiction-cast-lexicon';
 import { nonFictionLexicon } from './nonfiction-lexicon';
-import { PREDICATE_ENDS, beforeNoun, capitalisedInside, subjectOfClause, termMarks, type Occurrence } from './nonfiction-names-step';
-import type { NonFictionMergeResult, NonFictionNameEntry } from './nonfiction.types';
+import { distinctNames, mergeNamesakes, oneNameTwoSpellings, united, withoutOthersNames } from './nonfiction-namesakes';
+import { beforeNoun, capitalisedInside, sentenceStart, termMarks, type Occurrence } from './nonfiction-names-step';
+import type { NonFictionApartPair, NonFictionMergeResult, NonFictionNameEntry, NonFictionSplit } from './nonfiction.types';
 
 type Described = StoryNameEntry & Partial<Pick<NonFictionNameEntry, 'subkind' | 'definition'>>;
 
-/** Why an idea entry is in the cast. */
-export type NonFictionSalience = 'recurs' | 'defined' | 'marked' | 'discussed' | 'family' | 'announced' | 'contrasted';
-export type NonFictionCastDropReason = 'not-salient' | 'bare-adjective';
+/** Why an idea entry is in the cast; `proposed` when nothing speaks for it but the passage's own list. */
+export type NonFictionSalience = 'defined' | 'marked' | 'recurs' | 'discussed' | 'proposed';
+export type NonFictionCastDropReason = 'one-letter' | 'bare-adjective' | 'list-member' | 'named-thing' | 'common-word' | 'over-quota';
 
 /** `merge` for non-fiction, with what the cast checks joined and left out. */
 export interface NonFictionCastMergeResult extends NonFictionMergeResult {
@@ -26,22 +27,46 @@ export interface NonFictionCastMergeResult extends NonFictionMergeResult {
   salience: Record<number, NonFictionSalience>;
   /** Terms and concepts left out of the cast. */
   dropped: { name: string; subkind: StoryGuideSubkind; passages: string[]; reason: NonFictionCastDropReason }[];
-  /** Entries joined to another whose name is the same wording. */
+  /** Entries joined to another whose name is the same wording or the same name in another spelling. */
   joined: { name: string; into: string }[];
+  /** People of one first name kept apart, by entity id. */
+  apart: NonFictionApartPair[];
+  /** People called by a first name others have who stay entries of their own, with those others. */
+  split: NonFictionSplit[];
+  /** The name the book writes for an entity whose `name` was made longer to tell it from another. */
+  plainNames: Record<number, string>;
 }
 
 /** An entry is discussed, not just mentioned, when one passage names it this often. */
 export const SALIENT_MENTIONS = 2;
-/** A term of several words, or of one with a hyphen, recurs when this many passages write it; a plain word when this many are about it (`SALIENT_MENTIONS`). */
+/** A term recurs when this many passages list it, or write it when it is of several words or has a hyphen. */
 export const SALIENT_PASSAGES = 2;
-/** A plain word needs this share of the passages where that is more: in a long book any common noun is named often in a few. */
+/** A plain word one passage lists once is a common one when this share of the passages write it, and at least so many. */
+export const COMMON_SHARE = 0.1;
+export const COMMON_PASSAGES = 4;
+/** It is an idea of the book all the same when this share of the passages, and at least two, write it more than once. */
 export const PLAIN_WORD_SHARE = 0.05;
 /** A one-word name is an adjective when at least this share of its uses stand before a noun. */
 export const ADJECTIVE_SHARE = 0.8;
-/** A head word shorter than this makes no family. */
-const HEAD_MIN_LETTERS = 4;
+/** A sentence with this many of its passage's ideas only lists them: it is all the ideas a passage is asked for. */
+export const LIST_MEMBERS = 8;
+/** A passage is asked for about eight ideas. Past this many, the least used with nothing to speak for them go. */
+export const PASSAGE_IDEAS = 12;
 
 const IDEA_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['concept', 'term']);
+const PLACED_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['place', 'organisation']);
+const DROPPED: ReadonlySet<string> = new Set<NonFictionCastDropReason>([
+  'one-letter',
+  'bare-adjective',
+  'list-member',
+  'named-thing',
+  'common-word',
+  'over-quota',
+]);
+
+function isDrop(verdict: NonFictionSalience | NonFictionCastDropReason | undefined): verdict is NonFictionCastDropReason {
+  return verdict !== undefined && DROPPED.has(verdict);
+}
 
 function nameWords(name: string): string[] {
   return nameKey(name)
@@ -60,15 +85,6 @@ export function wordingKey(name: string, cast: NonFictionCastLexicon): string {
   const [at] = turns;
   const ordered = turns.length === 1 && at > 0 && at < words.length - 1 ? [...words.slice(at + 1), ...words.slice(0, at)] : words;
   return ordered.map((word) => word.replace(/-/g, '')).join(' ');
-}
-
-/** The word a term is a kind of: the last before its first preposition ("tyranny" in "social tyranny" and "tyranny of the majority"). */
-export function headWord(name: string, cast: NonFictionCastLexicon): string | null {
-  const words = nameWords(name).filter((word) => !cast.articles.has(word));
-  const stop = words.findIndex((word, index) => index > 0 && cast.prepositions.has(word));
-  const head = (stop > 0 ? words.slice(0, stop) : words).at(-1);
-  if (!head || head.length < HEAD_MIN_LETTERS || cast.functionWords.has(head)) return null;
-  return head.length > HEAD_MIN_LETTERS && head.endsWith('s') && !head.endsWith('ss') ? head.slice(0, -1) : head;
 }
 
 /**
@@ -91,31 +107,6 @@ function plainWord(name: string): boolean {
 /** The first run of letters of a name, in lower case: a cheap test before a pattern is run on a passage. */
 function firstLetters(name: string): string {
   return name.toLowerCase().match(/\p{L}+/u)?.[0] ?? '';
-}
-
-function byReadingOrder<T>(order: ReadonlyMap<string, number>, passage: (item: T) => string, offset: (item: T) => number = () => 0) {
-  return (a: T, b: T) => order.get(passage(a))! - order.get(passage(b))! || offset(a) - offset(b);
-}
-
-/** One entity from two: every name, kind and description of both, in reading order, under the earlier one's name. */
-function united(a: StoryMergedEntity, b: StoryMergedEntity, order: ReadonlyMap<string, number>): StoryMergedEntity {
-  const [into, other] = order.get(a.first)! <= order.get(b.first)! ? [a, b] : [b, a];
-  const keys = new Set(into.names.map((name) => name.key));
-  const narrated = (into.narrated ?? 0) + (other.narrated ?? 0);
-  return {
-    ...into,
-    names: [...into.names, ...other.names.filter((name) => !keys.has(name.key))].sort(
-      byReadingOrder(
-        order,
-        (name) => name.at.passage,
-        (name) => name.at.offset,
-      ),
-    ),
-    kinds: [...into.kinds, ...other.kinds].sort(byReadingOrder(order, (item) => item.passage)),
-    what: [...into.what, ...other.what].sort(byReadingOrder(order, (item) => item.passage)),
-    passages: [...new Set([...into.passages, ...other.passages])].sort(byReadingOrder(order, (passage) => passage)),
-    ...(narrated > 0 ? { narrated } : {}),
-  };
 }
 
 /**
@@ -151,66 +142,51 @@ function apartFromPhrases(
 }
 
 /**
- * The story merge with a work kept apart from anything else of its name: a book called as an idea
- * or an event is called ("Government", "French Revolution") is another entry than that idea or
- * event. Entities come back in the order they first appear.
+ * Whether an entry is called as someone or something else is and must not join it: a work named
+ * after an idea or event ("Government", "French Revolution") or a ship named after a person, and a
+ * place or body whose name a passage lists beside a person who goes by it ("Hartley" and "Sir
+ * Edwin Hartley").
  */
-function mergeApart(
-  passages: readonly StoryPassage[],
-  names: ReadonlyMap<string, StoryNamesResult>,
-  lexicon: StoryLexicon | undefined,
-): StoryMergeResult {
-  const isWork = (entry: Described) => entry.subkind === 'work';
-  const works = new Set<string>();
+function calledAsAnother(names: ReadonlyMap<string, StoryNamesResult>): (entry: Described) => boolean {
   const others = new Set<string>();
-  for (const result of names.values()) for (const entry of result.entries as Described[]) (isWork(entry) ? works : others).add(nameKey(entry.name));
-  const clash = (entry: Described) => isWork(entry) && others.has(nameKey(entry.name));
-  if (![...works].some((key) => others.has(key))) return mergeNames(passages, names, lexicon);
-
-  const part = (keep: (entry: Described) => boolean) =>
-    new Map([...names].map(([id, result]) => [id, { ...result, entries: (result.entries as Described[]).filter(keep) }]));
-  const main = mergeNames(
-    passages,
-    part((entry) => !clash(entry)),
-    lexicon,
-  );
-  const apart = mergeNames(passages, part(clash), lexicon);
-  const order = passageOrder({ passages: [...passages] });
-  const listed = (entity: StoryMergedEntity) =>
-    (names.get(entity.first)?.entries ?? []).findIndex((entry) => entity.names.some((name) => name.key === nameKey(entry.name)));
-  const all = [
-    ...main.entities.map((entity) => ({ entity, from: main, work: false })),
-    ...apart.entities.map((entity) => ({ entity, from: apart, work: true })),
-  ].sort((a, b) => order.get(a.entity.first)! - order.get(b.entity.first)! || listed(a.entity) - listed(b.entity));
-  const idOf = new Map(all.map((item, index) => [item.entity, index]));
-  const placement: StoryMergeResult['placement'] = {};
-  for (const source of [main, apart]) {
-    for (const [passage, placed] of Object.entries(source.placement)) {
-      const target = (placement[passage] ??= {});
-      for (const [key, id] of Object.entries(placed)) target[key] ??= idOf.get(source.entities[id])!;
-    }
+  const people = new Set<string>();
+  const beside = new Set<string>();
+  const lists = [...names.values()].map((result) => result.entries as Described[]);
+  const called = new Map<string, Set<string>>();
+  for (const entry of lists.flat()) {
+    if (entry.subkind !== 'work') others.add(nameKey(entry.name));
+    if (entry.subkind !== 'person') continue;
+    const key = nameKey(entry.name);
+    for (const name of [entry.name, ...entry.aliases]) people.add(nameKey(name));
+    called.set(key, new Set([...(called.get(key) ?? []), ...entry.aliases.map(nameKey)]));
   }
-  return { entities: all.map(({ entity }, id) => ({ ...entity, id })), placement };
+  for (const list of lists) {
+    const aliases = new Set(list.flatMap((entry) => [...(entry.subkind === 'person' ? (called.get(nameKey(entry.name)) ?? []) : [])]));
+    for (const entry of list) if (PLACED_SUBKINDS.has(entry.subkind!) && aliases.has(nameKey(entry.name))) beside.add(nameKey(entry.name));
+  }
+  return (entry) =>
+    entry.subkind === 'work'
+      ? others.has(nameKey(entry.name)) || [entry.name, ...entry.aliases].some((name) => people.has(nameKey(name)))
+      : PLACED_SUBKINDS.has(entry.subkind!) && beside.has(nameKey(entry.name));
 }
 
 /**
  * The cast of a non-fiction book from its passages' entries. The story merge joins entries that
- * share a name, with a work kept apart from an idea or event of its name. Entries whose names are
- * one wording but for case, a hyphen, an article or "X of Y" for "Y X" are joined too when they are
- * of one kind, people excepted. Each entity gets the subkind most of its entries gave, among the
- * subkinds filed under its kind where there is one, and the places the book defines it, in reading
- * order.
+ * share a name, with a work kept apart from anything else of its name and with people who share a
+ * first name kept apart unless the passages show them to be one (see `mergeNamesakes`). Entries
+ * whose names are one wording but for case, a hyphen, an article or "X of Y" for "Y X" are joined
+ * too when they are of one kind, people excepted, and so are names of several words that differ by a
+ * letter (see `oneNameTwoSpellings`). Each entity gets the subkind most of its entries
+ * gave, among the subkinds filed under its kind where there is one, and the places the book defines
+ * it, in reading order.
  *
- * A term or concept then stays only when the book does more than use the words once: several
- * passages list it or write its several words, a passage defines it, the text marks it (quotation
- * marks, words that announce a term, capitals inside a sentence), one passage names it
- * `SALIENT_MENTIONS` times, or it is a kind of a term kept for one of those reasons ("social
- * tyranny" beside "tyranny of the majority"). Of what is left, a plain word stays when several
- * passages name it that often, a term when its own sentence says what it means or leads up to it
- * ("the sole end of ... is X"), and last a term set against a kept one ("X, not Y"). None of these
- * three makes a family. A one-word name the book uses before a noun is an adjective and goes unless
- * defined. What is left out is listed in `dropped`. People, bodies, places, works and events are all
- * kept.
+ * A term or concept a passage lists stays, unless the book does not define it and its shape or use
+ * shows that it names no idea: a single letter, an adjective, one of a sentence's long list, a
+ * thing of a sort whose members are only listed (a coin, a month, a horse), or a plain word that
+ * one passage lists and names once and many write in passing. In a passage that lists far more ideas
+ * than it was asked for, those with nothing to speak for them go until it is near that number, the
+ * least used first. What is left out is listed in `dropped`.
+ * People, bodies, places, works and events are all kept.
  */
 export function mergeNonFictionNames(
   passages: readonly StoryPassage[],
@@ -220,7 +196,8 @@ export function mergeNonFictionNames(
 ): NonFictionCastMergeResult {
   const words = nonFictionLexicon(language);
   const cast = nonFictionCastLexicon(language);
-  const merged = mergeApart(passages, apartFromPhrases(passages, names, cast), lexicon);
+  const entries = withoutOthersNames(passages, apartFromPhrases(passages, names, cast), lexicon ?? ENGLISH_STORY_LEXICON, cast);
+  const merged = mergeNamesakes(passages, entries, calledAsAnother(entries), lexicon, cast);
   const order = passageOrder({ passages: [...passages] });
   const count = merged.entities.length;
 
@@ -239,27 +216,43 @@ export function mergeNonFictionNames(
   const subkindOf = (entity: StoryMergedEntity, list: readonly StoryGuideSubkind[]) =>
     mostCommon(list.filter((item) => STORY_GUIDE_SUBKIND_KINDS[item] === entityKind(entity))) ?? mostCommon(list);
 
-  // Entries whose names are one wording, the earlier taking the later in.
+  // Entries whose names are one wording or one name in two spellings, the earlier taking the later in.
   const entities = [...merged.entities];
   const into = entities.map((entity) => entity.id);
   const joined: NonFictionCastMergeResult['joined'] = [];
-  const byWording = new Map<string, number>();
-  for (const entity of merged.entities) {
-    const subkind = subkindOf(entity, given[entity.id]);
-    const wording = wordingKey(entity.name, cast);
-    if (!wording || subkind === 'person' || entityKind(entity) === 'character') continue;
-    const key = `${subkind === 'work' ? 'work' : entityKind(entity)} ${wording}`;
-    const home = byWording.get(key);
-    if (home === undefined) {
-      byWording.set(key, entity.id);
-      continue;
-    }
+  const joinTo = (home: number, entity: StoryMergedEntity) => {
     joined.push({ name: entity.name, into: entities[home].name });
     entities[home] = { ...united(entities[home], entity, order), id: home, name: entities[home].name, first: entities[home].first };
     into[entity.id] = home;
     given[home].push(...given[entity.id]);
     defined[home].push(...defined[entity.id]);
     mentions[home] = Math.max(mentions[home], mentions[entity.id]);
+  };
+  const byWording = new Map<string, number>();
+  const spelt: { id: number; kind: string; words: string[] }[] = [];
+  for (const entity of merged.entities) {
+    const subkind = subkindOf(entity, given[entity.id]);
+    const kind = entityKind(entity);
+    if (subkind !== 'person' && kind !== 'character') {
+      const wording = wordingKey(entity.name, cast);
+      const key = `${subkind === 'work' ? 'work' : kind} ${wording}`;
+      const home = wording ? byWording.get(key) : undefined;
+      if (home !== undefined) {
+        joinTo(home, entity);
+        continue;
+      }
+      if (wording) byWording.set(key, entity.id);
+    }
+    if (kind === 'idea') continue;
+    const own = ownWords(entity.name, lexicon);
+    const home = spelt.find(
+      (other) =>
+        other.kind === kind &&
+        oneNameTwoSpellings(other.words, own, kind === 'character') &&
+        !entities[other.id].passages.some((passage) => entity.passages.includes(passage)),
+    );
+    if (home) joinTo(home.id, entity);
+    else spelt.push({ id: entity.id, kind, words: own });
   }
   const heads = entities.filter((entity) => into[entity.id] === entity.id);
 
@@ -271,21 +264,8 @@ export function mergeNonFictionNames(
     if (!lower.includes(firstLetters(name))) return [];
     return [...text.matchAll(namePattern(name, null, 'giu'))].map((match): Occurrence => [match.index, match.index + match[0].length]);
   };
-  const salienceOf = (entity: StoryMergedEntity): NonFictionSalience | NonFictionCastDropReason => {
-    const uses = entity.passages.flatMap((passage) => entity.names.flatMap((name) => found(name.text, passage).map((at) => ({ passage, at }))));
-    const isDefined = defined[entity.id].length > 0;
-    if (!isDefined && nameWords(entity.name).length === 1 && cast.adjectiveEnding?.test(nameKey(entity.name))) {
-      const own = passages.flatMap(({ id }) => found(entity.name, id).map((at) => beforeNoun(texts.get(id)!.text, at, cast)));
-      if (own.length > 0 && own.filter(Boolean).length >= own.length * ADJECTIVE_SHARE) return 'bare-adjective';
-    }
-    if (entity.passages.length >= SALIENT_PASSAGES) return 'recurs';
-    if (isDefined) return 'defined';
-    if (uses.some(({ passage, at }) => texts.get(passage)!.marks(at) || capitalisedInside(texts.get(passage)!.text, at, cast))) return 'marked';
-    if (mentions[entity.id] >= SALIENT_MENTIONS) return 'discussed';
-    return writtenIn(entity, (name) => !plainWord(name), 1) >= SALIENT_PASSAGES ? 'recurs' : 'not-salient';
-  };
-  /** How many passages write one of an entity's names, of those asked for, at least so often. */
-  const writtenIn = (entity: StoryMergedEntity, ask: (name: string) => boolean, times: number): number => {
+  /** How many passages write one of an entity's names at least so often. */
+  const writtenIn = (entity: StoryMergedEntity, ask: (name: string) => boolean, times = 1): number => {
     const patterns = entity.names.flatMap((name) => {
       const pattern = ask(name.text) ? recurringPattern(name.text, cast, words.nameEndings) : null;
       return pattern ? [{ start: firstLetters(name.text), pattern }] : [];
@@ -294,64 +274,73 @@ export function mergeNonFictionNames(
       patterns.some(({ start, pattern }) => texts.get(id)!.lower.includes(start) && [...texts.get(id)!.text.matchAll(pattern)].length >= times),
     ).length;
   };
-  /** Whether one of an entity's own sentences says what it means, or leads up to it and ends its clause with it. */
-  const announced = (entity: StoryMergedEntity): boolean =>
-    entity.passages.some((passage) =>
-      entity.names.some((name) =>
-        found(name.text, passage).some(([start, end]) => {
-          const { text } = texts.get(passage)!;
-          const link = cast.defining?.link.exec(text.slice(end, end + 200))?.[0] ?? '';
-          if (cast.defining?.meaning.test(link) && subjectOfClause(text, start, link, cast.defining, cast)) return true;
-          return PREDICATE_ENDS.test(text.slice(end, end + 4)) && !!cast.announced?.test(text.slice(Math.max(0, start - 400), start));
-        }),
-      ),
-    );
-  /** Whether a passage of an entity sets it against one of the given entities. */
-  const contrasted = (entity: StoryMergedEntity, others: readonly StoryMergedEntity[]): boolean => {
-    const cues = cast.antithesis;
-    if (!cues) return false;
-    const opposed = (text: string, [from, x]: Occurrence, [y]: Occurrence) =>
-      x <= y && (cues.not.test(text.slice(x, y)) || (cues.but.test(text.slice(x, y)) && cues.denied.test(text.slice(Math.max(0, from - 20), from))));
-    const places = (item: StoryMergedEntity, passage: string) => item.names.flatMap((name) => found(name.text, passage));
-    return entity.passages.some((passage) => {
-      const { text } = texts.get(passage)!;
-      const own = places(entity, passage);
-      return others.some((other) =>
-        places(other, passage).some((there) => own.some((here) => opposed(text, here, there) || opposed(text, there, here))),
-      );
-    });
-  };
-
   const subkindById = new Map(heads.map((entity) => [entity.id, subkindOf(entity, given[entity.id])]));
-  const verdicts = new Map<number, NonFictionSalience | NonFictionCastDropReason>();
-  for (const entity of heads) if (IDEA_SUBKINDS.has(subkindById.get(entity.id)!)) verdicts.set(entity.id, salienceOf(entity));
-  const kept = (verdict: string | undefined) => verdict !== 'not-salient' && verdict !== 'bare-adjective';
-  if (cast.supported) {
-    const families = new Set(
-      heads.flatMap((entity) => (verdicts.has(entity.id) && kept(verdicts.get(entity.id)) ? (headWord(entity.name, cast) ?? []) : [])),
-    );
-    for (const entity of heads) {
-      const head = verdicts.get(entity.id) === 'not-salient' ? headWord(entity.name, cast) : null;
-      if (head && families.has(head) && nameWords(entity.name).length > 1) verdicts.set(entity.id, 'family');
+  const ideas = heads.filter((entity) => IDEA_SUBKINDS.has(subkindById.get(entity.id)!));
+  const usesOf = (entity: StoryMergedEntity) =>
+    entity.passages.flatMap((passage) => entity.names.flatMap((name) => found(name.text, passage).map((at) => ({ passage, at }))));
+  const uses = new Map(ideas.map((entity) => [entity.id, usesOf(entity)]));
+  /** Where the sentences of a passage start that hold so many of its ideas that they only list them. */
+  const sentenceAt = (passage: string, at: number) => `${passage}:${sentenceStart(texts.get(passage)!.text, at)}`;
+  const inSentence = new Map<string, Set<number>>();
+  for (const entity of ideas) {
+    for (const { passage, at } of uses.get(entity.id)!) {
+      const key = sentenceAt(passage, at[0]);
+      inSentence.set(key, (inSentence.get(key) ?? new Set()).add(entity.id));
     }
   }
-  const left = () => heads.filter((entity) => verdicts.get(entity.id) === 'not-salient');
-  const enough = Math.max(SALIENT_PASSAGES, Math.ceil(passages.length * PLAIN_WORD_SHARE));
-  for (const entity of left()) {
-    if (writtenIn(entity, (name) => plainWord(name) && !cast.functionWords.has(nameKey(name)), SALIENT_MENTIONS) >= enough)
-      verdicts.set(entity.id, 'recurs');
-    else if (announced(entity)) verdicts.set(entity.id, 'announced');
+  const onlyListed = (entity: StoryMergedEntity) => {
+    const own = uses.get(entity.id)!;
+    return own.length > 0 && own.every(({ passage, at }) => inSentence.get(sentenceAt(passage, at[0]))!.size >= LIST_MEMBERS);
+  };
+  const verdictOf = (entity: StoryMergedEntity): NonFictionSalience | NonFictionCastDropReason => {
+    if (defined[entity.id].length > 0) return 'defined';
+    if (nameKey(entity.name).replace(/[^\p{L}\p{N}]/gu, '').length <= 1) return 'one-letter';
+    const oneWord = nameWords(entity.name).length === 1;
+    if (oneWord && cast.adjectiveEnding?.test(nameKey(entity.name))) {
+      const own = passages.flatMap(({ id }) => found(entity.name, id).map((at) => beforeNoun(texts.get(id)!.text, at, cast)));
+      if (own.length > 0 && own.filter(Boolean).length >= own.length * ADJECTIVE_SHARE) return 'bare-adjective';
+    }
+    if (onlyListed(entity)) return 'list-member';
+    if (cast.listedThing && entity.what.length > 0 && entity.what.every((item) => cast.listedThing!.test(item.text))) return 'named-thing';
+    if (entity.passages.length >= SALIENT_PASSAGES) return 'recurs';
+    if (uses.get(entity.id)!.some(({ passage, at }) => texts.get(passage)!.marks(at) || capitalisedInside(texts.get(passage)!.text, at, cast)))
+      return 'marked';
+    if (mentions[entity.id] >= SALIENT_MENTIONS) return 'discussed';
+    if (writtenIn(entity, (name) => !plainWord(name)) >= SALIENT_PASSAGES) return 'recurs';
+    if (!oneWord || !plainWord(entity.name)) return 'proposed';
+    const atLeast = (least: number, share: number) => Math.max(least, Math.ceil(passages.length * share));
+    if (writtenIn(entity, plainWord, SALIENT_MENTIONS) >= atLeast(SALIENT_PASSAGES, PLAIN_WORD_SHARE)) return 'recurs';
+    return writtenIn(entity, plainWord) >= atLeast(COMMON_PASSAGES, COMMON_SHARE) ? 'common-word' : 'proposed';
+  };
+  const verdicts = new Map(ideas.map((entity) => [entity.id, verdictOf(entity)]));
+  for (const { id } of passages) {
+    const here = ideas.filter((entity) => entity.passages.includes(id) && !isDrop(verdicts.get(entity.id)));
+    if (here.length <= PASSAGE_IDEAS) continue;
+    const least = here
+      .filter((entity) => verdicts.get(entity.id) === 'proposed')
+      .reverse()
+      .sort((a, b) => uses.get(a.id)!.length - uses.get(b.id)!.length);
+    for (const entity of least.slice(0, here.length - PASSAGE_IDEAS)) verdicts.set(entity.id, 'over-quota');
   }
-  const ideas = heads.filter((entity) => verdicts.has(entity.id) && kept(verdicts.get(entity.id)));
-  for (const entity of left()) if (contrasted(entity, ideas)) verdicts.set(entity.id, 'contrasted');
 
   const dropped: NonFictionCastMergeResult['dropped'] = [];
   const renumbered = new Map<number, number>();
-  const result: NonFictionCastMergeResult = { entities: [], placement: {}, subkinds: {}, definitions: {}, salience: {}, dropped, joined };
+  const result: NonFictionCastMergeResult = {
+    entities: [],
+    placement: {},
+    subkinds: {},
+    definitions: {},
+    salience: {},
+    dropped,
+    joined,
+    apart: [],
+    split: merged.split,
+    plainNames: {},
+  };
   for (const entity of heads) {
     const verdict = verdicts.get(entity.id);
     const subkind = subkindById.get(entity.id);
-    if (verdict === 'not-salient' || verdict === 'bare-adjective') {
+    if (isDrop(verdict)) {
       dropped.push({ name: entity.name, subkind: subkind!, passages: entity.passages, reason: verdict });
       continue;
     }
@@ -374,6 +363,15 @@ export function mergeNonFictionNames(
       if (now !== undefined) target[key] = now;
     }
   }
+  for (const pair of merged.apart) {
+    const [a, b] = [renumbered.get(into[pair.a]), renumbered.get(into[pair.b])];
+    if (a !== undefined && b !== undefined && a !== b) result.apart.push({ ...pair, a, b });
+  }
+  const isPerson = (entity: StoryMergedEntity) => entityKind(entity) === 'character';
+  for (const [id, name] of Object.entries(distinctNames(result.entities, isPerson, lexicon, cast))) {
+    result.plainNames[Number(id)] = result.entities[Number(id)].name;
+    result.entities[Number(id)] = { ...result.entities[Number(id)], name };
+  }
   return result;
 }
 
@@ -381,7 +379,7 @@ export function mergeNonFictionNames(
 export function nonFictionMergeAiStep(): AiStep<StoryGuideSubject> {
   return {
     id: 'merge',
-    version: 3,
+    version: 4,
     slot: null,
     dependsOn: ['text', 'names'],
     units: () => [{ id: 'book' }],

@@ -35,7 +35,17 @@ export const STORY_GUIDE_SUBKIND_KINDS: Record<StoryGuideSubkind, StoryGuideEnti
 };
 
 /** The tie types a non-fiction build may emit, each only where it is literally true. */
-export const STORY_GUIDE_NONFICTION_TIE_TYPES = ["member_of", "works_for", "studies_at", "teaches", "lives_at"] as const;
+export const STORY_GUIDE_NONFICTION_TIE_TYPES = [
+  "member_of",
+  "works_for",
+  "studies_at",
+  "teaches",
+  "lives_at",
+  "parent_of",
+  "spouse_of",
+  "sibling_of",
+  "betrothed_to",
+] as const;
 export type StoryGuideNonFictionTieType = (typeof STORY_GUIDE_NONFICTION_TIE_TYPES)[number];
 
 export interface StoryGuideLinkTypeInfo {

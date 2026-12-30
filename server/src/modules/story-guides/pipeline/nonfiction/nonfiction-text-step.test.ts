@@ -258,6 +258,7 @@ describe('nonFictionTextStep', () => {
       glossary: [],
       noteRanges: {},
       frontMatter: [],
+      backMatter: [],
     });
   });
 
@@ -344,8 +345,15 @@ describe('nonFictionTextStep front matter', () => {
     expect(fronted({ attribution: 'With an Introduction by Ann Author' }).all).not.toContain('Mrs. Marginal');
     expect(fronted({ attribution: 'With a Preface by B. Editor' }).all).toContain('Mrs. Marginal');
     const own = fronted({ attribution: 'With an Introduction by the Author' });
-    expect(own.text.passages[0].text.startsWith('The Pressmark Publishing Co.')).toBe(true);
-    expect(own.text.frontMatter!.map((item) => item.reason)).toEqual(['before-front-matter', 'matter-line']);
+    expect(own.text.passages[0].text.startsWith('INTRODUCTION. I.\nAnn Author was born in Leeds')).toBe(true);
+    expect(own.text.frontMatter!.map((item) => item.reason)).toEqual([
+      'before-front-matter',
+      'matter-line',
+      'before-front-matter',
+      'before-front-matter',
+      'matter-line',
+      'contents',
+    ]);
   });
 
   it('gives an introduction to another hand by its own heading', () => {
@@ -362,7 +370,7 @@ describe('nonFictionTextStep front matter', () => {
     expect(all).toContain('Mrs. Marginal');
     expect(text.frontMatter).toEqual([]);
     expect(text.chapters[0].start).toBe(0);
-    expect(text.chapters[0].title).toBe('A Book of Things. By Ann Author.');
+    expect(text.chapters[0].title).toBe('CHAPTER I. FIRST THINGS.');
   });
 
   it('does not read the author\u2019s own introduction by an attribution that an earlier one has answered', () => {
@@ -386,7 +394,7 @@ describe('nonFictionTextStep front matter', () => {
     const answered = build([section(1, ['Introduction by B. Editor'], ['INTRODUCTION\n', ...prose('Editor on Ann Author.', 30)])]);
     expect(answered.frontMatter).toEqual([]);
     expect(answered.passages[0].text.startsWith('INTRODUCTION\nI set out my plan here.')).toBe(true);
-    expect(answered.chapters[0].title).toBe('INTRODUCTION');
+    expect(answered.chapters[0].title).toBe('CHAPTER I. FIRST THINGS.');
     const open = build([]);
     expect(open.frontMatter!.map((item) => item.reason)).toEqual(['introduction-by-another']);
     expect(open.passages[0].text.startsWith('CHAPTER I. FIRST THINGS.')).toBe(true);
@@ -517,7 +525,7 @@ describe('nonFictionTextStep front matter', () => {
     const unfound = build('ONE');
     expect(unfound.frontMatter!.map((item) => [item.reason, item.heading, item.words])).toEqual([['matter-line', 'Dedication', 1]]);
     expect(unfound.passages[0].text.startsWith('For my mother.\nONE\nGerms are small.')).toBe(true);
-    expect(unfound.chapters[0].title).toBe('Chapter 1: Germs');
+    expect(unfound.chapters[0].title).toBe('Chapter 2: Genes');
   });
 
   it('knows the author by a surname written before a comma', () => {
@@ -703,6 +711,235 @@ describe('nonFictionTextStep units and titles', () => {
   );
 });
 
+describe('nonFictionTextStep around a preface', () => {
+  const OWN_CLOSE = ['May 1931\n', 'EDITH MARLOW\n', 'Harrow College\n'];
+  const LIST = ['Contents\n', 'I.\n', 'THE MILL\n', 'II.\n', 'THE BRIDGE\n', 'INDEX\n'];
+  const thanks = 'My thanks are due to Messrs. Hale and Co. for leave to print two maps, and to Miss R. Thorne for the index.\n';
+
+  function prefaced(second: { heading: string; lines: string[] } | null, authors: string[] = ['Edith Marlow']) {
+    const titles = [
+      'River Lives',
+      "Author's Preface",
+      ...(second ? [second.heading] : []),
+      'Contents',
+      'List of Illustrations',
+      'CHAPTER I',
+      'The Mill',
+    ];
+    const lines = [
+      'River Lives\n',
+      'EDITH MARLOW\n',
+      'First published, 1931\n',
+      "Author's Preface\n",
+      ...prose('I went to the river for its people.', 24),
+      thanks,
+      ...OWN_CLOSE,
+      ...(second ? [`${second.heading}\n`, ...second.lines] : []),
+      ...LIST,
+      'List of Illustrations\n',
+      'THE MILL FROM THE SOUTH\n',
+      'CHAPTER I\n',
+      'The Mill\n',
+      ...prose('The mill turned all night.', 60),
+    ];
+    const book: BookText = {
+      kind: 'epub',
+      languages: ['en'],
+      sections: [
+        section(0, titles, lines),
+        section(1, ['CHAPTER II', 'The Bridge'], ['CHAPTER II\n', 'The Bridge\n', ...prose('The bridge fell in spring.', 60)]),
+      ],
+    };
+    const text = nonFictionTextStep(book, storySections(book), 'key', { authors });
+    return { book, text, all: text.passages.map((passage) => passage.text).join('\n') };
+  }
+  const about = prose('She left it unfinished.', 6);
+  const signed = { heading: 'Preface to the Third Edition', lines: [...about, 'April, 1958\n', 'B.R. HOLLIS\n', 'Harrow, London.\n'] };
+
+  it('keeps the author\u2019s preface and leaves out the title page, a later preface signed by another, the contents and the list of plates', () => {
+    const { text, all } = prefaced(signed);
+    expect(text.passages[0].text.startsWith("Author's Preface\nI went to the river")).toBe(true);
+    for (const gone of ['River Lives', 'First published', 'HOLLIS', 'She left it unfinished', 'Contents', 'FROM THE SOUTH'])
+      expect(all).not.toContain(gone);
+    expect(all).toContain('Harrow College\nCHAPTER I\nThe Mill\n');
+    expect(text.frontMatter!.map((item) => [item.reason, item.heading])).toEqual([
+      ['before-front-matter', null],
+      ['introduction-by-another', 'Preface to the Third Edition'],
+      ['matter-heading', 'Contents'],
+      ['matter-heading', 'List of Illustrations'],
+    ]);
+    expect(text.chapters[0].title).toBe('CHAPTER I. The Mill');
+  });
+
+  it('makes no passage or unit across what was left out, and anchors the last words before it', () => {
+    const { book, text } = prefaced(signed);
+    const raw = book.sections[0].text;
+    const gap = raw.indexOf('Preface to the Third Edition');
+    const chapter = raw.indexOf('CHAPTER I\n');
+    expect(text.chapters[0].parts.map((part) => [part.start, part.end])).toEqual([
+      [raw.indexOf("Author's Preface"), gap],
+      [chapter, raw.length],
+    ]);
+    expect(text.passages.every((passage) => passage.s !== 0 || passage.end <= gap || passage.start >= chapter)).toBe(true);
+    const anchors = new StoryAnchors(text, new Map(book.sections.map((item) => [item.index, item.text])));
+    expect(anchors.through({ chapter: 1, part: 1 })).toEqual({ s: 0, o: raw.indexOf('Harrow College'), q: 'Harrow College' });
+    for (const passage of text.passages) {
+      let offset = 0;
+      for (const line of passage.text.split('\n')) {
+        const word = line.split(' ')[0];
+        const at = offsetOf(anchors.span({ passage: passage.id, offset, text: word }));
+        expect(book.sections[passage.s].text.slice(at, at + word.length)).toBe(word);
+        offset += line.length + 1;
+      }
+    }
+  });
+
+  it('gives a few lines before what was left out to the unit after them', () => {
+    const lines = ['Preface\n', ...prose('I wrote this.', 3), ...LIST, 'CHAPTER I\n', 'The Mill\n', ...prose('The mill turned.', 60)];
+    const book: BookText = {
+      kind: 'epub',
+      languages: ['en'],
+      sections: [
+        section(0, ['Preface', 'Contents', 'CHAPTER I', 'The Mill'], lines),
+        section(1, ['CHAPTER II', 'The Bridge'], ['CHAPTER II\n', 'The Bridge\n', ...prose('The bridge fell.', 60)]),
+      ],
+    };
+    const text = nonFictionTextStep(book, storySections(book), 'key');
+    expect(text.chapters[0].parts).toEqual([{ part: 1, start: 0, end: book.sections[0].text.length }]);
+    expect(text.passages.filter((passage) => passage.chapter === 1).map((passage) => passage.text.split('\n')[0])).toEqual(['Preface', 'CHAPTER I']);
+  });
+
+  it('takes an unsigned preface for another\u2019s only when it names the author in full more than once', () => {
+    const heading = 'Preface to the Second Edition';
+    const named = prose('Edith Marlow began this book in Leeds.', 6);
+    expect(prefaced({ heading, lines: named }).all).not.toContain('began this book');
+    expect(prefaced({ heading, lines: named }, ['Marlow, Edith']).all).not.toContain('began this book');
+    expect(prefaced({ heading, lines: about }).all).toContain('She left it unfinished');
+    expect(prefaced({ heading, lines: [...named, 'E. MARLOW\n'] }).all).toContain('began this book');
+    expect(prefaced({ heading, lines: [...about, 'NEW YORK, 1958\n'] }).all).toContain('She left it unfinished');
+    expect(prefaced({ heading, lines: named }, []).all).toContain('began this book');
+  });
+
+  it('marks the lines of thanks in the author\u2019s preface, so a name found only there makes no entry', () => {
+    const { text } = prefaced(signed);
+    const [[id, ranges], ...rest] = Object.entries(text.noteRanges);
+    expect(rest).toEqual([]);
+    const passage = text.passages.find((item) => item.id === id)!;
+    expect(ranges.map((range) => passage.text.slice(range.start, range.end))).toEqual([thanks.trim()]);
+  });
+
+  it('leaves a prologue before the author\u2019s introduction where it is', () => {
+    const prologue = `${'The river rose in the night and took the lower bridge with it. '.repeat(5).trim()}\n`;
+    const build = (opening: string[]) => {
+      const lines = [
+        ...opening,
+        'Introduction\n',
+        ...prose('I went to the river.', 40),
+        'Contents\n',
+        'I.\n',
+        'CHAPTER I\n',
+        ...prose('The mill turned.', 60),
+      ];
+      const book: BookText = {
+        kind: 'epub',
+        languages: ['en'],
+        sections: [
+          section(0, ['Before the Flood', 'Introduction', 'Contents', 'CHAPTER I'], lines),
+          section(1, ['CHAPTER II'], ['CHAPTER II\n', ...prose('The bridge fell.', 60)]),
+        ],
+      };
+      return nonFictionTextStep(book, storySections(book), 'key');
+    };
+    expect(build(['Before the Flood\n', prologue]).passages[0].text.startsWith('Before the Flood\nThe river rose')).toBe(true);
+    expect(build(['Before the Flood\n', 'For my father.\n']).passages[0].text.startsWith('Introduction\nI went')).toBe(true);
+  });
+
+  it('cuts nothing before an introduction that is a part of the first chapter', () => {
+    for (const [heading, more] of [
+      ['1. Germs', ['Contents\n', 'I.\n']],
+      ['1. Germs', []],
+      ['Germs', []],
+    ] as [string, string[]][]) {
+      const lines = [`${heading}\n`, 'Introduction\n', ...prose('Germs are small.', 20), ...more, 'History\n', ...prose('Koch saw them.', 60)];
+      const book: BookText = {
+        kind: 'epub',
+        languages: ['en'],
+        sections: [
+          section(0, [heading, 'Introduction', ...(more.length > 0 ? ['Contents'] : []), 'History'], lines),
+          section(1, ['2. Genes'], ['2. Genes\n', ...prose('Genes are smaller.', 60)]),
+        ],
+      };
+      const text = nonFictionTextStep(book, storySections(book), 'key');
+      expect(text.frontMatter).toEqual([]);
+      expect(text.chapters.map((chapter) => chapter.title)).toEqual([heading, '2. Genes']);
+      expect(text.passages[0].text.startsWith(`${heading}\nIntroduction\n`)).toBe(true);
+    }
+  });
+
+  it('goes on past a file that is the author\u2019s preface alone', () => {
+    const book: BookText = {
+      kind: 'epub',
+      languages: ['en'],
+      sections: [
+        section(0, ["Author's Preface"], ["Author's Preface\n", ...prose('I went to the river.', 40)]),
+        section(1, [signed.heading], [`${signed.heading}\n`, ...prose('She left it unfinished.', 40), 'B.R. HOLLIS\n']),
+        section(2, ['CHAPTER I'], ['CHAPTER I\n', ...prose('The mill turned.', 60)]),
+        section(3, ['CHAPTER II'], ['CHAPTER II\n', ...prose('The bridge fell.', 60)]),
+      ],
+    };
+    const text = nonFictionTextStep(book, storySections(book), 'key', { authors: ['Edith Marlow'] });
+    expect(text.chapters.map((chapter) => [chapter.s, chapter.title])).toEqual([
+      [0, "Author's Preface"],
+      [2, 'CHAPTER I'],
+      [3, 'CHAPTER II'],
+    ]);
+  });
+});
+
+describe('nonFictionTextStep chapters across files', () => {
+  it('carries a chapter over file breaks, up to the notes that end the book', () => {
+    const notes = Array.from({ length: 30 }, (_, at) => `${at + 1}. Ibid., and compare the second essay on the same subject.\n`);
+    const book: BookText = {
+      kind: 'epub',
+      languages: ['en'],
+      sections: [
+        section(0, ['CHAPTER I', 'The Mill'], ['CHAPTER I\n', 'The Mill\n', ...prose('The mill turned.', 40)]),
+        section(
+          1,
+          ['4. THE MILLER', 'CONCLUSION', 'CHAPTER II', 'THE BRIDGE'],
+          [
+            '4. THE MILLER\n',
+            ...prose('The miller slept.', 15),
+            'CONCLUSION\n',
+            ...prose('So the mill ends.', 15),
+            'CHAPTER II\n',
+            'THE BRIDGE\n',
+            ...prose('The bridge fell.', 60),
+          ],
+        ),
+        section(2, [], prose('The bridge was built again.', 40)),
+        section(3, ['CHAPTER III', 'The Weir'], [...prose('The bridge stood.', 60), 'CHAPTER III\n', 'The Weir\n', ...prose('The weir held.', 30)]),
+        section(
+          4,
+          ['Notes and Sources'],
+          [...prose('The weir broke in the second winter.', 10), 'Notes and Sources\n', 'CHAPTER I\n', 'THE MILL\n', ...notes],
+        ),
+      ],
+    };
+    const text = nonFictionTextStep(book, storySections(book), 'key');
+    expect(text.chapters.map((chapter) => chapter.title)).toEqual([
+      'CHAPTER I. The Mill',
+      'CHAPTER II. THE BRIDGE',
+      'CHAPTER II. THE BRIDGE',
+      'CHAPTER II. THE BRIDGE',
+      'CHAPTER III. The Weir',
+    ]);
+    expect(text.passages[text.passages.length - 1].text).toContain('The weir broke in the second winter.');
+    expect(text.passages.map((passage) => passage.text).join('\n')).not.toContain('Ibid.');
+    expect(text.backMatter).toMatchObject([{ s: 4, role: 'notes', heading: 'Notes and Sources' }]);
+  });
+});
+
 describe('nonFictionTextAiStep', () => {
   const book = sample();
   const sections = storySections(book);
@@ -718,7 +955,7 @@ describe('nonFictionTextAiStep', () => {
       sequential: fiction.sequential,
       optional: fiction.optional,
     });
-    expect(step.version).toBe(2);
+    expect(step.version).toBe(3);
     const ctx = context({ key: 'key' }) as AiRunContext<StoryGuideSubject>;
     expect(step.units(ctx)).toEqual([{ id: 'book' }]);
     expect(step.fingerprint(ctx, { id: 'book' })).toBe('key');

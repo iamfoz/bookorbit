@@ -15,11 +15,22 @@ export interface NonFictionGlossaryEntry {
   s: number;
 }
 
+/** The matter left out of a section that opens with the end of a chapter (raw offsets). */
+export interface NonFictionMatterCut {
+  s: number;
+  start: number;
+  end: number;
+  role: NonFictionSectionRole;
+  heading: string;
+}
+
 export interface NonFictionSectionPlan {
   /** The chapters: story sections that are not notes, a bibliography, an index, a glossary or thanks, with runs of notes cut from their ends. */
   content: StorySection[];
   skipped: { s: number; title: string | null; role: NonFictionSectionRole }[];
   glossary: NonFictionGlossaryEntry[];
+  /** What was cut from the end of a chapter's section: the matter from its heading on. */
+  cut: NonFictionMatterCut[];
   /** Each chapter's title, by section index: its first contents title that names no matter. */
   titles: Record<number, string | null>;
 }
@@ -29,6 +40,10 @@ const SHAPE_MIN_BLOCKS = 5;
 /** The share of a section's blocks that must read as notes or as citation entries. */
 const SHAPE_SHARE = 0.6;
 const HEADING_MAX_WORDS = 8;
+/** The end of a chapter before a matter heading holds at least one paragraph of this many words. */
+const NARRATIVE_MIN_WORDS = 20;
+/** The share of the lines under a matter heading that are notes, citations or index entries. */
+const ENTRY_SHARE = 0.3;
 /** A chapter's heading may stand this many blocks after the notes that open its section. */
 const HEADING_REACH = 3;
 const CITATION_ENTRY_MAX_CHARS = 600;
@@ -130,6 +145,73 @@ function withoutEdgeNotes(lines: readonly Line[], title: string | null, start: n
   return { start: first === 0 ? start : lines[first].at, end: last === lines.length - 1 ? end : lines[last + 1].at };
 }
 
+function isEntry(text: string): boolean {
+  return noteOpening(text) !== null || isCitationEntry(text) || isIndexEntry(text);
+}
+
+function holdsEntries(lines: readonly Line[]): boolean {
+  return lines.filter((line) => isEntry(line.text)).length >= ENTRY_SHARE * lines.length;
+}
+
+/** Whether the chapter goes on after the notes under a heading, which are then notes inside it. */
+function resumes(lines: readonly Line[]): boolean {
+  const last = lines.findLastIndex((line) => isEntry(line.text));
+  return lines.slice(last + 1).some((line) => countWords(line.text) >= NARRATIVE_MIN_WORDS);
+}
+
+/** Whether the lines before a matter heading are the end of a chapter, not the end of earlier notes or an index. */
+function readsAsNarrative(lines: readonly Line[]): boolean {
+  if (roleByShape(lines, 'notes') !== null || readsAsBackMatter(null, lines)) return false;
+  return lines.some((line) => !isEntry(line.text) && countWords(line.text) >= NARRATIVE_MIN_WORDS);
+}
+
+/** Whether a section prints its own first title at its top and that names no matter: a new chapter, whatever ended before it. */
+function opensChapter(titles: readonly string[], lines: readonly Line[]): boolean {
+  const [title] = titles;
+  if (title === undefined || isMatterTitle(title) || matterRoleOfHeading(foldTitle(title)) !== null) return false;
+  return lines.slice(0, HEADING_REACH).some((line) => isHeading(line.text) && sameHeading(line.text, title));
+}
+
+interface MatterStart {
+  line: number;
+  role: NonFictionSectionRole;
+  /** The section's contents titles before it. */
+  before: readonly string[];
+}
+
+/**
+ * Where a section that opens with the end of a chapter turns to matter: at the contents title from
+ * which on all its titles name matter, or at a printed heading that names matter with lines of that
+ * shape under it and none of the section's titles after it. A title that only opens with a matter
+ * word ("Notes and Sources") counts where every section `after` this chapter is matter; in the
+ * `last` chapter's own section it may be a chapter's part, so its lines must look like entries too.
+ * Notes that the chapter goes on after are no end of it.
+ */
+function matterFrom(titles: readonly string[], lines: readonly Line[], place: 'inside' | 'last' | 'after'): MatterStart | null {
+  const roleOf = (title: string) => (place === 'inside' ? matterRoleOfTitle : matterRoleOfHeading)(foldTitle(title));
+  const prints = (line: Line, title: string) => isHeading(line.text) && foldTitle(line.text) === foldTitle(title);
+  let from = titles.length;
+  while (from > 0 && roleOf(titles[from - 1]) !== null) from--;
+  if (from < titles.length) {
+    const line = lines.findIndex((item) => prints(item, titles[from]));
+    if (line <= 0) return null;
+    const exact = titles.slice(from).every((title) => matterRoleOfTitle(foldTitle(title)) !== null);
+    const role = roleOf(titles[from])!;
+    const rest = lines.slice(line);
+    const ends = place === 'after' || (holdsEntries(rest) ? role !== 'notes' || !resumes(rest) : exact && role !== 'notes');
+    return ends ? { line, role, before: titles.slice(0, from) } : null;
+  }
+  for (let line = 1; line < lines.length; line++) {
+    const role = isHeading(lines[line].text) ? matterRoleOfTitle(foldTitle(lines[line].text)) : null;
+    if (role === null || role === 'acknowledgements') continue;
+    const rest = lines.slice(line);
+    if (roleByShape(rest, role) !== role || (role === 'notes' && resumes(rest)) || rest.some((item) => titles.some((title) => prints(item, title))))
+      continue;
+    return { line, role, before: titles };
+  }
+  return null;
+}
+
 function clip(text: string, max: number): string {
   if (text.length <= max) return text;
   const cut = text.slice(0, max);
@@ -196,11 +278,11 @@ function allTitlesAre(role: NonFictionSectionRole, titles: readonly string[]): b
  * first, and by title only when every contents title of the section names matter, so a section
  * that opens with the last chapter's footnotes and then holds a chapter stays. The chapters are a
  * subset of the story sections, each with the same index, length and hash; only its range moves
- * inward past a run of notes. At least one section always stays.
+ * inward past a run of notes, or back to the matter heading after the end of a chapter. At least one section always stays.
  */
 export function nonFictionSections(book: BookText, sections: readonly StorySection[]): NonFictionSectionPlan {
   const byIndex = new Map(book.sections.map((section) => [section.index, section]));
-  const plan: NonFictionSectionPlan = { content: [], skipped: [], glossary: [], titles: {} };
+  const plan: NonFictionSectionPlan = { content: [], skipped: [], glossary: [], cut: [], titles: {} };
   const story = new Set(sections.map((section) => section.s));
   const skip = (section: StorySection, role: NonFictionSectionRole, lines: readonly Line[]) => {
     plan.skipped.push({ s: section.s, title: section.title, role });
@@ -208,20 +290,45 @@ export function nonFictionSections(book: BookText, sections: readonly StorySecti
     if (role === 'glossary' && source) plan.glossary.push(...glossaryEntries(source, lines));
   };
 
-  for (const section of sections) {
+  const read = sections.map((section) => {
     const source = byIndex.get(section.s);
     const titles = source?.titles ?? [];
     const lines = linesOf(source, section.start, section.end);
-    const title = chapterTitle(titles) ?? section.title;
+    return { section, source, titles, lines, title: chapterTitle(titles) ?? section.title };
+  });
+  const isMatter = read.map(({ titles, lines, title }) => roleByTitle(titles, lines) !== null || readsAsBackMatter(title, lines));
+  const lastChapter = isMatter.lastIndexOf(false);
+  /** Whether the section before ended in matter, so what opens this one goes on with it, unless it is a new chapter's heading. */
+  let open = false;
+  for (const [position, { section, source, titles, lines, title }] of read.entries()) {
+    const goesOn = open && !opensChapter(titles, lines);
+    const matter = goesOn ? null : matterFrom(titles, lines, position > lastChapter ? 'after' : position === lastChapter ? 'last' : 'inside');
+    if (matter && readsAsNarrative(lines.slice(0, matter.line))) {
+      const lead = lines.slice(0, matter.line);
+      const heading = lines[matter.line];
+      const own = chapterTitle(matter.before);
+      const range = withoutEdgeNotes(lead, own, section.start, heading.at);
+      if (range) {
+        const words = countWords(flattenSectionText((source?.text ?? '').slice(range.start, range.end)));
+        plan.content.push({ ...section, title: own, start: range.start, end: range.end, words });
+        plan.cut.push({ s: section.s, start: heading.at, end: section.end, role: matter.role, heading: heading.text });
+        if (matter.role === 'glossary' && source) plan.glossary.push(...glossaryEntries(source, lines.slice(matter.line)));
+        open = true;
+        continue;
+      }
+    }
+    open = isMatter[position];
     const named = roleByTitle(titles, lines);
     const role = roleByShape(lines, named ?? (lines.length > 0 ? matterRoleOfTitle(foldTitle(lines[0].text)) : null)) ?? named;
     if (role) {
       skip(section, role, lines);
+      open = true;
       continue;
     }
     const range = withoutEdgeNotes(lines, title, section.start, section.end);
     if (!range) {
       skip(section, 'notes', lines);
+      open = true;
       continue;
     }
     const moved = range.start !== section.start || range.end !== section.end;
@@ -252,6 +359,7 @@ export function nonFictionSections(book: BookText, sections: readonly StorySecti
     plan.glossary.push(...glossaryEntries(source, linesOf(source, 0, source.text.length)));
   }
   plan.glossary = plan.glossary.slice(0, GLOSSARY_MAX_ENTRIES);
+  plan.cut = plan.cut.filter((item) => plan.content.some((section) => section.s === item.s));
   for (const section of plan.content) plan.titles[section.s] = section.title;
   return plan;
 }

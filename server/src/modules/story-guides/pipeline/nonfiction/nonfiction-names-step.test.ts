@@ -652,7 +652,18 @@ describe('definitions', () => {
     expect(whole('The word prudence, when it means anything at all, means weighing every cost', 'prudence')).toBeNull();
   });
 
+  it('takes a gloss right beside the term: after a naming word, a dash, a bracket or straight quotes', () => {
+    expect(why('There were those called hoddlers, who were tenants bound to the soil.', 'hoddlers', 'who were tenants bound to the soil')).toBeNull();
+    expect(why('There were hoddlers, who were late that year.', 'hoddlers', 'who were late that year')).toBe('no-defining-predicate');
+    expect(why('They sold to the badgers -- middlemen who bought the wool.', 'badgers', 'middlemen who bought the wool')).toBeNull();
+    expect(why('He told moral stories (known as examples) to them.', 'examples', 'moral stories (known as examples)')).toBeNull();
+    expect(
+      why("A middleman who bought wool was called a 'badger' -- so he says.", 'badger', "A middleman who bought wool was called a 'badger'"),
+    ).toBeNull();
+  });
+
   it('takes no classing, denial or judgment for a definition', () => {
+    expect(whole('Prudence is essential in a merchant of wool', 'prudence')).toBe('no-defining-predicate');
     expect(whole('All silencing of debate is an assumption of prudence', 'prudence')).toBe('no-defining-predicate');
     expect(whole('A ruler who weighs every cost is a miser', 'miser')).toBeNull();
     expect(whole('That long weighing of every cost is a miser', 'miser')).toBe('no-defining-predicate');
@@ -729,7 +740,7 @@ describe('nonFictionNamesAiStep', () => {
   const results = { text: { book: text } };
 
   it('is the names step of the story pipeline in id, slot and what it reads', () => {
-    expect(step).toMatchObject({ id: 'names', version: 3, slot: 'fast', dependsOn: ['text'] });
+    expect(step).toMatchObject({ id: 'names', version: 4, slot: 'fast', dependsOn: ['text'] });
     expect(step.sequential).toBeUndefined();
     expect(step.units(fakeStepContext(results))).toEqual([{ id: 'c1p1' }, { id: 'c2p1' }]);
   });

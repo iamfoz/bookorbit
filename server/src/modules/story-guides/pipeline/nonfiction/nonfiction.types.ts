@@ -25,6 +25,21 @@ export interface NonFictionNamesResult extends StoryNamesResult {
   dropped: { name: string; reason: NonFictionNameDropReason }[];
 }
 
+/** Two people of one first name that the merge kept apart. */
+export interface NonFictionApartPair {
+  a: number;
+  b: number;
+  /** One passage lists both, they are different relatives of one person, each has another full name, or nothing shows them to be one. */
+  reason: 'listed-together' | 'other-relative' | 'other-name' | 'no-evidence';
+}
+
+/** Someone called by a first name others of the cast have, kept as an entry of their own. */
+export interface NonFictionSplit {
+  name: string;
+  passages: string[];
+  from: string[];
+}
+
 /** `merge`: the story merge, with what each entity is and where the book defines it, in reading order. */
 export interface NonFictionMergeResult extends StoryMergeResult {
   subkinds: Record<number, StoryGuideSubkind>;
@@ -57,7 +72,7 @@ export interface NonFictionTiesResult extends StoryTiesResult {
   droppedLinks: NonFictionDroppedTie[];
 }
 
-/** `summaries`: the stored text is the claim, its support and its link to earlier chapters, joined. */
+/** `summaries`: the stored text is the claim and its support, joined. */
 export interface NonFictionSummaryResult extends StorySummaryResult {
   claim: string | null;
 }

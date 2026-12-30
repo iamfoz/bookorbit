@@ -10,7 +10,7 @@ import type { AiStep, AiStepRequest } from '../../../ai-jobs/ai-feature';
 import { hashOf } from '../../../ai-jobs/ai-fingerprint';
 import { splitWhileTooLong } from '../../../ai-jobs/ai-split';
 import { askForJson } from '../json-reply';
-import { WORD_CHAR, escapeRegExp, nameKey, nameSearchText, splitWords, straight } from '../name-text';
+import { WORD_CHAR, escapeRegExp, nameKey, nameSearchText, splitWords, straight, namePattern } from '../name-text';
 import { mergeResult, namesResults, passageById, reviewResult, textResult } from '../step-context';
 import type { StoryGuideSubject } from '../story-guide-subject';
 import type { PassageSpan, StoryReviewResult, StoryTie, StoryTieDropReason } from '../story-guide.types';
@@ -34,10 +34,14 @@ export const NON_FICTION_TIE_ENDS: Record<StoryGuideNonFictionTieType, { from: r
   studies_at: { from: ['person'], to: ['organisation', 'place'] },
   teaches: { from: ['person'], to: ['person'] },
   lives_at: { from: ['person'], to: ['place'] },
+  parent_of: { from: ['person'], to: ['person'] },
+  spouse_of: { from: ['person'], to: ['person'] },
+  sibling_of: { from: ['person'], to: ['person'] },
+  betrothed_to: { from: ['person'], to: ['person'] },
 };
 
 /** What a dropped tie or link failed that neither the story reasons nor the non-fiction details have a word for. */
-export type NonFictionLinkRule = 'cue negated' | 'an end is a minor entry';
+export type NonFictionLinkRule = 'cue negated' | 'an end is a minor entry' | 'family not stated of the two' | 'said by someone in a quote';
 
 export type NonFictionCheckedDrop = NonFictionDroppedTie & { rule?: NonFictionLinkRule };
 
@@ -61,6 +65,10 @@ export const NON_FICTION_LINKS_SYSTEM =
   '- studies_at: a (a person) studies or studied at b (an organisation or place).\n' +
   '- teaches: a (a person) is or was the teacher of b (a person).\n' +
   '- lives_at: a (a person) lives or lived at b (a place).\n' +
+  '- parent_of: a (a person) is the father or mother of b (a person).\n' +
+  '- spouse_of: a (a person) is or was married to b (a person).\n' +
+  '- sibling_of: a (a person) is the brother or sister of b (a person).\n' +
+  '- betrothed_to: a (a person) is or was engaged to marry b (a person).\n' +
   'How the argument connects its entries:\n' +
   '- argues_against: a (a person, school or work) argues against b (a person, school, concept or work).\n' +
   '- builds_on: a (a person, school or work) takes up and extends b (a person, school, concept or work).\n' +
@@ -106,6 +114,7 @@ export function nonFictionLinkMinor(merge: Pick<NonFictionMergeResult, 'placemen
 }
 
 const TIE_TYPES: ReadonlySet<string> = new Set(STORY_GUIDE_NONFICTION_TIE_TYPES);
+const FAMILY: ReadonlySet<string> = new Set(['parent_of', 'spouse_of', 'sibling_of', 'betrothed_to']);
 const PEOPLE: ReadonlySet<StoryGuideSubkind> = new Set(['person']);
 
 /** The passage's entries as the links step reads them. */
@@ -199,6 +208,11 @@ function wholeWords(name: string, lexicon: NonFictionLexicon): RegExp {
   return new RegExp(`(?<!${WORD_CHAR})${escapeRegExp(straight(name))}${ending}(?!${WORD_CHAR})`, 'iu');
 }
 
+/** A word without a possessive ending or the single quotes around it. */
+function bareWord(word: string): string {
+  return word.replace(/^'+|'s$|'+$/gu, '');
+}
+
 /**
  * Whether a stretch names an entry. A person is named by any word of their names that is no title;
  * anything else only by one of its names in full, in any case, with a plural or possessive ending.
@@ -213,7 +227,7 @@ function namer(names: readonly string[], person: boolean, lexicon: NonFictionLex
     const words = straight(stretch)
       .toLowerCase()
       .match(/[\p{L}\p{N}_']+/gu);
-    return (words ?? []).some((word) => tokens.has(word.replace(/'s$/u, '')));
+    return (words ?? []).some((word) => tokens.has(bareWord(word)));
   };
 }
 
@@ -228,6 +242,8 @@ function withoutNames(quote: string, names: readonly string[], lexicon: NonFicti
 interface LinkEnd {
   names: readonly string[];
   person: boolean;
+  /** Words of the names that could as well mean someone else, so that they mark this one only as a part of a longer name. */
+  ambiguous?: ReadonlySet<string>;
 }
 
 /**
@@ -252,7 +268,9 @@ function markEnds(sentence: string, a: LinkEnd, b: LinkEnd, lexicon: NonFictionL
     const tokens = nameTokens(end.names, lexicon.story);
     text = text.replace(/[\p{L}\p{N}_']+/gu, (word) => {
       const tail = /'s$/u.test(word) ? "'s" : undefined;
-      return tokens.has(word.toLowerCase().replace(/'s$/u, '')) ? put(mark, tail) : word;
+      const own = bareWord(word.toLowerCase());
+      if (!tokens.has(own) || end.ambiguous?.has(own)) return word;
+      return word.startsWith("'") ? `'${put(mark, tail)}` : put(mark, tail);
     });
     text = text.replace(new RegExp(`${mark}(?:\\s+${mark})+`, 'gu'), mark);
   }
@@ -289,6 +307,45 @@ function readCue(stretch: string, cue: RegExp, denied: NonFictionLexicon['cueDen
   return count;
 }
 
+/**
+ * Whether a sentence states a tie of two entries by a structure of the lexicon, undenied. Two people
+ * often share a surname or a first name, so a word both have, or that is all of another entry's
+ * name, marks neither. A place or body that is a part of someone's name ("Hugh of Leeds") says
+ * nothing of where they lived or belonged, and neither does a name of one word before "of".
+ */
+function tieStated(
+  type: StoryGuideNonFictionTieType,
+  sentence: string,
+  a: LinkEnd,
+  b: LinkEnd,
+  cast: NonFictionLinksCast,
+  lexicon: NonFictionLexicon,
+): boolean {
+  const patterns = lexicon.tieStructures[type] ?? [];
+  if (patterns.length === 0) return false;
+  const tokens = (end: LinkEnd) => (end.person ? nameTokens(end.names, lexicon.story) : new Set<string>());
+  const [ofA, ofB] = [tokens(a), tokens(b)];
+  if (type === 'lives_at' || type === 'member_of') {
+    const place = b.names.map(nameKey);
+    if (ofA.size < 2 || a.names.some((name) => place.some((other) => ` ${nameKey(name)} `.includes(` ${other} `)))) return false;
+  }
+  const others = [...cast.namesOf].filter(([name, names]) => names !== a.names && names !== b.names && PEOPLE.has(cast.subkindOf.get(name)!));
+  const alone = others.map(([name]) => nameKey(name)).filter((name) => !name.includes(' '));
+  const ambiguous = new Set([...[...ofA].filter((word) => ofB.has(word)), ...alone]);
+  const marked = markEnds(sentence, { ...a, ambiguous }, { ...b, ambiguous }, lexicon);
+  const otherNames = others.flatMap(([, names]) => names.map((name) => namePattern(name)));
+  return patterns.some((pattern) => {
+    const match = pattern.exec(marked);
+    return (
+      !!match &&
+      // "Hugh wrote to Edwin about his brother": whose brother it is stays open.
+      !(match.groups?.whose !== undefined && otherNames.some((name) => name.test(marked.slice(0, match.index)))) &&
+      !lexicon.cueDenied?.before.test(marked.slice(0, match.index)) &&
+      !lexicon.cueDenied?.after.test(marked.slice(match.index + match[0].length))
+    );
+  });
+}
+
 function overlapsAny(start: number, end: number, ranges: readonly { start: number; end: number }[]): boolean {
   return ranges.some((range) => range.start < end && start < range.end);
 }
@@ -307,7 +364,10 @@ function overlapsAny(start: number, end: number, ranges: readonly { start: numbe
  * of the lexicon over the sentence. A cue that the words near it deny, in the quote or beside the
  * ends, drops a tie as well as a link. A language without cue words keeps nothing.
  *
- * An end the merge or the cast leaves out drops a tie or link. `kept` holds only the five tie types every client knows; the rest are links.
+ * A tie is also shown by a structure of the lexicon over the sentence, and one of family only so (see
+ * `tieStated`). A quote someone says of themselves or to another shows no tie unless it names both.
+ *
+ * An end the merge or the cast leaves out drops a tie or link. `kept` holds only the tie types every client knows; the rest are links.
  */
 export function checkNonFictionLinks(
   relations: readonly unknown[],
@@ -380,10 +440,20 @@ export function checkNonFictionLinks(
         detail = 'no cue words for the language';
       } else if (!reason) {
         const marked = evidence === 'quote' ? markEnds(sentence, endA, endB, lexicon) : '';
-        const structure = !tie && (lexicon.linkStructures[type as StoryGuideLinkType] ?? []).some((pattern) => pattern.test(marked));
-        if (!structure) {
-          const said = withoutNames(text.slice(span[0], span[1]), [...endA.names, ...endB.names], lexicon);
-          const [inQuote, beside] = [said, betweenEnds(marked)].map((stretch) => readCue(stretch, cue!, lexicon.cueDenied));
+        const family = FAMILY.has(type);
+        const said = text.slice(span[0], span[1]);
+        const structure = tie
+          ? tieStated(type as StoryGuideNonFictionTieType, sentence, endA, endB, cast, lexicon)
+          : (lexicon.linkStructures[type as StoryGuideLinkType] ?? []).some((pattern) => pattern.test(marked));
+        if (tie && lexicon.addressed?.test(said) && !(inA(said) && inB(said))) {
+          reason = 'type not shown by the quote';
+          rule = 'said by someone in a quote';
+        } else if (family && !structure) {
+          reason = 'type not shown by the quote';
+          rule = 'family not stated of the two';
+        } else if (!structure) {
+          const words = withoutNames(said, [...endA.names, ...endB.names], lexicon);
+          const [inQuote, beside] = [words, betweenEnds(marked)].map((stretch) => readCue(stretch, cue!, lexicon.cueDenied));
           if (inQuote.denied + beside.denied > 0) {
             reason = 'type not shown by the quote';
             rule = 'cue negated';
@@ -479,7 +549,7 @@ export function nonFictionLinksAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'ties',
-    version: 2,
+    version: 3,
     slot: 'fast',
     dependsOn: ['text', 'names', 'merge', 'review'],
     units: (ctx) => passagesWithCast(textResult(ctx), namesResults(ctx)).map((passage) => ({ id: passage.id })),

@@ -222,7 +222,7 @@ describe('nonFictionSections', () => {
     const { sections, plan: kept } = plan(short);
     expect(kept.content).toEqual([{ ...sections[0], title: null }]);
     expect(kept.skipped).toEqual([]);
-    expect(nonFictionSections(short, [])).toEqual({ content: [], skipped: [], glossary: [], titles: {} });
+    expect(nonFictionSections(short, [])).toEqual({ content: [], skipped: [], glossary: [], cut: [], titles: {} });
   });
 
   it('gives every chapter the index, length and hash of a story section, with its range inside it', () => {
@@ -322,4 +322,125 @@ describe('nonFictionSections', () => {
       }
     },
   );
+});
+
+describe('nonFictionSections at the end of a chapter', () => {
+  const tail = prose('The mill stood empty all that winter.').slice(0, 4);
+  const numbered = plainNotes.slice(0, 12);
+
+  it('keeps the end of a chapter before the notes heading, and none of the notes, the bibliography or the index', () => {
+    const text = book(
+      section(0, ['CHAPTER I'], ['CHAPTER I\n', ...prose('Mills need water.')]),
+      section(1, ['Notes and Sources'], [...tail, 'Notes and Sources\n', 'CHAPTER I\n', ...plainNotes]),
+      section(2, [], [...plainNotes, ...indexLines]),
+      section(
+        3,
+        ['Notes on the Plates', 'Index'],
+        [...numbered.slice(0, 3), ...prose('A plate.').slice(0, 1), 'Notes on the Plates\n', ...plainNotes],
+      ),
+    );
+    const { sections, plan: found } = plan(text);
+    expect(sections.map((item) => item.s)).toEqual([0, 1, 2, 3]);
+    expect(found.content.map((item) => item.s)).toEqual([0, 1]);
+    const raw = text.sections[1].text;
+    expect(raw.slice(found.content[1].start, found.content[1].end)).toBe(tail.join(''));
+    expect(found.content[1]).toMatchObject({ title: null, words: tail.join(' ').split(/\s+/u).filter(Boolean).length });
+    expect(found.cut).toEqual([{ s: 1, start: tail.join('').length, end: raw.length, role: 'notes', heading: 'Notes and Sources' }]);
+    expect(found.skipped.map((item) => item.s)).toEqual([2, 3]);
+    expect(textStep(text, found.content, 'key').chapters).toHaveLength(2);
+  });
+
+  it('skips a section whole when what opens it goes on with earlier notes, or is notes itself', () => {
+    const lead = (lines: string[], before: BookTextSection[]) =>
+      plan(
+        book(
+          section(0, ['CHAPTER I'], ['CHAPTER I\n', ...prose('Mills need water.')]),
+          ...before,
+          section(2, ['Index of Names'], [...lines, 'Index of Names\n', ...indexLines]),
+        ),
+      ).plan;
+    expect(lead(tail, []).content.map((item) => item.s)).toEqual([0, 2]);
+    expect(lead(tail, [section(1, ['Bibliography'], ['Bibliography\n', ...entries])]).content.map((item) => item.s)).toEqual([0]);
+    expect(lead(numbered, []).content.map((item) => item.s)).toEqual([0]);
+    expect(lead([...numbered, ...tail.slice(0, 2)], []).content.map((item) => item.s)).toEqual([0]);
+    const titled = section(1, ['Notes on the Mills'], ['Notes on the Mills\n', ...prose('A long note.')]);
+    expect(lead(tail, [titled]).content.map((item) => item.s)).toEqual([0]);
+    const cut = section(1, ['Bibliography of Mills'], [...tail, 'Bibliography of Mills\n', ...entries]);
+    expect(lead(tail, [cut]).content.map((item) => item.s)).toEqual([0, 1]);
+    expect(lead(tail, [section(1, [], [...prose('A long note.').slice(0, 20), ...indexLines.slice(0, 24)])]).content.map((item) => item.s)).toEqual([
+      0,
+    ]);
+  });
+
+  it('cuts the bibliography and the index out of the last chapter\u2019s own section, and reads its glossary', () => {
+    const last = plan(
+      book(
+        section(0, ['One'], prose('Mills need water.')),
+        section(1, ['Two', 'Sources and Papers'], ['Two\n', ...prose('Mills need wind when there is no water.'), 'Sources and Papers\n', ...entries]),
+      ),
+    ).plan;
+    expect(last.content[1].title).toBe('Two');
+    expect(last.cut.map((item) => [item.s, item.role])).toEqual([[1, 'bibliography']]);
+    const papers = Array.from({ length: 30 }, (_, at) => `Bentham, Jeremy. Panopticon Letters. 17${60 + at}. London: Payne.\n`);
+    const printed = section(
+      1,
+      ['Two', 'Sources and Papers'],
+      ['Two\n', ...prose('Mills need wind when there is no water.'), 'Sources and Papers\n', ...papers],
+    );
+    expect(plan(book(section(0, ['One'], prose('Mills need water.')), printed)).plan.cut.map((item) => item.role)).toEqual(['bibliography']);
+    const glossary = plan(
+      book(
+        section(0, ['One'], prose('Mills need water.')),
+        section(1, ['Glossary of Terms'], [...tail, 'Glossary of Terms\n', 'Leat: the channel that brings water to a mill.\n', ...prose('Padding:')]),
+      ),
+    ).plan;
+    expect(glossary.content.map((item) => item.s)).toEqual([0, 1]);
+    expect(glossary.glossary[0]).toEqual({ term: 'Leat', definition: 'the channel that brings water to a mill.', s: 1 });
+  });
+
+  it('cuts the bibliography at the end of every chapter, not of every other one', () => {
+    const chapter = (index: number, name: string) =>
+      section(index, [name], [`${name}\n`, ...prose(`${name} needs water all the year.`), 'Bibliography\n', ...entries.slice(0, 12)]);
+    const { plan: found } = plan(book(chapter(0, 'The Mill'), chapter(1, 'The Barn'), chapter(2, 'The Forge')));
+    expect(found.cut.map((item) => [item.s, item.role])).toEqual([
+      [0, 'bibliography'],
+      [1, 'bibliography'],
+      [2, 'bibliography'],
+    ]);
+  });
+
+  it('keeps a part of a chapter whose title only opens with a matter word, and notes a chapter heading follows', () => {
+    const { plan: found } = plan(
+      book(
+        section(0, ['One'], prose('Mills need water.')),
+        section(
+          1,
+          ['Two', 'Sources of Power'],
+          ['Two\n', ...prose('Mills need wind when there is no water.'), 'Sources of Power\n', ...prose('Wind and water.')],
+        ),
+      ),
+    );
+    expect(found.cut).toEqual([]);
+    expect(found.content[1].end).toBe(found.content[1].chars);
+    const middle = plan(
+      book(
+        section(
+          0,
+          ['Notes', 'CHAPTER II'],
+          [...tail, 'Notes\n', ...bracketNotes.slice(0, 5), 'CHAPTER II\n', ...prose('Mills need wind when there is no water.')],
+        ),
+        section(1, ['CHAPTER III'], ['CHAPTER III\n', ...prose('Mills need men.')]),
+      ),
+    ).plan;
+    expect(middle.cut).toEqual([]);
+    for (const titles of [['CHAPTER I', 'FOOTNOTES:'], ['CHAPTER I']]) {
+      const lines = ['CHAPTER I\n', ...prose('The mills of the valley need water.'), 'FOOTNOTES:\n', ...bracketNotes.slice(0, 20)];
+      const file = (more: string[]) => plan(book(section(0, titles, [...lines, ...more]), section(1, ['CHAPTER II'], prose('Mills need men.')))).plan;
+      const resumed = file(prose('Then the mill was sold to a man from the town.').slice(0, 5));
+      expect(resumed.cut).toEqual([]);
+      expect(resumed.content[0].end).toBe(resumed.content[0].chars);
+      expect(file([]).content[0].end).toBe(lines.slice(0, 31).join('').length);
+    }
+    expect(middle.content[0].end).toBe(middle.content[0].chars);
+  });
 });

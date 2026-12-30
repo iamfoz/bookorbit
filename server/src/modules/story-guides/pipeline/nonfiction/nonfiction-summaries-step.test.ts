@@ -29,7 +29,6 @@ const words = (count: number) => Array.from({ length: count }, (_, index) => `wo
 const GOOD = {
   claim: 'Habits run as loops that need no effort.',
   support: 'Dunmore described the loop, and Vance rejected willpower.',
-  link: '',
 };
 const through = { chapter: 1, part: null };
 
@@ -40,12 +39,16 @@ describe('non-fiction summaries prompt', () => {
         .update(NON_FICTION_SUMMARIES_SYSTEM + NON_FICTION_SUMMARIES_REWRITE_SYSTEM)
         .digest('hex')
         .slice(0, 16),
-    ).toBe('fe7876ad30ffc417');
+    ).toBe('1d1e13ae220d9a9f');
   });
 
-  it('is not the story prompt, and asks for a claim, its support and its link to what came before', () => {
+  it('is not the story prompt, and asks for a claim and its support only, for argument and for narrative', () => {
     expect(NON_FICTION_SUMMARIES_SYSTEM).not.toBe(SUMMARIES_SYSTEM);
-    for (const part of ['"claim"', '"support"', '"link"']) expect(NON_FICTION_SUMMARIES_SYSTEM).toContain(`- ${part}: `);
+    for (const part of ['"claim"', '"support"']) expect(NON_FICTION_SUMMARIES_SYSTEM).toContain(`- ${part}: `);
+    expect(`${NON_FICTION_SUMMARIES_SYSTEM}${NON_FICTION_SUMMARIES_REWRITE_SYSTEM}`).not.toContain('link');
+    expect(NON_FICTION_SUMMARIES_SYSTEM).toContain('what happens and to whom');
+    expect(NON_FICTION_SUMMARIES_SYSTEM).toContain('an earlier summary');
+    expect(NON_FICTION_SUMMARIES_EMPTY_RETRY).toContain('or tells');
     expect(NON_FICTION_SUMMARIES_SYSTEM).toContain('at most 110 words');
     expect(NON_FICTION_SUMMARIES_SYSTEM).toContain('answer with an empty claim');
     expect(NON_FICTION_SUMMARIES_SYSTEM).not.toContain('novel');
@@ -68,28 +71,26 @@ describe('non-fiction summaries prompt', () => {
     expect(isStrictCompatible(NON_FICTION_SUMMARIES_SCHEMA)).toBe(true);
   });
 
-  it('gives a rewrite the three parts apart and what was wrong', () => {
+  it('gives a rewrite the two parts apart and what was wrong', () => {
     const request = nonFictionSummariesRewriteRequest(GOOD, 'is longer than 110 words');
     expect(request.system).toBe(NON_FICTION_SUMMARIES_REWRITE_SYSTEM);
-    expect(request.user).toBe(`claim: "${GOOD.claim}"\nsupport: "${GOOD.support}"\nlink: ""\n(is longer than 110 words)`);
+    expect(request.user).toBe(`claim: "${GOOD.claim}"\nsupport: "${GOOD.support}"\n(is longer than 110 words)`);
   });
 });
 
 describe('readNonFictionSummaryAnswer', () => {
-  it('joins the claim, its support and its link into the stored text', () => {
-    expect(readNonFictionSummaryAnswer({ ...GOOD, link: 'It opens the book.' })).toEqual({
+  it('joins the claim and its support into the stored text, and nothing else a model adds', () => {
+    expect(readNonFictionSummaryAnswer({ ...GOOD, link: 'It continues the preceding summary.' })).toEqual({
       ...GOOD,
-      link: 'It opens the book.',
-      text: `${GOOD.claim} ${GOOD.support} It opens the book.`,
+      text: `${GOOD.claim} ${GOOD.support}`,
     });
-    expect(readNonFictionSummaryAnswer(GOOD)!.text).toBe(`${GOOD.claim} ${GOOD.support}`);
   });
 
   it('is not an answer without a claim string, and no summary when the claim is empty', () => {
     expect(readNonFictionSummaryAnswer({ summary: 'A story summary.' })).toBeNull();
-    expect(readNonFictionSummaryAnswer({ claim: 4, support: 'x', link: '' })).toBeNull();
-    expect(readNonFictionSummaryAnswer({ claim: '  ', support: 'Some support.', link: 'A link.' })!.text).toBe('');
-    expect(readNonFictionSummaryAnswer({ claim: 'A claim.', support: 7 })).toMatchObject({ support: '', link: '', text: 'A claim.' });
+    expect(readNonFictionSummaryAnswer({ claim: 4, support: 'x' })).toBeNull();
+    expect(readNonFictionSummaryAnswer({ claim: '  ', support: 'Some support.' })!.text).toBe('');
+    expect(readNonFictionSummaryAnswer({ claim: 'A claim.', support: 7 })).toMatchObject({ support: '', text: 'A claim.' });
   });
 });
 
@@ -129,21 +130,14 @@ describe('fitNonFictionSummary', () => {
   const count = (text: string) => text.split(/\s+/u).length;
   const claim = 'Habits are loops.';
 
-  it('drops the link first when the three parts are too long together', () => {
-    const support = `First ${words(60)}. Second ${words(50)}.`;
-    const kept = fitNonFictionSummary({ claim, support, link: `It ${words(40)}.` }, later)!;
-    expect(kept).toEqual({ claim, support, link: '', text: `${claim} ${support}` });
-  });
-
-  it('then cuts the support from its end at a sentence boundary, and keeps the claim alone as the last resort', () => {
+  it('cuts the support from its end at a sentence boundary, and keeps the claim alone as the last resort', () => {
     const first = `First ${words(100)}.`;
-    const kept = fitNonFictionSummary({ claim, support: `${first} Second ${words(50)}.`, link: 'It follows.' }, later)!;
+    const kept = fitNonFictionSummary({ claim, support: `${first} Second ${words(50)}.` }, later)!;
     expect(kept.text).toBe(`${claim} ${first}`);
     expect(count(kept.text)).toBeLessThanOrEqual(NON_FICTION_SUMMARY_MAX_WORDS);
-    expect(fitNonFictionSummary({ claim, support: `One ${words(150)}.`, link: 'It follows.' }, later)).toEqual({
+    expect(fitNonFictionSummary({ claim, support: `One ${words(150)}.` }, later)).toEqual({
       claim,
       support: '',
-      link: '',
       text: claim,
     });
   });
@@ -153,17 +147,16 @@ describe('fitNonFictionSummary', () => {
       {
         claim,
         support: 'Dunmore described the loop. This prepares the keystone habit. Vance rejected willpower.',
-        link: 'It leads to the keystone habit.',
       },
       later,
     )!;
     expect(kept.text).toBe(`${claim} Dunmore described the loop. Vance rejected willpower.`);
-    expect(fitNonFictionSummary({ claim: 'The keystone habit rules.', support: 'Dunmore agreed.', link: '' }, later)).toBeNull();
+    expect(fitNonFictionSummary({ claim: 'The keystone habit rules.', support: 'Dunmore agreed.' }, later)).toBeNull();
   });
 
   it('cuts a claim of several sentences to its first when it is too long alone, and keeps none of a single sentence over the limit', () => {
-    expect(fitNonFictionSummary({ claim: `${claim} Then ${words(NON_FICTION_SUMMARY_MAX_WORDS)}.`, support: '', link: '' }, later)!.text).toBe(claim);
-    expect(fitNonFictionSummary({ claim: `${words(NON_FICTION_SUMMARY_MAX_WORDS + 1)}.`, support: '', link: '' }, later)).toBeNull();
+    expect(fitNonFictionSummary({ claim: `${claim} Then ${words(NON_FICTION_SUMMARY_MAX_WORDS)}.`, support: '' }, later)!.text).toBe(claim);
+    expect(fitNonFictionSummary({ claim: `${words(NON_FICTION_SUMMARY_MAX_WORDS + 1)}.`, support: '' }, later)).toBeNull();
   });
 });
 
@@ -180,8 +173,8 @@ describe('writeNonFictionSummary', () => {
 
   it('asks once more for an empty or placeholder claim, saying why, and records no-claim when the second answer has none either', async () => {
     for (const answer of [
-      { claim: '', support: 'Support with no claim.', link: '' },
-      { claim: 'none', support: '', link: '' },
+      { claim: '', support: 'Support with no claim.' },
+      { claim: 'none', support: '' },
     ]) {
       const ctx = fakeStepContext({}, () => JSON.stringify(answer));
       expect(await writeNonFictionSummary(ctx, through, 'The chapter.', null, later)).toEqual({
@@ -198,7 +191,7 @@ describe('writeNonFictionSummary', () => {
   });
 
   it('keeps the summary the second answer gives after an empty claim', async () => {
-    const answers = [JSON.stringify({ claim: '', support: '', link: '' }), JSON.stringify(GOOD)];
+    const answers = [JSON.stringify({ claim: '', support: '' }), JSON.stringify(GOOD)];
     const ctx = fakeStepContext({}, (_request, index) => answers[index]);
     expect(await writeNonFictionSummary(ctx, through, 'A title page.\n\nThe chapter.', null, later)).toEqual({
       through,
@@ -225,20 +218,20 @@ describe('writeNonFictionSummary', () => {
   });
 
   it('rewrites a summary that names a later term, sending its parts apart, and keeps the new claim', async () => {
-    const leak = { claim: 'Habits are loops.', support: 'This prepares the keystone habit.', link: '' };
+    const leak = { claim: 'Habits are loops.', support: 'This prepares the keystone habit.' };
     const answers = [JSON.stringify(leak), JSON.stringify({ ...GOOD, claim: 'Habits are loops.' })];
     const ctx = fakeStepContext({}, (_request, index) => answers[index]);
     const result = await writeNonFictionSummary(ctx, through, 'The chapter.', null, later);
     expect(result).toMatchObject({ text: `Habits are loops. ${GOOD.support}`, claim: 'Habits are loops.', rewritten: true, dropped: null });
     expect(ctx.requests[1].system).toBe(NON_FICTION_SUMMARIES_REWRITE_SYSTEM);
     expect(ctx.requests[1].user).toBe(
-      'claim: "Habits are loops."\nsupport: "This prepares the keystone habit."\nlink: ""\n(names keystone habit, not introduced yet)',
+      'claim: "Habits are loops."\nsupport: "This prepares the keystone habit."\n(names keystone habit, not introduced yet)',
     );
   });
 
   it('rewrites a too long summary once, told its word count, and keeps what fits of one still too long, recording why', async () => {
-    const long = { claim: 'A claim.', support: `Dunmore described the loop. Then ${words(NON_FICTION_SUMMARY_MAX_WORDS)}.`, link: 'It follows.' };
-    const full = `${long.claim} ${long.support} ${long.link}`;
+    const long = { claim: 'A claim.', support: `Dunmore described the loop. Then ${words(NON_FICTION_SUMMARY_MAX_WORDS)}.` };
+    const full = `${long.claim} ${long.support}`;
     const ctx = fakeStepContext({}, () => JSON.stringify(long));
     const result = await writeNonFictionSummary(ctx, through, 'The chapter.', null, later);
     expect(result).toEqual({
@@ -249,15 +242,15 @@ describe('writeNonFictionSummary', () => {
       dropped: { text: full, reason: 'too-long' },
     });
     expect(ctx.requests).toHaveLength(2);
-    expect(ctx.requests[1].user.endsWith('(is 149 words: cut it to at most 110 words)')).toBe(true);
+    expect(ctx.requests[1].user.endsWith('(is 147 words: cut it to at most 110 words)')).toBe(true);
   });
 
   it('fits the first answer when its rewrite is unusable, and shows nothing when the claim names a later term', async () => {
-    const long = { claim: 'A claim.', support: `One ${words(NON_FICTION_SUMMARY_MAX_WORDS)}.`, link: '' };
+    const long = { claim: 'A claim.', support: `One ${words(NON_FICTION_SUMMARY_MAX_WORDS)}.` };
     const answers = [JSON.stringify(long), 'no json'];
     const ctx = fakeStepContext({}, (_request, index) => answers[index]);
     expect(await writeNonFictionSummary(ctx, through, 'The chapter.', null, later)).toMatchObject({ text: 'A claim.', claim: 'A claim.' });
-    const leak = { claim: 'The keystone habit rules.', support: 'Dunmore agreed.', link: '' };
+    const leak = { claim: 'The keystone habit rules.', support: 'Dunmore agreed.' };
     const early = fakeStepContext({}, () => JSON.stringify(leak));
     expect(await writeNonFictionSummary(early, through, 'The chapter.', null, later)).toEqual({
       through,
@@ -279,7 +272,7 @@ describe('nonFictionSummariesAiStep', () => {
   });
 
   it('is the summaries step of the story pipeline in id, slot, order, flags and what it reads', () => {
-    expect(step).toMatchObject({ id: 'summaries', version: 2, slot: 'fast', dependsOn: ['text', 'merge'], sequential: true, optional: true });
+    expect(step).toMatchObject({ id: 'summaries', version: 3, slot: 'fast', dependsOn: ['text', 'merge'], sequential: true, optional: true });
     expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
   });
 
@@ -288,12 +281,10 @@ describe('nonFictionSummariesAiStep', () => {
     const one = (await step.run(first, { id: 'c1' })) as NonFictionSummaryStepResult;
     expect(one.claim).toBe(GOOD.claim);
     expect(first.requests[0].user.startsWith('<chapter>\nChapter One')).toBe(true);
-    const second = fakeStepContext(results({ c1: one }), () =>
-      JSON.stringify({ claim: 'A keystone habit changes others.', support: '', link: 'It builds on the habit loop.' }),
-    );
+    const second = fakeStepContext(results({ c1: one }), () => JSON.stringify({ claim: 'A keystone habit changes others.', support: '' }));
     const two = (await step.run(second, { id: 'c2' })) as NonFictionSummaryStepResult;
     expect(second.requests[0].user.startsWith(`<before>\n${one.text}\n</before>`)).toBe(true);
-    expect(two).toMatchObject({ text: 'A keystone habit changes others. It builds on the habit loop.', claim: 'A keystone habit changes others.' });
+    expect(two).toMatchObject({ text: 'A keystone habit changes others.', claim: 'A keystone habit changes others.' });
     expect(step.fingerprint(second, { id: 'c2' })).not.toBe(step.fingerprint(fakeStepContext(results()), { id: 'c2' }));
   });
 });

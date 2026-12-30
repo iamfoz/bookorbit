@@ -101,6 +101,10 @@ const TIE_ENDS: Record<string, { from: readonly StoryGuideSubkind[]; to: readonl
   studies_at: { from: ['person'], to: ['organisation', 'place'] },
   teaches: { from: ['person'], to: ['person'] },
   lives_at: { from: ['person'], to: ['place'] },
+  parent_of: { from: ['person'], to: ['person'] },
+  spouse_of: { from: ['person'], to: ['person'] },
+  sibling_of: { from: ['person'], to: ['person'] },
+  betrothed_to: { from: ['person'], to: ['person'] },
 };
 
 const TIE_TYPES: ReadonlySet<string> = new Set(STORY_GUIDE_NONFICTION_TIE_TYPES);

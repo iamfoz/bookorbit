@@ -131,10 +131,10 @@ const GOOD_TWO: Relation[] = [
 
 describe('non-fiction links prompt', () => {
   it('is the pinned prompt: a change to it bumps the step version', () => {
-    expect(createHash('sha256').update(NON_FICTION_LINKS_SYSTEM).digest('hex').slice(0, 16)).toBe('87a9fce95915fe80');
+    expect(createHash('sha256').update(NON_FICTION_LINKS_SYSTEM).digest('hex').slice(0, 16)).toBe('1db6d584fd3559d2');
   });
 
-  it('offers the five literal tie types and the link vocabulary, and no family, love, friendship or ownership type', () => {
+  it('offers the literal tie types and the link vocabulary, and no love, friendship or ownership type', () => {
     expect(NON_FICTION_LINKS_SYSTEM).not.toBe(TIES_SYSTEM);
     for (const type of STORY_GUIDE_NONFICTION_TIE_TYPES) expect(NON_FICTION_LINKS_SYSTEM).toContain(`- ${type}: `);
     for (const info of STORY_GUIDE_LINK_TYPES) expect(NON_FICTION_LINKS_SYSTEM).toContain(`- ${info.type}: `);
@@ -207,12 +207,12 @@ describe('checkNonFictionLinks', () => {
     expect(one.kept[0].quote.text).toBe('Dunmore studied at Harrow College');
   });
 
-  it('never keeps a tie type outside the five, whatever the passage says', () => {
+  it('never keeps a tie type outside the list, whatever the passage says', () => {
     const quote = 'she was a pupil of Peter Vance';
     const result = check(
       cast,
       'c1p1',
-      ['enemy_of', 'friend_of', 'parent_of', 'loves', 'owns', 'bonded_to', 'admires', ''].map((type) => ({
+      ['enemy_of', 'friend_of', 'ancestor_of', 'loves', 'owns', 'bonded_to', 'admires', ''].map((type) => ({
         a: 'Peter Vance',
         type,
         b: 'Clara Dunmore',
@@ -393,6 +393,115 @@ describe('checkNonFictionLinks', () => {
     ]);
     expect(result.kept).toEqual([]);
     expect(result.dropped[0].reason).toBe('type not shown by the quote');
+  });
+
+  describe('ties a sentence states by where the two stand', () => {
+    const people = ['Hugh Dale of Leeds', 'Hugh Marsh', 'Ann Dale', 'Tom Marsh', 'Edwin Hale', 'Bess'];
+    const tie = (text: string, a: string, type: string, b: string, quote = text) => {
+      const cast = essayCast(
+        {
+          c1p1: [
+            ...people.filter((name) => text.includes(name)).map((name) => ({ name, subkind: 'person' })),
+            ...['Leeds', 'Ferrol', 'Gate House'].filter((name) => text.includes(name)).map((name) => ({ name, subkind: 'place' })),
+            ...['Wool Company', 'River Watch'].filter((name) => text.includes(name)).map((name) => ({ name, subkind: 'organisation' })),
+          ],
+        },
+        undefined,
+        [[text]],
+      );
+      const result = check(cast, 'c1p1', [{ a, type, b, quote }]);
+      return result.kept.length > 0 ? 'kept' : (result.dropped[0].rule ?? result.dropped[0].detail ?? result.dropped[0].reason);
+    };
+
+    it('keeps a tie of family the sentence states of the two, whoever is named first', () => {
+      expect(tie("Hugh Marsh's wife, Ann Dale, kept the books.", 'Ann Dale', 'spouse_of', 'Hugh Marsh')).toBe('kept');
+      expect(tie('Ann Dale, who married Hugh Marsh, kept the books.', 'Ann Dale', 'spouse_of', 'Hugh Marsh')).toBe('kept');
+      expect(tie('Hugh Marsh and his brother Edwin Hale came.', 'Hugh Marsh', 'sibling_of', 'Edwin Hale')).toBe('kept');
+      expect(tie('Hugh Marsh, the miller, lost his wife Bess that year.', 'Hugh Marsh', 'spouse_of', 'Bess')).toBe('kept');
+      expect(tie('Ann Dale had two sons, Edwin Hale and Bess, and a mill.', 'Ann Dale', 'parent_of', 'Edwin Hale')).toBe('kept');
+      expect(tie('Edwin Hale was the second son of Ann Dale.', 'Ann Dale', 'parent_of', 'Edwin Hale')).toBe('kept');
+      expect(tie('Ann Dale had two sons, Edwin Hale and Bess.', 'Ann Dale', 'parent_of', 'Bess')).toBe('kept');
+      expect(tie('Ann Dale was betrothed to Edwin Hale.', 'Ann Dale', 'betrothed_to', 'Edwin Hale')).toBe('kept');
+    });
+
+    it('tells two of one surname apart by the rest of their names', () => {
+      expect(tie("Hugh Marsh's son Tom Marsh came.", 'Hugh Marsh', 'parent_of', 'Tom Marsh')).toBe('kept');
+      expect(tie('Marsh left his son Tom Marsh a mill, said Hugh Marsh.', 'Hugh Marsh', 'parent_of', 'Tom Marsh')).toBe(
+        'family not stated of the two',
+      );
+    });
+
+    it.each([
+      ['the wrong way round', 'Edwin Hale was the son of Ann Dale.', 'Edwin Hale', 'parent_of', 'Ann Dale'],
+      ['of someone in between', "Hugh Marsh's brother's wife, Ann Dale, came.", 'Hugh Marsh', 'spouse_of', 'Ann Dale'],
+      ['by marriage only', "Hugh Marsh's brother-in-law, Edwin Hale, came.", 'Hugh Marsh', 'sibling_of', 'Edwin Hale'],
+      ['of the one before in a list', "Hugh Marsh's brother Edwin Hale and Ann Dale came.", 'Hugh Marsh', 'sibling_of', 'Ann Dale'],
+      ['of an unnamed other', 'Hugh Marsh served the duke and his son Edwin Hale.', 'Hugh Marsh', 'parent_of', 'Edwin Hale'],
+      ['of a priest who wed two others', 'Hugh Marsh married Ann Dale to Edwin Hale.', 'Hugh Marsh', 'spouse_of', 'Ann Dale'],
+      [
+        'of the one the sentence speaks of first',
+        'Edwin Hale wrote to Hugh Marsh about his brother Tom Marsh.',
+        'Hugh Marsh',
+        'sibling_of',
+        'Tom Marsh',
+      ],
+      ['of someone called he', 'He wrote to Hugh Marsh about his wife Bess.', 'Hugh Marsh', 'spouse_of', 'Bess'],
+      ['of a wife lost before another clause', 'When Hugh Marsh lost his wife, Ann Dale kept the mill.', 'Hugh Marsh', 'spouse_of', 'Ann Dale'],
+      [
+        'of a son who died before another clause',
+        "After the death of Hugh Marsh's son, Edwin Hale took the mill.",
+        'Hugh Marsh',
+        'parent_of',
+        'Edwin Hale',
+      ],
+      ['by a likeness', 'Edwin Hale was like a son of Ann Dale.', 'Ann Dale', 'parent_of', 'Edwin Hale'],
+      ['that never was', 'Hugh Marsh never married Ann Dale.', 'Hugh Marsh', 'spouse_of', 'Ann Dale'],
+      ['that is denied before it is told', "It is not Hugh Marsh's son Edwin Hale who came.", 'Hugh Marsh', 'parent_of', 'Edwin Hale'],
+      ['by a word for something else', 'Hugh Marsh fathered a plan with Ann Dale.', 'Hugh Marsh', 'spouse_of', 'Ann Dale'],
+    ])('drops a tie of family %s', (_, text, a, type, b) => {
+      expect(tie(text, a, type, b)).toBe('family not stated of the two');
+    });
+
+    it('takes no tie from words said to or of the speaker, unless they name both', () => {
+      const text = "Ann Dale brought Edwin Hale and said: 'This is your servant, and my son.'";
+      expect(tie(text, 'Edwin Hale', 'works_for', 'Ann Dale', 'This is your servant, and my son')).toBe('said by someone in a quote');
+      expect(tie("'My lord, Ann Dale's son Edwin Hale is here.'", 'Ann Dale', 'parent_of', 'Edwin Hale')).toBe('kept');
+    });
+
+    it('takes no country, king or mine for a speaker', () => {
+      const text = 'Hugh Marsh, under Henry I, lived in Leeds in the US by the mine.';
+      expect(tie(text, 'Hugh Marsh', 'lives_at', 'Leeds', 'under Henry I, lived in Leeds in the US by the mine')).toBe('kept');
+      expect(tie("Hugh Marsh said 'I lived in Leeds' of a dream.", 'Hugh Marsh', 'lives_at', 'Leeds', 'I lived in Leeds')).toBe(
+        'said by someone in a quote',
+      );
+    });
+
+    it('keeps an office, a home and a membership the sentence states in so many words', () => {
+      expect(tie('Hugh Marsh, clerk of the Wool Company, wrote it.', 'Hugh Marsh', 'works_for', 'Wool Company', 'clerk of the Wool Company')).toBe(
+        'kept',
+      );
+      expect(tie("Hugh Marsh's agent, Edwin Hale, wrote it.", 'Edwin Hale', 'works_for', 'Hugh Marsh')).toBe('kept');
+      expect(tie('He bought wool of Hugh Marsh of Leeds that day.', 'Hugh Marsh', 'lives_at', 'Leeds')).toBe('kept');
+      expect(tie('He met Hugh Marsh, a Leeds merchant, that day.', 'Hugh Marsh', 'lives_at', 'Leeds')).toBe('kept');
+      expect(tie('He met Hugh Marsh of the River Watch.', 'Hugh Marsh', 'member_of', 'River Watch')).toBe('kept');
+      const listed = 'With those other River Watch, Hugh Marsh and Edwin Hale, he rode.';
+      expect(tie(listed, 'Edwin Hale', 'member_of', 'River Watch')).toBe('kept');
+      expect(tie('He met two Leeds wool dealers, Hugh Marsh and Edwin Hale.', 'Edwin Hale', 'lives_at', 'Leeds')).toBe('kept');
+    });
+
+    it('drops a home or body that is only near, on the way, or part of a name', () => {
+      const shown = 'type not shown by the quote';
+      expect(tie('Hugh Marsh rode through Ferrol.', 'Hugh Marsh', 'lives_at', 'Ferrol')).toBe(shown);
+      expect(tie('He met Bess of Leeds.', 'Bess', 'lives_at', 'Leeds')).toBe(shown);
+      expect(tie('He read Hugh Dale of Leeds.', 'Hugh Dale of Leeds', 'lives_at', 'Leeds')).toBe(shown);
+      expect(tie('The will of Hugh Marsh is at Gate House.', 'Hugh Marsh', 'lives_at', 'Gate House')).toBe(shown);
+      expect(tie("Hugh Marsh liked Edwin Hale's agent.", 'Hugh Marsh', 'works_for', 'Edwin Hale')).toBe(shown);
+      expect(tie('The conquest by Hugh Marsh of Leeds was swift.', 'Hugh Marsh', 'lives_at', 'Leeds')).toBe(shown);
+      expect(tie('The report by Hugh Marsh of the River Watch was long.', 'Hugh Marsh', 'member_of', 'River Watch')).toBe(shown);
+      expect(tie('Like the merchant Hugh Marsh, citizens of Leeds paid.', 'Hugh Marsh', 'lives_at', 'Leeds')).toBe(shown);
+      expect(tie('Then Hugh Marsh, ambassador to Ferrol, came.', 'Hugh Marsh', 'works_for', 'Ferrol')).toBe(shown);
+      expect(tie('Then Hugh Marsh, partner of Edwin Hale, came.', 'Hugh Marsh', 'works_for', 'Edwin Hale')).toBe(shown);
+    });
   });
 
   it('reads a type written with its group, and a name written with its subkind', () => {
@@ -666,7 +775,7 @@ describe('nonFictionLinksAiStep', () => {
   };
 
   it('is the ties step of the story pipeline in id, slot and what it reads', () => {
-    expect(step).toMatchObject({ id: 'ties', version: 2, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
+    expect(step).toMatchObject({ id: 'ties', version: 3, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
     expect(step.sequential).toBeUndefined();
     expect(step.units(fakeStepContext(results))).toEqual([{ id: 'c1p1' }, { id: 'c2p1' }]);
     expect(step.units(fakeStepContext({ ...results, names: { c2p1: cast.names.get('c2p1') } }))).toEqual([{ id: 'c2p1' }]);

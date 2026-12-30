@@ -159,6 +159,13 @@ export interface NonFictionFrontLexicon {
   otherHands: readonly string[];
   /** What an attribution names when the hand is the author's ("preface by the author"). */
   ownHands: readonly string[];
+  /** What follows an introduction word when it introduces an edition ("preface to the second edition"): the openings, then the words. */
+  editionOpenings: readonly string[];
+  editionWords: readonly string[];
+  /** Titles of the lists printed before the first chapter, beside the contents. */
+  lists: readonly string[];
+  /** Phrases of a paragraph in which an author thanks people and firms. */
+  thanks: readonly string[];
 }
 
 export const NON_FICTION_FRONT: NonFictionFrontLexicon = {
@@ -166,4 +173,57 @@ export const NON_FICTION_FRONT: NonFictionFrontLexicon = {
   attributions: ['by'],
   otherHands: ["editor's", "editors'", "translator's", "translators'", "publisher's", "publishers'", 'editorial', 'biographical', 'critical'],
   ownHands: ['the author', 'the authors', "author's", "authors'"],
+  editionOpenings: ['to the', 'to this', 'for the'],
+  editionWords: ['edition', 'printing', 'impression'],
+  lists: ['list of illustrations', 'list of plates', 'list of figures', 'list of maps', 'list of tables', 'list of abbreviations', 'illustrations'],
+  thanks: [
+    'my thanks',
+    'our thanks',
+    'i thank',
+    'we thank',
+    'i have to thank',
+    'i have also to thank',
+    'i wish to thank',
+    'i would like to thank',
+    'i should like to thank',
+    'i am grateful to',
+    'we are grateful to',
+    'my gratitude',
+    'our gratitude',
+    'i am indebted to',
+    'we are indebted to',
+    'my debt to',
+    'kind permission',
+  ],
 };
+
+/**
+ * The words that number a chapter in its heading ("Chapter IV", "IV. fejezet"), written as
+ * `foldTitle` folds them. A book whose headings use none of them has its chapters told by its
+ * contents titles alone.
+ */
+export const NON_FICTION_CHAPTER = {
+  words: ['chapter', 'chap', 'lecture', 'capitulo', 'fejezet'],
+  numbers: [
+    'one',
+    'two',
+    'three',
+    'four',
+    'five',
+    'six',
+    'seven',
+    'eight',
+    'nine',
+    'ten',
+    'eleven',
+    'twelve',
+    'thirteen',
+    'fourteen',
+    'fifteen',
+    'sixteen',
+    'seventeen',
+    'eighteen',
+    'nineteen',
+    'twenty',
+  ],
+} as const;

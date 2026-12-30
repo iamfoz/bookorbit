@@ -432,6 +432,9 @@ export function joinedWording(
 
 const OPEN_QUOTES = '["\u201C\u2018\u00AB]';
 const QUOTE_AFTER = /^[.,;:!?]?\s*["\u201D\u2019\u00BB]/u;
+/** A straight single quote is also an apostrophe: it opens only after a space or a bracket, and closes only before no letter. */
+const SINGLE_QUOTE_BEFORE = /(?:^|[\s([\u2014-])'$/u;
+const SINGLE_QUOTE_AFTER = /^[.,;:!?]?'(?![\p{L}\p{N}])/u;
 
 /**
  * A test for whether a text marks a wording as a term at one place: it stands in quotation marks,
@@ -455,6 +458,7 @@ export function termMarks(text: string, lexicon: NonFictionLexicon, cast: NonFic
   return ([start, end]) => {
     const before = text.slice(Math.max(0, start - 60), start);
     if (quoteBefore.test(before) && QUOTE_AFTER.test(text.slice(end, end + 4))) return true;
+    if (SINGLE_QUOTE_BEFORE.test(before) && SINGLE_QUOTE_AFTER.test(text.slice(end, end + 4))) return true;
     return announced.has(start) || !!cast.termMark?.test(before);
   };
 }
@@ -533,7 +537,7 @@ const DEFINITION_REACH = 80;
 const DEFINITION_SLACK = 40;
 const SENTENCE_END = /[.!?;]["\u201D\u2019\u00BB)]?\s+/gu;
 /** Whether what follows a term ends the clause there, so that the term is all of its predicate. */
-export const PREDICATE_ENDS = /^["\u201D\u2019\u00BB]?\s*(?:[.,;:!?)\u2014]|$)/u;
+export const PREDICATE_ENDS = /^["'\u201D\u2019\u00BB]?\s*(?:[.,;:!?)\u2014]|--|$)/u;
 
 export type NonFictionDefinitionDropReason =
   'not-in-passage' | 'in-a-note' | 'too-long' | 'paragraph-does-not-name-it' | 'only-the-term' | 'no-defining-predicate' | 'reported-doctrine';
@@ -543,6 +547,11 @@ function sentenceStarts(text: string, at: number): { own: number; previous: numb
   const line = text.lastIndexOf('\n', at - 1) + 1;
   const starts = [line, ...[...text.slice(line, at).matchAll(SENTENCE_END)].map((match) => line + match.index + match[0].length)];
   return { own: starts[starts.length - 1], previous: starts[Math.max(0, starts.length - 2)] };
+}
+
+/** Where the sentence that holds a place starts. */
+export function sentenceStart(text: string, at: number): number {
+  return sentenceStarts(text, at).own;
 }
 
 /**
@@ -576,7 +585,8 @@ export function subjectOfClause(text: string, start: number, link: string, cues:
 /**
  * Whether quoted words define a term. The term has to be what is defined: the subject of a linking
  * word whose predicate is quoted ("X means ...", "By X is meant ..."), named before a colon, a comma
- * or "namely" with what it is after it, or named last, after a naming word or as the whole predicate
+ * or "namely" with what it is after it, named by a word before it and described right after ("those
+ * called X, who were ..."), or named last, after a naming word or as the whole predicate
  * ("... is called X", "whatever does this is X", "... This is the so-called X"). A quote may also open with
  * "It is" where the sentence before ends with the term. A predicate that only denies, only judges
  * the term ("a legitimate ...") or only puts something in its class ("this is an X") defines
@@ -614,12 +624,17 @@ export function definesTerm(
   for (const [start, end] of terms) {
     if (start < to) {
       const rest = text.slice(end, to);
-      const link = cues.link.exec(rest);
+      const relative = cues.naming.test(text.slice(Math.max(opening, start - DEFINITION_REACH), start)) ? cues.relative.exec(rest) : null;
+      const link = relative ?? cues.link.exec(rest);
       const apposition = cues.apposition.exec(rest);
       const cue = link ?? cues.apart.exec(rest) ?? (apposition && (end > from || end + apposition[0].length === from) ? apposition : null);
       const at = end + (cue?.[0].length ?? 0);
       const near = end <= from ? from - at <= DEFINITION_SLACK && from - end <= DEFINITION_REACH : start >= from;
-      if (cue && near && (!link || (states(at) && subjectOfClause(text, start, text.slice(end, Math.max(at, from)), cues, cast)))) {
+      if (
+        cue &&
+        near &&
+        (!link || (states(at) && (relative !== null || subjectOfClause(text, start, text.slice(end, Math.max(at, from)), cues, cast))))
+      ) {
         if (enough(said(Math.max(at, from), to), same ? 1 : undefined)) return null;
       }
     }
@@ -635,7 +650,9 @@ export function definesTerm(
       if (!cue || cues.emptySubject.test(before.slice(0, cue.index))) continue;
       if (cue === equative && equative[1] && !cues.genericSubject.test(text.slice(from, to))) continue;
       const loose = contentWords(before.slice(0, cue.index), cast);
-      if (start >= to ? loose.length === 0 : enough(loose, cue === identity ? 1 : undefined)) return null;
+      // "stories (known as X)": the bracket glosses the word right before it.
+      const bracketed = cue === naming && before.slice(0, cue.index).trimEnd().endsWith('(');
+      if (start >= to ? loose.length === 0 : enough(loose, cue === identity || bracketed ? 1 : undefined)) return null;
     }
   }
   return 'no-defining-predicate';
@@ -840,7 +857,7 @@ function bookOf(subject: StoryGuideSubject): NamesBook {
 export function nonFictionNamesAiStep(): AiStep<StoryGuideSubject> {
   return {
     id: 'names',
-    version: 3,
+    version: 4,
     slot: 'fast',
     dependsOn: ['text'],
     units: (ctx) => textResult(ctx).passages.map((passage) => ({ id: passage.id })),

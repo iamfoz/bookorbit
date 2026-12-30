@@ -477,7 +477,6 @@ describe('an invented book with notes, a notes section and a bibliography', () =
       c2: {
         claim: 'Stewardship by users protects a commons.',
         support: 'The Field Club kept its meadow.',
-        link: 'This answers the danger of open access.',
       },
       c3: { claim: '', support: 'The Field Club wrote rules.', link: '' },
     },
@@ -544,7 +543,7 @@ describe('an invented book with notes, a notes section and a bibliography', () =
     expect(entityOf(run.payload, 'Ada Marsh').defined).toBeUndefined();
   });
 
-  it('keeps only literal ties of the five types, each between ends that fit', () => {
+  it('keeps only literal ties of the listed types, each between ends that fit', () => {
     expect(run.payload.ties.map((tie) => tie.key).sort()).toEqual([
       'ada-marsh|lives_at|port-ellery',
       'ada-marsh|member_of|field-club',
@@ -555,7 +554,7 @@ describe('an invented book with notes, a notes section and a bibliography', () =
     const why = (type: string, b: string) => dropped.find((item) => item.type === type && item.b === b)?.reason;
     expect(why('owns', 'Hollin Institute')).toBe('type not on the list');
     expect(why('enemy_of', 'Ada Marsh')).toBe('type not on the list');
-    expect(why('spouse_of', 'Ada Marsh')).toBe('type not on the list');
+    expect(why('spouse_of', 'Ada Marsh')).toBe('type not shown by the quote');
     expect(why('works_for', 'Tobias Wren')).toBe('name not in the cast');
     expect(dropped.some((item) => item.quote.startsWith('Marsh kept a cottage') && item.reason === 'quote not in the passage')).toBe(true);
     expect(dropped.some((item) => item.a === 'Hollin Institute' && item.type === 'lives_at')).toBe(true);
@@ -597,7 +596,7 @@ describe('an invented book with notes, a notes section and a bibliography', () =
       },
       {
         through: { s: 2, end: true },
-        text: 'Stewardship by users protects a commons. The Field Club kept its meadow. This answers the danger of open access.',
+        text: 'Stewardship by users protects a commons. The Field Club kept its meadow.',
         claim: 'Stewardship by users protects a commons.',
       },
     ]);
@@ -816,12 +815,10 @@ describe('On Liberty, the first three sections, with hand-written answers', () =
       c1: {
         claim: 'Society may interfere with a person only to prevent harm to others.',
         support: 'The tyranny of the majority is the new danger.',
-        link: '',
       },
       c2p1: {
         claim: 'Silencing an opinion assumes infallibility.',
         support: 'Socrates was condemned by an honest tribunal.',
-        link: 'It applies the principle of the first chapter.',
       },
       c2p2: [
         { claim: 'Truth does not always survive persecution, as Rousseau would later show.', support: '', link: '' },
@@ -907,13 +904,13 @@ describe('On Liberty, the first three sections, with hand-written answers', () =
     expect(measure(card, 'reference.author-ties.found')).toMatchObject({ value: 0, of: 3 });
   });
 
-  it('drops every wrong tie: an unknown type, a family type, ends the quote does not name, a quote the passage does not hold', () => {
+  it('drops every wrong tie: an unknown type, a family type of no people, ends the quote does not name, a quote the passage does not hold', () => {
     const result = run.results.ties.get('c1p1') as NonFictionTiesResult;
     const dropped = [...result.dropped, ...result.droppedLinks];
     const why = (a: string, type: string) => dropped.find((item) => item.a === a && item.type === type)?.reason;
     expect(why('Mill', 'works_for')).toBe('name not in the cast');
     expect(why('Greece', 'enemy_of')).toBe('type not on the list');
-    expect(why('Liberty of the Will', 'sibling_of')).toBe('type not on the list');
+    expect(why('Liberty of the Will', 'sibling_of')).toBe('type not shown by the quote');
     expect(why('Wilhelm Von Humboldt', 'lives_at')).toBe('a side is not named near the quote');
     expect(why('Wilhelm Von Humboldt', 'works_for')).toBe('a side is not named near the quote');
     expect(why('Civil, or Social Liberty', 'part_of')).toBe('quote not in the passage');

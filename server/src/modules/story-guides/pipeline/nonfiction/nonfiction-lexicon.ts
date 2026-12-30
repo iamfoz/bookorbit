@@ -37,6 +37,10 @@ export interface NonFictionLexicon {
   cueDenied: { before: RegExp; after: RegExp } | null;
   /** Per link type, how an entry's own text may state a checked link, with `{name}` for the other end: `a` on the side of a, `b` on the side of b. */
   linkPhrases: Partial<Record<StoryGuideLinkType, { a: string; b: string }>>;
+  /** What shows a tie by where its two ends stand in a sentence, marked as `LINK_END_A` and `LINK_END_B`. A tie of family is shown only so. */
+  tieStructures: Partial<Record<StoryGuideNonFictionTieType, readonly RegExp[]>>;
+  /** Words of someone who speaks of themselves or to another; null without cue words. */
+  addressed: RegExp | null;
   /** Words that tell a reader nothing in a line, because they point at something the line does not hold; null without cue words. */
   vagueLine: RegExp | null;
 }
@@ -66,6 +70,17 @@ const EN_DEFINITION_CUE =
 
 const EN_NAME_ENDINGS = "'s|s|es";
 
+/** Structures whose words are read as written, so that a capital shows a name; each end is the whole of a name, never "{b}'s". */
+function namedStructures(templates: readonly string[], symmetric = false): RegExp[] {
+  const whole = (template: string) => template.replace(/(\{[ab]\})(?!'s)/gu, "$1(?!'s)");
+  const build = (template: string, a: string, b: string) => new RegExp(whole(template).replaceAll('{a}', a).replaceAll('{b}', b), 'u');
+  return templates.flatMap((template) => [build(template, LINK_END_A, LINK_END_B), ...(symmetric ? [build(template, LINK_END_B, LINK_END_A)] : [])]);
+}
+
+function eitherCase(pattern: string): string {
+  return pattern.replace(/(?<=[(|])\p{Ll}(?=\p{Ll}{2,})/gu, (letter) => `[${letter.toUpperCase()}${letter}]`);
+}
+
 const EN_TIE_CUES: Record<StoryGuideNonFictionTieType, RegExp> = {
   member_of: cue(`members?|membership|belong${W}|join${W}|adherents?|disciples?|followers?|fellows?|elected|enrolled|ranks`),
   works_for: cue(
@@ -76,6 +91,103 @@ const EN_TIE_CUES: Record<StoryGuideNonFictionTieType, RegExp> = {
   ),
   teaches: cue(`teach${W}|taught|tutor${W}|pupils?|students?|disciples?|mentor${W}|instruct${W}|master|apprentice${W}`),
   lives_at: cue(`liv(?:e|es|ed|ing)|resid${W}|dwel${W}|home|settled|inhabit${W}|lodg${W}`),
+  parent_of: cue('sons?|daughters?|child(?:ren)?|father|mother'),
+  spouse_of: cue('wife|husband|widow(?:er)?|married'),
+  sibling_of: cue('brothers?|sisters?'),
+  betrothed_to: cue('betrothed|affianced|engaged'),
+};
+
+const EN_FAMILY_NAMED = '(?:(?:called|named)\\s+)?[\'"\u2018\u201C]?(?:the\\s+)?';
+/** After "his wife, " a name is hers only where it closes: in "after losing his wife, Hugh left" it starts the next clause. */
+const EN_NAME_CLOSES = '(?=[\'"\u2019\u201D]?\\s*(?:[,.;:!)\\]]|--|$))';
+const EN_LAST_LISTED = '(?<=(?<!\\p{L})and\\s+[^\\s,]*)';
+const EN_FAMILY_WORDS =
+  `(?:(?!(?:of|to|and|or|with|for|by|in|not|never|no|nearly|almost|would|might|had|step|foster|god|alleged|supposed|reputed|putative|pretended|so-called|spiritual|intellectual|honorary|like)${WORD_EDGE})` +
+  '\\p{Ll}[\\p{Ll}-]*\\s+)';
+/** The end of a word of kin: "son-in-law" and "son's friend" are someone else. */
+const EN_KIN_EDGE = "(?!\\p{L}|-|['\u2019]s)";
+interface EnKin {
+  one: string;
+  many: string;
+}
+const EN_CHILD: EnKin = { one: '(?:son|daughter|child)', many: '(?:sons|daughters|children)' };
+const EN_PARENT: EnKin = { one: '(?:father|mother)', many: 'parents' };
+const EN_SPOUSE: EnKin = { one: '(?:wife|husband|widow|widower)', many: '(?:wives|husbands)' };
+const EN_SIBLING: EnKin = { one: '(?:brother|sister)', many: '(?:brothers|sisters)' };
+const EN_BETROTHED = '(?:betrothed|affianced|engaged)(?![\\p{L}-])';
+/** Other names of a list before the one a structure asks for: "Hugh, Gilbert and ". */
+const EN_LISTED = "(?:\\p{Lu}[\\p{L}'-]*(?:\\s+\\p{Lu}[\\p{L}'-]*)?(?:,\\s*(?:and\\s+)?|\\s+and\\s+)){0,6}";
+/** Words of kin and the name after them: a single relative is the very next name, several may be a list. */
+const relativeNamed = ({ one, many }: EnKin, name: string) =>
+  `(?:(?:${one}${EN_KIN_EDGE}|${many}${EN_KIN_EDGE})\\s+${EN_FAMILY_NAMED}${name}|${one}${EN_KIN_EDGE},\\s+${EN_FAMILY_NAMED}${name}${EN_NAME_CLOSES}|` +
+  `${many}${EN_KIN_EDGE}[,\\s]+${EN_FAMILY_NAMED}${EN_LISTED}(?:${EN_LAST_LISTED}${name}|${name}(?:${EN_NAME_CLOSES}|(?=\\s+and\\s))))`;
+/** Someone a sentence speaks of without a name, for whom "his" could stand. */
+const EN_SOMEONE = `(?<!\\p{L})(?:king|queen|prince|princess|emperor|empress|duke|duchess|earl|count|baron|lord|lady|knight|pope|priest|monk|nun|man|woman|boy|girl|friend|neighbour|neighbor|master|mistress|patron|rival|son|daughter|father|mother|wife|husband|brother|sister|uncle|aunt|cousin|nephew|niece|bishop|abbot|captain|governor|servant|merchant)s?(?!\\p{L})`;
+/** From a name to "his" or "her" with nobody between that it could stand for, but for what the name's own aside holds. */
+const EN_WHOSE =
+  `(?:,\\s+(?:a|an|the|then|now|once)\\s[^,.;!?]{1,50},)?(?:\\s+and|(?<!(?<!\\p{L})(?:[Hh]e|[Ss]he)(?!\\p{L})[^.;!?]{0,200})(?<whose>(?:(?!${EN_SOMEONE}|(?<!\\p{L})and\\s+(?:his|her)\\s)[^\\p{Lu}.;!?]){0,80}?))` +
+  '\\s*(?<!\\p{L})(?:his|her)\\s+[\'"\u2018\u201C]?';
+
+const relativeOf = (kin: EnKin, first: string, second: string) => [
+  `${first}'s\\s+${EN_FAMILY_WORDS}{0,3}${relativeNamed(kin, second)}`,
+  `${second}(?:,|\\s+(?:is|was))\\s+(?:${first}'s\\s+${EN_FAMILY_WORDS}{0,3}${kin.one}${EN_KIN_EDGE}|${EN_FAMILY_WORDS}{0,4}${kin.one}\\s+of\\s+(?:the\\s+)?${first})`,
+  `${first}${EN_WHOSE}${EN_FAMILY_WORDS}{0,3}${relativeNamed(kin, second)}`,
+];
+
+const EN_OFFICE =
+  '(?:archbishop|bishop|abbot|abbess|prior|prioress|dean|canon|chaplain|recorder|notary|secretary|clerk|steward|bailiff|agent|factor|apprentice|servant|squire|' +
+  'lieutenant|captain|commander|professor|lecturer|librarian|physician|surgeon|ambassador|envoy|legate|minister|chancellor|treasurer|governor|mayor|sheriff|' +
+  'editor|curator|director|manager|assistant|assistants)(?![\\p{L}-])';
+/** "Ambassador to France" serves another country than France. */
+const EN_SENT_TO = '(?:ambassador|envoy|legate|minister)';
+const EN_TRADE =
+  '(?:citizen|merchant|clothier|mercer|draper|weaver|farmer|burgess|resident|inhabitant|dealer|banker|printer|bookseller|baker|brewer|butcher|smith|carpenter|mason)(?:s(?=,)|(?![\\p{L}-]))';
+/** "The conquest by Hugh Marsh of Leeds": what follows "of" belongs to another word. */
+const EN_NOT_BY = '(?<!(?<!\\p{L})by\\s+(?:\\p{L}+\\.?\\s+)?)';
+const EN_ARTICLES_AND = `(?:(?:a|an|the|then|later|formerly|once|now)\\s+){0,2}${EN_FAMILY_WORDS}{0,2}`;
+
+const EN_TIE_STRUCTURES: Partial<Record<StoryGuideNonFictionTieType, readonly RegExp[]>> = {
+  parent_of: namedStructures([
+    ...relativeOf(EN_CHILD, '{a}', '{b}'),
+    ...relativeOf(EN_PARENT, '{b}', '{a}'),
+    `{a}(?:\\s+and\\s+(?:the\\s+)?(?:\\p{Lu}\\S*\\s*){1,4})?\\s+(?:had|has)\\s+${EN_FAMILY_WORDS}{1,4}` +
+      `(?:${EN_CHILD.many},\\s+${EN_LISTED}${EN_FAMILY_WORDS}{1,3}){0,3}${relativeNamed(EN_CHILD, '{b}')}`,
+  ]),
+  spouse_of: namedStructures(
+    [
+      ...relativeOf(EN_SPOUSE, '{a}', '{b}'),
+      `{a},?\\s+(?:who\\s+)?${EN_FAMILY_WORDS}?married\\s+(?!to\\s)${EN_FAMILY_WORDS}{0,5}{b}(?!\\s+(?:to\\s|and\\s+\\p{Lu}))`,
+      `{a}\\s+(?:is|was)\\s+married\\s+to\\s+${EN_FAMILY_WORDS}{0,3}{b}`,
+      `{a}\\s+(?:had|has)\\s+a\\s+${EN_FAMILY_WORDS}{0,2}${relativeNamed(EN_SPOUSE, '{b}')}`,
+    ],
+    true,
+  ),
+  sibling_of: namedStructures(
+    [...relativeOf(EN_SIBLING, '{a}', '{b}'), `(?<!(?:his|her|their|'s)\\s+(?:\\p{Ll}+\\s+)?)(?<!\\p{L})(?:brothers|sisters)\\s+{a}\\s+and\\s+{b}`],
+    true,
+  ),
+  betrothed_to: namedStructures(
+    [
+      `{a}\\s+(?:is|was|had\\s+been)\\s+${EN_BETROTHED}\\s+to\\s+${EN_FAMILY_WORDS}{0,3}{b}`,
+      `{a}(?:,|\\s+(?:is|was))\\s+{b}'s\\s+${EN_FAMILY_WORDS}{0,2}${EN_BETROTHED}\\s+(?:bride|wife|husband)`,
+    ],
+    true,
+  ),
+  works_for: namedStructures([
+    `{a}(?:,|\\s+(?:is|was|became))\\s+${EN_ARTICLES_AND}${eitherCase(EN_OFFICE)}(?:\\s+and\\s+\\p{Ll}+)?\\s+(?:of|(?<!${eitherCase(EN_SENT_TO)}\\s+)(?:to|at)|for)\\s+(?:the\\s+)?{b}`,
+    `{a}(?:,|\\s+(?:is|was|became))\\s+{b}'s\\s+${EN_FAMILY_WORDS}{0,3}${EN_OFFICE}`,
+    `{b}'s\\s+${EN_FAMILY_WORDS}{0,3}${EN_OFFICE}[,\\s]+${EN_LISTED}{a}`,
+  ]),
+  lives_at: namedStructures([
+    `${EN_NOT_BY}{a}\\s+of\\s+{b}`,
+    `{a},\\s+${EN_ARTICLES_AND}(?:${EN_TRADE}\\s+and\\s+)?${EN_TRADE},?\\s+(?:of|in)\\s+{b}`,
+    `{a},\\s+(?:a|an|the)\\s+{b}\\s+${EN_FAMILY_WORDS}{0,2}${EN_TRADE}`,
+    `{b}\\s+${EN_FAMILY_WORDS}{0,2}${EN_TRADE},\\s+${EN_LISTED}{a}`,
+  ]),
+  member_of: namedStructures([
+    `${EN_NOT_BY}{a}\\s+of\\s+the\\s+{b}`,
+    `(?<!\\p{L})(?:those|these|other|two|three|four|five)\\s+(?:other\\s+)?{b},\\s+${EN_LISTED}{a}`,
+  ]),
 };
 
 const EN_LINK_CUES: Record<StoryGuideLinkType, RegExp> = {
@@ -106,6 +218,11 @@ const EN_LINK_CUES: Record<StoryGuideLinkType, RegExp> = {
 };
 
 const EN_PREPOSITIONS = 'of|on|upon|to|against|about|from|with|in|at|for|by|over|after|before|between|among|under';
+/** "my son", "your servant": someone says it to someone. Not "the US", "Henry I" or "the mine". */
+const EN_ADDRESSED = new RegExp(
+  `${WORD_EDGE}(?:me|us|[Mm]y|[Ww]e|[Oo]ur|[Yy]ou|[Yy]our|[Tt]hy|thee|(?<!\\p{Lu}[\\p{L}'\u2019-]*\\s+)I)${WORD_EDGE}`,
+  'u',
+);
 const EN_NO_CONTRAST = 'only|merely|just|simply|solely|alone|also|even';
 const EN_WRITING =
   'books?|works?|essays?|treatises?|papers?|articles?|volumes?|poems?|pamphlets?|tracts?|dialogues?|stud(?:y|ies)|lectures?|memoirs?';
@@ -199,6 +316,8 @@ export function nonFictionLexicon(language: string | null | undefined): NonFicti
       termStop: new Set([...story.pronouns, ...story.calendar, ...story.connectives, ...(supported ? EN_CONNECTIVES : [])]),
       nameEndings: supported ? EN_NAME_ENDINGS : '',
       tieCues: supported ? EN_TIE_CUES : {},
+      tieStructures: supported ? EN_TIE_STRUCTURES : {},
+      addressed: supported ? EN_ADDRESSED : null,
       linkCues: supported ? EN_LINK_CUES : {},
       linkStructures: supported ? EN_LINK_STRUCTURES : {},
       cueDenied: supported ? EN_CUE_DENIED : null,

@@ -10,7 +10,8 @@ import {
 
 import { TIE_QUOTES, assembleStoryGuide, type AssembleDropped, type AssembleInput, type AssemblePlaced } from '../assemble-step';
 import { citationSpans } from '../../text/citations';
-import { nameKey, namePattern, startsUpper } from '../name-text';
+import { StoryAnchors } from '../anchors';
+import { nameKey, namePattern } from '../name-text';
 import { passageOrder } from '../step-context';
 import type { PassageSpan, StoryMergedEntity } from '../story-guide.types';
 import { nonFictionCastLexicon } from './nonfiction-cast-lexicon';
@@ -25,7 +26,7 @@ export const DEFINITION_ANCHORS = 3;
 export interface NonFictionAssembleInput extends AssembleInput {
   /** The book's title, which names the book and not the idea it has in it. */
   title?: string;
-  text: AssembleInput['text'] & Partial<Pick<NonFictionTextResult, 'noteRanges'>>;
+  text: AssembleInput['text'] & Partial<Pick<NonFictionTextResult, 'noteRanges' | 'backMatter'>>;
   merge: AssembleInput['merge'] & Partial<Pick<NonFictionMergeResult, 'subkinds' | 'definitions'>>;
   ties: Iterable<AssembleInput['ties'] extends Iterable<infer Tie> ? Tie & Partial<Pick<NonFictionTiesResult, 'links'>> : never>;
   summaries: Iterable<AssembleInput['summaries'] extends Iterable<infer Summary> ? Summary & Partial<Pick<NonFictionSummaryResult, 'claim'>> : never>;
@@ -53,14 +54,41 @@ function inReadingOrder(names: readonly StoryGuideName[], sectionOrder: Readonly
     .map((item) => item.name);
 }
 
+/**
+ * Moves what holds from the end of a section up to the last words of the chapter in it, where the
+ * section goes on with matter that is no part of the guide: a reader who stops at the notes has
+ * read the chapter.
+ */
+function endBeforeBackMatter(payload: StoryGuidePayloadV1, input: NonFictionAssembleInput): void {
+  const cut = new Set((input.text.backMatter ?? []).map((item) => item.s));
+  const ends = new Map<number, StoryGuideAnchor>();
+  for (const chapter of input.text.chapters.filter((item) => cut.has(item.s))) {
+    const parts = [...chapter.parts, { part: chapter.parts.length + 1, start: chapter.end, end: chapter.end }];
+    const text = { ...input.text, chapters: [{ ...chapter, parts }] };
+    const end = new StoryAnchors(text, input.raw).through({ chapter: chapter.number, part: chapter.parts.length });
+    if (end) ends.set(chapter.s, end);
+  }
+  if (ends.size === 0) return;
+  const move = (value: unknown): void => {
+    if (value === null || typeof value !== 'object') return;
+    const item = value as { through?: StoryGuideAnchor };
+    if (item.through && 'end' in item.through) item.through = ends.get(item.through.s) ?? item.through;
+    Object.values(value).forEach(move);
+  };
+  move(payload);
+}
+
 type Span = { start: number; end: number };
+
+/** A shorter name ("law", "M") meets other words of its letters too often to be looked for in passages that did not list it. */
+export const MIN_MOVED_LETTERS = 4;
 
 /**
  * Better places for the names of an idea, by name: its own name at its first use in the kept text
  * as a word of its own, where the names step found it only later, and a name that step found in a
  * heading or inside a longer name at its first use of its own in that passage, if it has one. A name
- * found with a capital inside a sentence ("the State") is looked for with one: "a state of things"
- * is another word.
+ * of one word that only a capital marks inside a sentence ("the State"), or that is a function word,
+ * or that is very short, stays where the names step found it: elsewhere it can be another word.
  */
 function firstUses(input: NonFictionAssembleInput): Map<number, Map<string, PassageSpan>> {
   const { text, merge, review } = input;
@@ -101,13 +129,8 @@ function firstUses(input: NonFictionAssembleInput): Map<number, Map<string, Pass
     const adjective = !/\s/u.test(name) && !!cast.adjectiveEnding?.test(name.toLowerCase());
     const taken = (passage: (typeof text.passages)[number], { start, end }: Span) =>
       [...shut(passage), ...longer.flatMap((other) => matches(other, passage.text))].some((span) => span.start <= start && end <= span.end);
-    const first = (passage: (typeof text.passages)[number], capital = false) =>
-      matches(pattern, passage.text).find(
-        (use) =>
-          !(capital && !startsUpper(passage.text.slice(use.start))) &&
-          !taken(passage, use) &&
-          !(adjective && beforeNoun(passage.text, [use.start, use.end], cast)),
-      );
+    const first = (passage: (typeof text.passages)[number]) =>
+      matches(pattern, passage.text).find((use) => !taken(passage, use) && !(adjective && beforeNoun(passage.text, [use.start, use.end], cast)));
     return { first, taken };
   };
   const spanOf = (passage: string, body: string, { start, end }: Span): PassageSpan => ({ passage, offset: start, text: body.slice(start, end) });
@@ -126,18 +149,22 @@ function firstUses(input: NonFictionAssembleInput): Map<number, Map<string, Pass
     }
     const own = nameKey(entity.name);
     const { first, taken } = usesOf(entity.name);
-    // A name that is also a function word ("the will") says nothing without its capital.
-    const capital =
+    const stays =
+      (own.match(/\p{L}/gu) ?? []).length < MIN_MOVED_LETTERS ||
       cast.functionWords.has(own) ||
       entity.names.some(({ key, at }) => {
         const passage = text.passages.find((item) => item.id === at.passage)!;
         const place = { start: at.offset, end: at.offset + at.text.length };
-        return key === own && !taken(passage, place) && capitalisedInside(passage.text, [place.start, place.end], cast);
+        return !/\s/u.test(own) && key === own && !taken(passage, place) && capitalisedInside(passage.text, [place.start, place.end], cast);
       });
+    if (stays) {
+      if (places.size > 0) found.set(id, places);
+      continue;
+    }
     const known = entity.names.map((name) => places.get(name.key) ?? name.at).reduce((best, at) => (before(at, best) ? at : best));
     for (const passage of text.passages) {
       if (order.get(passage.id)! > order.get(known.passage)!) break;
-      const use = first(passage, capital);
+      const use = first(passage);
       if (!use) continue;
       const at = spanOf(passage.id, passage.text, use);
       if (before(at, known)) places.set(own, at);
@@ -279,5 +306,6 @@ export function assembleNonFictionGuide(input: NonFictionAssembleInput): {
     const line = through && payload.summaries?.find((item) => item.text === result.text && sameAnchor(item.through, through));
     if (line) line.claim = result.claim;
   }
+  endBeforeBackMatter(payload, input);
   return { payload, dropped, placed };
 }

@@ -182,6 +182,19 @@ describe('writeNonFictionProfiles', () => {
   const later = nonFictionLaterNames(0, cast.text, cast.merge);
   const through = { chapter: 1, part: null };
 
+  it('gives each entry of one name its own profile, by the name it is listed under', async () => {
+    const named = [
+      { entity: 1, name: 'Tom', aliases: ['Tom'], current: null, joined: [] },
+      { entity: 2, name: "Tom (Marsh's son)", aliases: ['Tom'], current: null, joined: [] },
+    ];
+    const ctx = fakeStepContext({}, () => reply({ "Tom (Marsh's son)": 'A boy who rowed on the river.', Tom: 'A ship that carried wool.' }));
+    const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', named, later);
+    expect(result.profiles.map((item) => [item.entity, item.text])).toEqual([
+      [1, 'A ship that carried wool.'],
+      [2, 'A boy who rowed on the river.'],
+    ]);
+  });
+
   it('keeps a good profile of a term', async () => {
     const profile = 'A cue, a routine and a reward that follow one another. The book sets it against willpower.';
     const ctx = fakeStepContext({}, () => reply({ 'habit loop': profile, 'Clara Dunmore': 'Not a row of this unit.' }));

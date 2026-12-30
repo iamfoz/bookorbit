@@ -4,7 +4,7 @@ import { ENGLISH_STORY_LEXICON, FRENCH_STORY_LEXICON } from '../story-lexicon';
 import { LINK_END_A as A, LINK_END_B as B, nonFictionLexicon } from './nonfiction-lexicon';
 
 describe('nonFictionLexicon', () => {
-  it('gives English a cue for each of the five tie types and for every link type', () => {
+  it('gives English a cue for each of the tie types and for every link type', () => {
     const lexicon = nonFictionLexicon('en');
     expect(lexicon.supported).toBe(true);
     expect(lexicon.story).toBe(ENGLISH_STORY_LEXICON);
@@ -23,6 +23,8 @@ describe('nonFictionLexicon', () => {
       const lexicon = nonFictionLexicon(language);
       expect(lexicon.supported).toBe(false);
       expect(lexicon.tieCues).toEqual({});
+      expect(lexicon.tieStructures).toEqual({});
+      expect(lexicon.addressed).toBeNull();
       expect(lexicon.linkCues).toEqual({});
       expect(lexicon.linkStructures).toEqual({});
       expect(lexicon.cueDenied).toBeNull();

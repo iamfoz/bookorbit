@@ -6,13 +6,16 @@ import { fakeStepContext } from '../step-context.testing';
 import type { StoryReviewResult } from '../story-guide.types';
 import { essayCast } from './nonfiction-book.testing';
 import {
+  EMPTY_ANSWER_ROWS,
   NEIGHBOUR_MIN_GROUPS,
   NON_FICTION_REVIEW_SYSTEM,
   applyNonFictionReview,
   nonFictionReviewAiStep,
   nonFictionReviewGroups,
   nonFictionReviewRequests,
+  nonFictionReviewRetries,
   walksTheList,
+  type NonFictionCastReviewResult,
 } from './nonfiction-review-step';
 
 /** A cast of bodies, a place and ideas that share no name. */
@@ -292,6 +295,65 @@ describe('joins of people a book cites by surname', () => {
     expect(review.undone).toEqual([{ member: id('Bentham'), into: id('Samuel Bentham'), reason: 'surname-alone' }]);
   });
 
+  it('keeps people the merge told apart as two, and joins a listed pair only when nothing speaks against it', () => {
+    const cast = essayCast(
+      {
+        c1p1: [
+          { name: 'Tom Marsh', subkind: 'person', what: 'a miller' },
+          { name: 'Tom', subkind: 'person', what: "Marsh's son" },
+          { name: 'Tom Dale', subkind: 'person', what: 'a weaver' },
+        ],
+        c2p1: [{ name: 'Tom', subkind: 'person', what: 'a boy at the fair' }],
+      },
+      undefined,
+      [['Tom Marsh had a son, Tom. Tom Dale wove.'], ['A boy called Tom sang.']],
+    );
+    const [son, boy] = cast.merge.entities.filter((entity) => entity.names.some((name) => name.key === 'tom') && !/Marsh$|Dale$/u.test(entity.name));
+    const listed = applyNonFictionReview(
+      [
+        { ids: [cast.id('Tom Marsh'), son.id], from: 1 },
+        { ids: [cast.id('Tom Dale'), boy.id], from: 2 },
+      ],
+      cast.merge,
+      cast.text,
+    );
+    expect(pairs(listed)).toEqual([[boy.id, cast.id('Tom Dale')]]);
+    expect(pairs(applyNonFictionReview([], cast.merge, cast.text))).toEqual([]);
+  });
+
+  it('keeps two relatives of one person apart, though the review lists them together', () => {
+    const cast = essayCast(
+      {
+        c1p1: [
+          { name: 'Tom Hale', subkind: 'person' },
+          { name: 'Tom Dale', subkind: 'person' },
+        ],
+        c2p1: [{ name: 'Tom', subkind: 'person', what: "Marsh's son" }],
+        c3p1: [{ name: 'Tom', subkind: 'person', what: "Marsh's brother" }],
+      },
+      undefined,
+      [['Tom Hale met Tom Dale.'], ['Marsh had a son, Tom.'], ['Marsh had a brother, Tom.']],
+    );
+    const toms = cast.merge.entities.filter((entity) => entity.passages[0] !== 'c1p1').map((entity) => entity.id);
+    expect(toms).toHaveLength(2);
+    const review = applyNonFictionReview([{ ids: toms, from: 2 }], cast.merge, cast.text);
+    expect(pairs(review)).toEqual([]);
+    expect(review.undone).toMatchObject([{ reason: 'namesakes' }]);
+  });
+
+  it('joins a first name to a full name when its description gives the surname', () => {
+    const joined = (what: string) => {
+      const { text, merge } = essayCast(
+        { c1p1: [{ name: 'Nicholas Marsh', subkind: 'person' }], c2p1: [{ name: 'Nicholas', subkind: 'person', what }] },
+        undefined,
+        [['Nicholas Marsh set out.'], ['Nicholas came home.']],
+      );
+      return pairs(applyNonFictionReview([], merge, text)).length + (2 - merge.entities.length);
+    };
+    expect(joined('the elder Marsh brother')).toBe(1);
+    expect(joined('the elder brother')).toBe(0);
+  });
+
   it('throws away an answer that walks down the list, keeps it in the result and joins only what the names show', () => {
     const { text, merge, id } = essayCast(
       {
@@ -332,7 +394,7 @@ describe('nonFictionReviewAiStep', () => {
 
   it('is the review step of the story pipeline in id, slot and what it reads', () => {
     const { text, merge } = essayCast();
-    expect(step).toMatchObject({ id: 'review', version: 3, slot: 'careful', dependsOn: ['text', 'merge'] });
+    expect(step).toMatchObject({ id: 'review', version: 4, slot: 'careful', dependsOn: ['text', 'merge'] });
     const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } });
     expect(step.units(ctx)).toEqual([{ id: 'cast' }]);
     expect(step.fingerprint(ctx, { id: 'cast' })).toMatch(/^[0-9a-f]{64}$/u);
@@ -355,6 +417,67 @@ describe('nonFictionReviewAiStep', () => {
     expect(ctx.requests[0].system).toBe(NON_FICTION_REVIEW_SYSTEM);
     expect(review.joins).toEqual([]);
     expect(review.cast.map((entity) => entity.name)).toEqual(merge.entities.map((entity) => entity.name));
+  });
+
+  /** A list long enough that no match at all is no answer: a town for each row, one written two ways, and a body. */
+  const long = () => {
+    const letter = (index: number) => String.fromCharCode(97 + index);
+    const towns = Array.from({ length: EMPTY_ANSWER_ROWS }, (_, index) => `Q${letter(index % 26)}${letter(Math.floor(index / 26))}xford`);
+    return essayCast(
+      {
+        c1p1: [{ name: 'Reform Club', subkind: 'organisation' }, ...towns.map((name) => ({ name, subkind: 'place' }))],
+        c2p1: [{ name: 'Reform Clubs', subkind: 'organisation' }],
+      },
+      undefined,
+      [[`The Reform Club met in ${towns.join(', in ')}.`], ['Two Reform Clubs were founded.']],
+    );
+  };
+
+  it('asks again, kind by kind, when a long list is answered with no match, and uses what that finds', async () => {
+    const { text, merge, id } = long();
+    const parts = nonFictionReviewRetries(
+      merge.entities.map((entity) => entity.id),
+      merge,
+      text,
+    );
+    expect(parts).toHaveLength(2);
+    const lines = parts.map((request) => request.user.split('\n').length).sort((a, b) => a - b);
+    expect(lines).toEqual([2, EMPTY_ANSWER_ROWS]);
+    const match = JSON.stringify({ groups: [{ ids: [id('Reform Club'), id('Reform Clubs')], from: 2 }] });
+    const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } }, (request) =>
+      request.user.split('\n').length === 2 ? match : JSON.stringify({ groups: [] }),
+    );
+    const review = (await step.run(ctx, { id: 'cast' })) as NonFictionCastReviewResult;
+    expect(ctx.requests).toHaveLength(3);
+    expect(review.empty).toEqual({ answers: 1, retries: 2, failed: 0 });
+    expect(review.joins.map((join) => [join.member, join.into])).toEqual([[id('Reform Clubs'), id('Reform Club')]]);
+  });
+
+  it('says so when what it asked again could not be read, and still joins what the names show', async () => {
+    const { text, merge } = long();
+    const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } }, (_, index) =>
+      index === 0 ? JSON.stringify({ groups: [] }) : 'no json',
+    );
+    const review = (await step.run(ctx, { id: 'cast' })) as NonFictionCastReviewResult;
+    expect(review.empty).toEqual({ answers: 1, retries: 2, failed: 2 });
+    expect(review.cast.length).toBeGreaterThan(EMPTY_ANSWER_ROWS);
+  });
+
+  it('finishes with what the names show when every part is answered with no match too', async () => {
+    const { text, merge } = long();
+    const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } }, () => JSON.stringify({ groups: [] }));
+    const review = (await step.run(ctx, { id: 'cast' })) as NonFictionCastReviewResult;
+    expect(ctx.requests).toHaveLength(3);
+    expect(review.empty).toEqual({ answers: 1, retries: 2, failed: 0 });
+    expect(review.cast.length).toBeGreaterThan(EMPTY_ANSWER_ROWS);
+  });
+
+  it('takes an empty answer for a short list as it is', async () => {
+    const { text, merge } = essayCast();
+    const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } }, () => JSON.stringify({ groups: [] }));
+    const review = (await step.run(ctx, { id: 'cast' })) as NonFictionCastReviewResult;
+    expect(ctx.requests).toHaveLength(1);
+    expect(review.empty).toBeUndefined();
   });
 
   it('leaves the unit out when its only batch cannot be read twice', async () => {
