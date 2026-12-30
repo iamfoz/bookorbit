@@ -17,6 +17,7 @@ import type { PassageSpan, StoryReviewResult, StoryTie, StoryTieDropReason } fro
 import type { StoryPassage, TextStepResult } from '../text-step';
 import { TIES_MAX_OUTPUT_TOKENS, TIES_SCHEMA, findQuote, nameTokens } from '../ties-step';
 import { LINK_END_A, LINK_END_B, nonFictionLexicon, type NonFictionLexicon } from './nonfiction-lexicon';
+import { insideQuotation, pronounSentences, pronounsOf, type PronounEntry } from './nonfiction-pronouns';
 import type { NonFictionTextResult } from './nonfiction-text-step';
 import type {
   NonFictionDroppedTie,
@@ -41,14 +42,27 @@ export const NON_FICTION_TIE_ENDS: Record<StoryGuideNonFictionTieType, { from: r
 };
 
 /** What a dropped tie or link failed that neither the story reasons nor the non-fiction details have a word for. */
-export type NonFictionLinkRule = 'cue negated' | 'an end is a minor entry' | 'family not stated of the two' | 'said by someone in a quote';
+export type NonFictionLinkRule =
+  | 'cue negated'
+  | 'an end is a minor entry'
+  | 'family not stated of the two'
+  | 'said by someone in a quote'
+  | 'stated the other way round'
+  | 'written by someone else'
+  | 'a fight and no argument'
+  | 'a contrast of two others'
+  | 'already kept from the same words';
 
 export type NonFictionCheckedDrop = NonFictionDroppedTie & { rule?: NonFictionLinkRule };
 
 /** A kept link. `reversed` marks one whose ends the model gave the other way round and whose type reads only one way for them. */
 export type NonFictionCheckedLink = NonFictionLink & { reversed?: true };
 
-export type NonFictionLinksResult = Omit<NonFictionTiesResult, 'dropped' | 'links' | 'droppedLinks'> & {
+/** A kept tie. `reversed` marks one of a parent and a child whom the model gave the other way round. */
+export type NonFictionCheckedTie = StoryTie & { reversed?: true };
+
+export type NonFictionLinksResult = Omit<NonFictionTiesResult, 'kept' | 'dropped' | 'links' | 'droppedLinks'> & {
+  kept: NonFictionCheckedTie[];
   dropped: NonFictionCheckedDrop[];
   links: NonFictionCheckedLink[];
   droppedLinks: NonFictionCheckedDrop[];
@@ -248,9 +262,10 @@ interface LinkEnd {
 
 /**
  * A sentence with `LINK_END_A` and `LINK_END_B` in place of the two ends, a possessive ending kept
- * after them, for the structures of the lexicon.
+ * after them, for the structures of the lexicon. A longer name of someone else that holds the name of
+ * an end stays as it is.
  */
-function markEnds(sentence: string, a: LinkEnd, b: LinkEnd, lexicon: NonFictionLexicon): string {
+function markEnds(sentence: string, a: LinkEnd, b: LinkEnd, lexicon: NonFictionLexicon, others: readonly string[] = []): string {
   const ending = lexicon.nameEndings ? `(${lexicon.nameEndings})?` : '()';
   const sides = [
     { end: a, mark: LINK_END_A },
@@ -258,10 +273,12 @@ function markEnds(sentence: string, a: LinkEnd, b: LinkEnd, lexicon: NonFictionL
   ];
   const put = (mark: string, tail: string | undefined) => mark + (tail === "'s" ? tail : '');
   let text = straight(sentence);
-  const full = sides.flatMap(({ end, mark }) => end.names.map((name) => ({ name: straight(name), mark })));
+  const full: { name: string; mark?: string }[] = sides.flatMap(({ end, mark }) => end.names.map((name) => ({ name: straight(name), mark })));
+  full.push(...others.map((name) => ({ name: straight(name) })));
+  const kept: string[] = [];
   for (const { name, mark } of full.sort((x, y) => y.name.length - x.name.length)) {
     const pattern = new RegExp(`(?<!${WORD_CHAR})${escapeRegExp(name)}${ending}(?!${WORD_CHAR})`, 'giu');
-    text = text.replace(pattern, (_all, tail: string | undefined) => put(mark, tail));
+    text = text.replace(pattern, (all: string, tail: string | undefined) => (mark ? put(mark, tail) : `\u0000${kept.push(all) - 1}\u0000`));
   }
   for (const { end, mark } of sides) {
     if (!end.person) continue;
@@ -274,7 +291,8 @@ function markEnds(sentence: string, a: LinkEnd, b: LinkEnd, lexicon: NonFictionL
     });
     text = text.replace(new RegExp(`${mark}(?:\\s+${mark})+`, 'gu'), mark);
   }
-  return text;
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\u0000(\d+)\u0000/gu, (_all, place: string) => kept[Number(place)]);
 }
 
 /** The words from `LINK_CUE_REACH` before the nearer pair of the two ends to as many after it, without the ends; empty when they lie too far apart. */
@@ -320,6 +338,7 @@ function tieStated(
   b: LinkEnd,
   cast: NonFictionLinksCast,
   lexicon: NonFictionLexicon,
+  sure = false,
 ): boolean {
   const patterns = lexicon.tieStructures[type] ?? [];
   if (patterns.length === 0) return false;
@@ -331,19 +350,122 @@ function tieStated(
   }
   const others = [...cast.namesOf].filter(([name, names]) => names !== a.names && names !== b.names && PEOPLE.has(cast.subkindOf.get(name)!));
   const alone = others.map(([name]) => nameKey(name)).filter((name) => !name.includes(' '));
-  const ambiguous = new Set([...[...ofA].filter((word) => ofB.has(word)), ...alone]);
-  const marked = markEnds(sentence, { ...a, ambiguous }, { ...b, ambiguous }, lexicon);
+  // "Hugh Marsh married again" says nothing of a Tom Marsh, though it holds his surname.
+  const whole = straight(sentence);
+  const own = new Set([...a.names, ...b.names].map(nameKey));
+  const inOthers = others.flatMap(([, names]) =>
+    names.filter((name) => /\s/u.test(name) && !own.has(nameKey(name)) && namePattern(straight(name)).test(whole)),
+  );
+  const ambiguous = new Set([
+    ...[...ofA].filter((word) => ofB.has(word)),
+    ...alone,
+    ...nameTokens(inOthers, lexicon.story),
+    ...[a, b].flatMap((end, index) => otherBearers(end, index === 0 ? LINK_END_A : LINK_END_B, whole, others, lexicon)),
+  ]);
+  // "The brothers Hugh and Edwin Marsh" as a name of the one still names the other.
+  const longer = inOthers.filter((name) => ![...own].some((key) => key.includes(' ') && ` ${nameKey(name)} `.includes(` ${key} `)));
+  const marked = markEnds(sentence, { ...a, ambiguous }, { ...b, ambiguous }, lexicon, longer);
   const otherNames = others.flatMap(([, names]) => names.map((name) => namePattern(name)));
   return patterns.some((pattern) => {
     const match = pattern.exec(marked);
     return (
       !!match &&
       // "Hugh wrote to Edwin about his brother": whose brother it is stays open.
-      !(match.groups?.whose !== undefined && otherNames.some((name) => name.test(marked.slice(0, match.index)))) &&
+      !(match.groups?.whose !== undefined && otherNames.some((name) => marked.slice(0, match.index).search(name) >= 0)) &&
       !lexicon.cueDenied?.before.test(marked.slice(0, match.index)) &&
-      !lexicon.cueDenied?.after.test(marked.slice(match.index + match[0].length))
+      !lexicon.cueDenied?.after.test(marked.slice(match.index + match[0].length)) &&
+      !(sure && lexicon.persons?.doubted.test(marked.slice(clauseStart(marked, match.index), match.index + match[0].length))) &&
+      !(sure && lexicon.persons?.doubtedAfter.test(marked.slice(match.index + match[0].length)))
     );
   });
+}
+
+/**
+ * The first names of a person that a sentence may use of someone else: the entry is not called by
+ * one alone, and another person of the passage bears it or the sentence names the entry first, as
+ * in "William Marsh stood godfather to William, son of Henry".
+ */
+function otherBearers(end: LinkEnd, mark: string, sentence: string, others: readonly [string, string[]][], lexicon: NonFictionLexicon): string[] {
+  if (!end.person) return [];
+  const called = new Set(end.names.map(nameKey));
+  const places = [mark, ...end.names.filter((name) => /\s/u.test(name)).map(straight)].flatMap((name) => {
+    const at = name === mark ? sentence.indexOf(mark) : sentence.search(namePattern(name, null, 'u'));
+    return at < 0 ? [] : [at];
+  });
+  const named = Math.min(...places);
+  const theirs = nameTokens(
+    others.flatMap(([, names]) => names),
+    lexicon.story,
+  );
+  const first = end.names.flatMap((name) => [...nameTokens([name], lexicon.story)].slice(0, -1));
+  return first.filter((word) => !called.has(word) && (theirs.has(word) || sentence.search(namePattern(word, null, 'iu')) >= named));
+}
+
+/** Where the clause of a place starts, a clause being what colons and semicolons part. */
+function clauseStart(text: string, at: number): number {
+  return Math.max(text.lastIndexOf(';', at - 1), text.lastIndexOf(':', at - 1)) + 1;
+}
+
+/**
+ * Whether the sentence of a quote states a tie of family with a "he" or "his" for one of the two,
+ * where the pronoun can stand for nobody else (see `pronounsOf`). The sentence is then read with
+ * that end in the pronoun's place, and nothing in its clause may make it a guess or a report.
+ */
+function tieStatedByPronoun(
+  type: StoryGuideNonFictionTieType,
+  block: string,
+  at: number,
+  [a, aEntity]: [LinkEnd, number],
+  [b, bEntity]: [LinkEnd, number],
+  cast: NonFictionLinksCast,
+  placement: Readonly<Record<string, number>>,
+  lexicon: NonFictionLexicon,
+  passage: string,
+): boolean {
+  if (!lexicon.persons) return false;
+  const sentence = pronounSentences(straight(block), lexicon).find(([from, to]) => from <= at && at < to);
+  if (!sentence) return false;
+  const entries: PronounEntry[] = [...cast.namesOf].map(([name, names]) => ({
+    name,
+    names,
+    subkind: cast.subkindOf.get(name)!,
+    entity: placement[nameKey(name)],
+  }));
+  const own = straight(block).slice(...sentence);
+  const pronouns = pronounsOf(block, sentence, entries, lexicon, passage).filter(({ entity }) => entity === aEntity || entity === bEntity);
+  return pronouns.some(({ start, end, possessive, entity }) => {
+    const mark = (entity === aEntity ? LINK_END_A : LINK_END_B) + (possessive ? "'s" : '');
+    return tieStated(type, own.slice(0, start) + mark + own.slice(end), a, b, cast, lexicon, true);
+  });
+}
+
+/** What shows that a cue is not said of the two ends of a link, though it stands beside them. */
+function misread(
+  type: string,
+  said: string,
+  marked: string,
+  target: StoryGuideSubkind,
+  cue: RegExp,
+  lexicon: NonFictionLexicon,
+): NonFictionLinkRule | undefined {
+  const words = lexicon.linkMisread;
+  if (!words) return undefined;
+  if (type === 'wrote' && !words.wroteIt.test(marked)) {
+    const others = [words.writtenBy.exec(said), words.titleBy.exec(marked)].map((match) => match?.groups?.who ?? '');
+    if (others.some((who) => /\p{Lu}/u.test(who) && !who.includes(LINK_END_A))) return 'written by someone else';
+  }
+  if (type === 'argues_against' && (target === 'person' || target === 'school')) {
+    if ([said, marked].some((text) => words.warfare.test(text)) && ![said, marked].some((text) => words.argument.test(text)))
+      return 'a fight and no argument';
+  }
+  if (type === 'contrasts_with') {
+    const match = words.contrastOf.exec(said);
+    const pair = match?.groups?.pair ?? '';
+    const both = pair.includes(LINK_END_A) && pair.includes(LINK_END_B);
+    if (match && !both && !words.pointsBack.test(pair) && !cue.test(said.replace(match[0], ' ').replace(words.contrastAlone, ' ')))
+      return 'a contrast of two others';
+  }
+  return undefined;
 }
 
 function overlapsAny(start: number, end: number, ranges: readonly { start: number; end: number }[]): boolean {
@@ -366,6 +488,10 @@ function overlapsAny(start: number, end: number, ranges: readonly { start: numbe
  *
  * A tie is also shown by a structure of the lexicon over the sentence, and one of family only so (see
  * `tieStated`). A quote someone says of themselves or to another shows no tie unless it names both.
+ * One of family may name an end by "he" or "his" where nobody else can be meant (see
+ * `tieStatedByPronoun`), and a parent and a child given the wrong way round are turned. Work and
+ * teaching the sentence states from b to a are dropped, and so is a link whose cue is said of others
+ * (see `misread`).
  *
  * An end the merge or the cast leaves out drops a tie or link. `kept` holds only the tie types every client knows; the rest are links.
  */
@@ -418,8 +544,8 @@ export function checkNonFictionLinks(
         [a, b, aEntity, bEntity] = [b, a, bEntity, aEntity];
         reversed = true;
       }
-      const endA: LinkEnd = { names: cast.namesOf.get(a)!, person: PEOPLE.has(cast.subkindOf.get(a)!) };
-      const endB: LinkEnd = { names: cast.namesOf.get(b)!, person: PEOPLE.has(cast.subkindOf.get(b)!) };
+      let endA: LinkEnd = { names: cast.namesOf.get(a)!, person: PEOPLE.has(cast.subkindOf.get(a)!) };
+      let endB: LinkEnd = { names: cast.namesOf.get(b)!, person: PEOPLE.has(cast.subkindOf.get(b)!) };
       const blockStart = text.lastIndexOf('\n', span[0]) + 1;
       const nextBreak = text.indexOf('\n', span[1] - 1);
       const blockEnd = nextBreak < 0 ? text.length : nextBreak;
@@ -428,10 +554,41 @@ export function checkNonFictionLinks(
       const inB = namer(endB.names, endB.person, lexicon);
       const sentence = text.slice(from, to);
       const block = text.slice(blockStart, blockEnd);
+      const family = FAMILY.has(type);
       const cue = tie ? lexicon.tieCues[type as StoryGuideNonFictionTieType] : lexicon.linkCues[type as StoryGuideLinkType];
       if (inA(sentence) && inB(sentence)) evidence = 'quote';
       else if (!tie && inA(block) && inB(block)) evidence = 'paragraph';
       else reason = 'a side is not named near the quote';
+      let stated = false;
+      if (family && fits(a, b)) {
+        const inSentence = !reason;
+        const at = span[0] - blockStart;
+        // The clause of a doubt must not reach back over a note mark into the sentence before.
+        const own = pronounSentences(straight(block), lexicon).find(([start, end]) => start <= at && at < end);
+        const states = (one: [LinkEnd, number], other: [LinkEnd, number], turned = false): StoryTie['evidence'] | undefined => {
+          const tieType = type as StoryGuideNonFictionTieType;
+          const read = turned ? own && !insideQuotation(block, at) && block.slice(...own) : sentence;
+          if (inSentence && read && tieStated(tieType, read, one[0], other[0], cast, lexicon, turned)) return 'quote';
+          return tieStatedByPronoun(tieType, block, at, one, other, cast, placement, lexicon, text) ? 'paragraph' : undefined;
+        };
+        const ends: [LinkEnd, number][] = [
+          [endA, aEntity],
+          [endB, bEntity],
+        ];
+        let shown = states(ends[0], ends[1]);
+        if (!shown && type === 'parent_of') {
+          shown = states(ends[1], ends[0], true);
+          if (shown) {
+            [a, b, aEntity, bEntity, endA, endB] = [b, a, bEntity, aEntity, endB, endA];
+            reversed = true;
+          }
+        }
+        if (shown) {
+          stated = true;
+          evidence = shown === 'quote' ? 'quote' : 'paragraph';
+          reason = null;
+        }
+      }
       if (!reason && !fits(a, b)) {
         reason = 'type not shown by the quote';
         detail = 'ends do not fit the type';
@@ -440,18 +597,28 @@ export function checkNonFictionLinks(
         detail = 'no cue words for the language';
       } else if (!reason) {
         const marked = evidence === 'quote' ? markEnds(sentence, endA, endB, lexicon) : '';
-        const family = FAMILY.has(type);
         const said = text.slice(span[0], span[1]);
-        const structure = tie
-          ? tieStated(type as StoryGuideNonFictionTieType, sentence, endA, endB, cast, lexicon)
-          : (lexicon.linkStructures[type as StoryGuideLinkType] ?? []).some((pattern) => pattern.test(marked));
+        const structure = family
+          ? stated
+          : tie
+            ? tieStated(type as StoryGuideNonFictionTieType, sentence, endA, endB, cast, lexicon)
+            : (lexicon.linkStructures[type as StoryGuideLinkType] ?? []).some((pattern) => pattern.test(marked));
         if (tie && lexicon.addressed?.test(said) && !(inA(said) && inB(said))) {
           reason = 'type not shown by the quote';
           rule = 'said by someone in a quote';
         } else if (family && !structure) {
           reason = 'type not shown by the quote';
           rule = 'family not stated of the two';
-        } else if (!structure) {
+        } else if (!structure && tie && lexicon.tieReversed[type as StoryGuideNonFictionTieType]?.some((pattern) => pattern.test(marked))) {
+          reason = 'type not shown by the quote';
+          rule = 'stated the other way round';
+        } else if (!tie) {
+          const target = cast.bookSubkindOf.get(b) ?? cast.subkindOf.get(b)!;
+          rule =
+            structure && type === 'contrasts_with' ? undefined : misread(type, markEnds(said, endA, endB, lexicon), marked, target, cue!, lexicon);
+          if (rule) reason = 'type not shown by the quote';
+        }
+        if (!reason && !structure) {
           const words = withoutNames(said, [...endA.names, ...endB.names], lexicon);
           const [inQuote, beside] = [words, betweenEnds(marked)].map((stretch) => readCue(stretch, cue!, lexicon.cueDenied));
           if (inQuote.denied + beside.denied > 0) {
@@ -481,8 +648,8 @@ export function checkNonFictionLinks(
     }
     const at: PassageSpan = { passage: passage.id, offset: span[0], text: text.slice(span[0], span[1]) };
     if (tie) {
-      const kept: StoryTie = { a, type: type as StoryGuideNonFictionTieType, b, aEntity, bEntity, quote: at, evidence };
-      result.kept.push(kept);
+      const kept: NonFictionCheckedTie = { a, type: type as StoryGuideNonFictionTieType, b, aEntity, bEntity, quote: at, evidence };
+      result.kept.push(reversed ? { ...kept, reversed: true } : kept);
     } else {
       result.links.push({
         a,
@@ -496,6 +663,29 @@ export function checkNonFictionLinks(
       });
     }
   }
+  return withoutRepeatedTurns(result);
+}
+
+/** A turned tie that the same words already show the right way round counts once. */
+function withoutRepeatedTurns(result: NonFictionLinksResult): NonFictionLinksResult {
+  const end = (tie: StoryTie) => tie.quote.offset + tie.quote.text.length;
+  const repeated = result.kept.filter(
+    (tie, index) =>
+      tie.reversed &&
+      result.kept.some(
+        (other, place) =>
+          (!other.reversed || place < index) &&
+          other.type === tie.type &&
+          other.aEntity === tie.aEntity &&
+          other.bEntity === tie.bEntity &&
+          other.quote.offset < end(tie) &&
+          tie.quote.offset < end(other),
+      ),
+  );
+  for (const { a, type, b, quote } of repeated) {
+    result.dropped.push({ a: b, type, b: a, quote: quote.text, reason: 'type not shown by the quote', rule: 'already kept from the same words' });
+  }
+  result.kept = result.kept.filter((tie) => !repeated.includes(tie));
   return result;
 }
 
@@ -549,7 +739,7 @@ export function nonFictionLinksAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'ties',
-    version: 3,
+    version: 4,
     slot: 'fast',
     dependsOn: ['text', 'names', 'merge', 'review'],
     units: (ctx) => passagesWithCast(textResult(ctx), namesResults(ctx)).map((passage) => ({ id: passage.id })),

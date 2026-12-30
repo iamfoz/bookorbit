@@ -12,6 +12,7 @@ import {
   REVIEW_MAX_OUTPUT_TOKENS,
   REVIEW_SCHEMA,
   applyReview,
+  firstSighting,
   readReviewAnswer,
   reviewBatches,
   reviewGroups,
@@ -20,11 +21,11 @@ import {
 import { mergeResult, passageOrder, textResult } from '../step-context';
 import { ENGLISH_STORY_LEXICON, storyLexicon, type StoryLexicon } from '../story-lexicon';
 import type { StoryGuideSubject } from '../story-guide-subject';
-import type { StoryCastEntity, StoryMergeResult, StoryMergedEntity, StoryReviewGroup, StoryReviewResult } from '../story-guide.types';
+import type { StoryCastEntity, StoryJoin, StoryMergeResult, StoryMergedEntity, StoryReviewGroup, StoryReviewResult } from '../story-guide.types';
 import type { TextStepResult } from '../text-step';
 import { nonFictionCastLexicon, type NonFictionCastLexicon } from './nonfiction-cast-lexicon';
 import { wordBesidePhrase, type NonFictionCastMergeResult } from './nonfiction-merge-step';
-import { kinIn, ofAPlace } from './nonfiction-namesakes';
+import { closeSpelling, descriptionsAgree, kinIn, ofAPlace, sameFirstName, twoLetterSpelling } from './nonfiction-namesakes';
 import type { NonFictionApartPair } from './nonfiction.types';
 
 /** Any change to it bumps the step's version. */
@@ -83,19 +84,22 @@ function batches(
   }));
 }
 
-/** The requests that ask again for a batch that was answered with nothing: its entries of one kind at a time, in smaller parts. */
+/** The requests that ask again for entries that were answered with nothing or in groups too large: those of one kind at a time, in smaller parts. */
 export function nonFictionReviewRetries(
   ids: readonly number[],
   merge: StoryMergeResult,
   text: Pick<TextStepResult, 'passages'>,
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
 ): AiStepRequest[] {
+  return retryBatches(ids, merge, text, lexicon).map((batch) => batch.request);
+}
+
+function retryBatches(ids: readonly number[], merge: StoryMergeResult, text: Pick<TextStepResult, 'passages'>, lexicon: StoryLexicon): ReviewBatch[] {
   const mine = new Set(ids);
   const kinds = [...new Set(merge.entities.map(entityKind))];
   return kinds
     .flatMap((kind) => batches(merge, text, RETRY_BATCH_CHARS, lexicon, (entity) => mine.has(entity.id) && entityKind(entity) === kind))
-    .filter((batch) => batch.ids.length >= 2)
-    .map((batch) => batch.request);
+    .filter((batch) => batch.ids.length >= 2);
 }
 
 /** The requests that review the reference list, one per batch: the story review's lines and batches under the non-fiction prompt. */
@@ -149,7 +153,36 @@ export function walksTheList(groups: readonly Pick<StoryReviewGroup, 'ids'>[]): 
   return groups.filter((group) => neighbours(group.ids)).length > groups.length * NEIGHBOUR_SHARE;
 }
 
+/**
+ * The most entries of one group that are read as one person or thing. In recorded answers the entries
+ * of one were four at most and the largest group nearly all of one had 6; every group of 8 or more,
+ * up to 511, listed what merely stood together.
+ */
+export const GROUP_MAX = 6;
+/** In a short list a group is oversized from this share of the rows on, when it has more than `LISTED_MAX` entries. */
+export const GROUP_SHARE = 0.25;
+/** Only a group this small says of any two of its entries that they are one. */
+export const LISTED_MAX = 4;
+
+/** Whether a group is too large to be one person or thing in several entries, by its size and by its share of the rows it was found in. */
+export function oversizedGroup(size: number, rows: number): boolean {
+  return size > GROUP_MAX || (size > LISTED_MAX && size > rows * GROUP_SHARE);
+}
+
+/** The groups of one answer, and how many rows it was asked about. */
+export interface NonFictionReviewAnswer {
+  groups: readonly unknown[];
+  rows: number;
+}
+
 export type NonFictionJoinDropReason = 'honorifics-differ' | 'surname-alone' | 'part-of-a-phrase' | 'other-name-alone' | 'namesakes';
+
+/**
+ * `given-name`: a passage gave the one the other's name, which is a longer one for people and needs
+ * the review to list the two for anything else. `spelling`: a listed pair of people with near
+ * spellings whose descriptions agree.
+ */
+export type NonFictionJoinReason = 'given-name' | 'spelling';
 
 /** `review` for non-fiction, with the model's answer when it was not used and the joins taken back. */
 export interface NonFictionCastReviewResult extends StoryReviewResult {
@@ -160,15 +193,30 @@ export interface NonFictionCastReviewResult extends StoryReviewResult {
    * asked for again, and how many of those gave no answer that could be read.
    */
   empty?: { answers: number; retries: number; failed: number };
+  /** Set when parts of the list got no answer that could be read: how many. The names alone join their entries. */
+  unread?: number;
+  /** Set when groups were refused for their size: which of `groups`, of how many rows, and what asking again for their entries gave. */
+  oversized?: { groups: { group: number; size: number; rows: number }[]; retries: number; failed: number };
+  /** Joins the story review has no rule for, by why they are safe. */
+  added: { member: number; into: number; reason: NonFictionJoinReason }[];
   /** Joins taken back: the member stays an entry of its own. */
   undone: { member: number; into: number; reason: NonFictionJoinDropReason }[];
+}
+
+/** Two spellings of one person's name: the same words but one, which is long and never the first of several. */
+function nearSpelling(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length === 0 || a.length !== b.length) return false;
+  const differ = a.flatMap((word, at) => (word === b[at] ? [] : [at]));
+  return differ.length === 1 && (differ[0] > 0 || a.length === 1) && twoLetterSpelling(a[differ[0]], b[differ[0]]);
 }
 
 interface JoinEvidence {
   lexicon: StoryLexicon;
   chapterOf: ReadonlyMap<string, number>;
-  /** Whether the review listed the two together. */
+  /** Whether the review listed the two together, in a group small enough to say so. */
   grouped(a: number, b: number): boolean;
+  /** Whether it did, and their descriptions agree. */
+  borneOut(a: number, b: number): boolean;
   /** Whose relative a description says someone is, and names in it. */
   cast: NonFictionCastLexicon;
   /** The people of the cast with a first name and a surname, by their own words. */
@@ -182,13 +230,44 @@ function saysOf(entity: StoryMergedEntity, surname: string, cast: NonFictionCast
   return entity.what.some((item) => (item.text.match(/(?<!\p{L})\p{Lu}[\p{L}'’-]*/gu) ?? []).some((word) => nameKey(word) === surname));
 }
 
+/** Whether every word of one name is in another, a first name also in a short form or by its initial ("Will", "W" for "William"). */
+function nameWithin(words: readonly string[], others: readonly string[]): boolean {
+  const short = (a: string, b: string) => a.startsWith(b) && b.length !== 2;
+  return words.every(
+    (word, at) =>
+      others.some((other) => sameFirstName(word, other) || (at > 0 && closeSpelling(word, other))) ||
+      (at < others.length && word.length !== others[at].length && (at === 0 || word.length === 1 || others[at].length === 1)
+        ? short(word, others[at]) || short(others[at], word)
+        : false),
+  );
+}
+
+/** Whether passages gave the two one name, of several words where `longer`. */
+function sharesName(a: StoryMergedEntity, b: StoryMergedEntity, longer = false): boolean {
+  return a.names.some(({ key }) => (!longer || key.includes(' ')) && b.names.some((name) => name.key === key));
+}
+
+/**
+ * Whether two people are two whatever joins them: a passage lists both, or each has a full
+ * name with a word the other has not ("Tom Hale", "Tom Dale"), which no bare first name between them
+ * makes one. A name a passage gave to both tells otherwise, a longer one
+ * where both have full names. Where names come in either order, full names are left to the story review.
+ */
+function twoPeople(a: StoryMergedEntity, b: StoryMergedEntity, evidence: JoinEvidence): boolean {
+  const [mine, theirs] = [ownWords(a.name, evidence.lexicon), ownWords(b.name, evidence.lexicon)];
+  const full = mine.length >= 2 && theirs.length >= 2;
+  if (sharesName(a, b, full)) return false;
+  if (a.passages.some((passage) => b.passages.includes(passage))) return true;
+  return full && !evidence.lexicon.eitherNameOrder && !nameWithin(mine, theirs) && !nameWithin(theirs, mine) && !nearSpelling(mine, theirs);
+}
+
 /**
  * Why two people a join put together are not shown to be one, or null. Names with different
  * honorifics ("Mr. Taylor", "Mrs. Taylor") are two people; the story review already keeps full
  * names with different first names apart. A surname alone and a full name are one only on more than
  * the shared word: a passage gave the one the other's name, both are named in one chapter, or the
- * review listed them together. Where the cast has another full name with that surname and another
- * first name, only a passage that gave the name counts.
+ * review listed them together and their descriptions agree. Where the cast has another full name with
+ * that surname and another first name, only a passage that gave the name counts.
  */
 function apart(a: StoryMergedEntity, b: StoryMergedEntity, evidence: JoinEvidence): NonFictionJoinDropReason | null {
   const { lexicon, chapterOf } = evidence;
@@ -197,9 +276,18 @@ function apart(a: StoryMergedEntity, b: StoryMergedEntity, evidence: JoinEvidenc
   const [mine, theirs] = [honorifics(a), honorifics(b)];
   if (mine.size > 0 && theirs.size > 0 && ![...mine].some((word) => theirs.has(word))) return 'honorifics-differ';
   const [first, second] = [ownWords(a.name, lexicon), ownWords(b.name, lexicon)];
+  if (first.length === 1 && second.length === 1)
+    return sharesName(a, b) || sameFirstName(first[0], second[0]) || twoLetterSpelling(first[0], second[0]) ? null : 'surname-alone';
   if (first.length === 0 || second.length === 0 || (first.length === 1) === (second.length === 1)) return null;
   const [lone, full, surname, words] = first.length === 1 ? [a, b, first[0], second] : [b, a, second[0], first];
-  if (lone.names.some((name) => full.names.some((other) => other.key === name.key))) return null;
+  if (sharesName(lone, full)) return null;
+  const saint = (entity: StoryMergedEntity) =>
+    nameKey(entity.name)
+      .split(' ')
+      .some((word) => evidence.cast.saints.has(word));
+  const called = full.names.flatMap((name) => ownWords(name.text, lexicon));
+  if (!called.some((word) => sameFirstName(word, surname) || closeSpelling(word, surname))) return 'surname-alone';
+  if (saint(lone) && !saint(full) && !ofAPlace(full.name, evidence.cast)) return 'surname-alone';
   const rival = evidence.fullNames.some(
     (other) => other.id !== full.id && other.words.includes(surname) && namesConflict(other.words, words, !!lexicon.eitherNameOrder),
   );
@@ -207,16 +295,19 @@ function apart(a: StoryMergedEntity, b: StoryMergedEntity, evidence: JoinEvidenc
   if (words[0] === surname && !ofAPlace(full.name, evidence.cast) && saysOf(lone, words.at(-1)!, evidence.cast)) return null;
   const chapters = new Set(full.passages.map((passage) => chapterOf.get(passage)));
   const together = lone.passages.some((passage) => chapters.has(chapterOf.get(passage)));
-  return together || evidence.grouped(a.id, b.id) ? null : 'surname-alone';
+  return together || evidence.borneOut(a.id, b.id) ? null : 'surname-alone';
 }
 
 /**
  * The story review's joins, which need name evidence, over the non-fiction groups, then held to what
  * a book that cites people by surname needs. An answer that walks down the list is thrown away
- * whole. A person whose join the names do not bear out (see `apart`) stays an entry of its own, and
- * so does an idea of one word beside a phrase (see `wordBesidePhrase`): always when the phrase has
- * the word, and otherwise when only a passage's other names join them and the review did not list
- * them together. People the merge kept apart stay apart. All are listed in `undone`.
+ * whole, and an oversized group (see `oversizedGroup`) on its own. A person whose join the names do
+ * not bear out (see `apart`) stays an entry of its own, and so does an idea of one word beside a
+ * phrase (see `wordBesidePhrase`): always when the phrase has the word, and otherwise when only a
+ * passage's other names join them and the review did not list them together. People the merge kept
+ * apart stay apart, and so do two whom a passage or their full names tell apart (see `twoPeople`).
+ * All are listed in `undone`. Then entries are joined whom a given name or a near spelling shows to be
+ * one, which `added` lists.
  */
 export function applyNonFictionReview(
   answered: readonly unknown[],
@@ -224,30 +315,58 @@ export function applyNonFictionReview(
   text: TextStepResult,
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
 ): NonFictionCastReviewResult {
-  const answeredGroups = nonFictionReviewGroups(answered, merge, text);
-  const walked = walksTheList(answeredGroups);
+  return applyNonFictionAnswers([{ groups: answered, rows: merge.entities.length }], merge, text, lexicon);
+}
+
+/** `applyNonFictionReview` for answers to several lists, each judged as an answer on its own. */
+export function applyNonFictionAnswers(
+  answers: readonly NonFictionReviewAnswer[],
+  merge: StoryMergeResult,
+  text: TextStepResult,
+  lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
+): NonFictionCastReviewResult {
+  const answeredGroups: StoryReviewGroup[] = [];
+  const groups: StoryReviewGroup[] = [];
+  const oversized: { group: number; size: number; rows: number }[] = [];
+  const walks: StoryReviewGroup[] = [];
+  for (const answer of answers) {
+    const read = nonFictionReviewGroups(answer.groups, merge, text);
+    const walked = walksTheList(read);
+    if (walked) walks.push(...read);
+    for (const group of read) {
+      const size = group.ids.length;
+      if (oversizedGroup(size, answer.rows)) oversized.push({ group: answeredGroups.length, size, rows: answer.rows });
+      else if (!walked) groups.push(group);
+      answeredGroups.push(group);
+    }
+  }
   const plain = plainMerge(merge);
   const words = nonFictionCastLexicon(lexicon.language);
-  const groups = walked ? [] : answeredGroups;
   const base = applyReview(groups, plain, text, lexicon);
   const entities = plain.entities;
   const kept = new Map<string, NonFictionApartPair['reason']>();
   for (const { a, b, reason } of (merge as Partial<NonFictionCastMergeResult>).apart ?? []) kept.set(`${Math.min(a, b)} ${Math.max(a, b)}`, reason);
+  const listedPairs = groups.flatMap(({ ids }) =>
+    ids.length > LISTED_MAX ? [] : ids.flatMap((a) => ids.filter((b) => b > a).map((b) => [a, b] as const)),
+  );
+  const listed = new Set(listedPairs.map(([a, b]) => `${a} ${b}`));
+  const grouped = (a: number, b: number) => listed.has(`${Math.min(a, b)} ${Math.max(a, b)}`);
   const evidence: JoinEvidence = {
     lexicon,
     cast: words,
     chapterOf: new Map(text.passages.map((passage) => [passage.id, passage.chapter])),
-    grouped: (a, b) => groups.some((group) => group.ids.includes(a) && group.ids.includes(b)),
+    grouped,
+    borneOut: (a, b) => grouped(a, b) && descriptionsAgree(entities[a], entities[b], lexicon, words),
     fullNames: entities
       .filter((entity) => entityKind(entity) === 'character')
       .map((entity) => ({ id: entity.id, words: ownWords(entity.name, lexicon) }))
       .filter((item) => item.words.length >= 2),
   };
 
-  /** Two people the merge kept apart: always when a passage shows them to be two, else unless the review listed them together. */
+  /** Two people the merge kept apart: always when a passage shows them to be two, else unless a listing is borne out. */
   const namesakes = (a: number, b: number) => {
     const reason = kept.get(`${Math.min(a, b)} ${Math.max(a, b)}`);
-    return reason !== undefined && (reason !== 'no-evidence' || !evidence.grouped(a, b));
+    return reason !== undefined && (reason !== 'no-evidence' || !evidence.borneOut(a, b));
   };
   const undone: NonFictionCastReviewResult['undone'] = [];
   const cast: StoryCastEntity[] = [];
@@ -260,9 +379,10 @@ export function applyNonFictionReview(
       return beside.every(({ other, how }) => how === 'other' && !evidence.grouped(member, other)) ? 'other-name-alone' : null;
     }
     const reasons = others.map((other) => apart(entities[member], entities[other], evidence));
-    const clash = reasons.find((reason) => reason === 'honorifics-differ');
+    if (reasons.includes('honorifics-differ')) return 'honorifics-differ';
+    if (others.some((other) => twoPeople(entities[member], entities[other], evidence))) return 'namesakes';
     // A surname alone needs one member that bears it out: another bare form of it, or a full name with more than the word.
-    return clash ?? (reasons.every((item) => item === 'surname-alone') ? 'surname-alone' : null);
+    return reasons.every((item) => item === 'surname-alone') ? 'surname-alone' : null;
   };
   for (const entity of base.cast) {
     if ((entity.kind !== 'character' && entity.kind !== 'idea') || entity.members.length < 2) {
@@ -282,42 +402,91 @@ export function applyNonFictionReview(
   }
   const left = new Set(undone.map((item) => item.member));
   const order = passageOrder(text);
+  const joins = base.joins.filter((join) => !left.has(join.member));
+  const added: NonFictionCastReviewResult['added'] = [];
+  const holding = (id: number) => cast.find((entity) => entity.members.includes(id))!;
+  const canBeOne = (a: number, b: number) =>
+    !entities[a].passages.some((passage) => entities[b].passages.includes(passage)) &&
+    (entityKind(entities[a]) !== 'character' || !refused(a, [b], 'character'));
+  /** Joins two cast entries when every member of the one can be one with every member of the other. */
+  const unite = (a: number, b: number, reason: NonFictionJoinReason) => {
+    const [x, y] = [holding(a), holding(b)];
+    if (x === y || x.members.some((one) => y.members.some((other) => !canBeOne(one, other)))) return;
+    const heavier = entities[y.id].passages.length - entities[x.id].passages.length;
+    const [into, from] = heavier > 0 || (heavier === 0 && y.id < x.id) ? [y, x] : [x, y];
+    const met = [into, from].map((entity) => entity.members.map((id) => firstSighting(entities[id], order)).sort(bySpan)[0]).sort(bySpan)[1];
+    for (const member of from.members) {
+      const old = joins.findIndex((join) => join.member === member);
+      const known = old < 0 ? null : joins.splice(old, 1)[0];
+      const at = [met, firstSighting(entities[member], order), ...(known ? [known.at] : [])].sort(bySpan).at(-1)!;
+      joins.push({ member, into: into.id, chapter: evidence.chapterOf.get(at.passage)!, at, reveal: false });
+      added.push({ member, into: into.id, reason });
+    }
+    cast.splice(cast.indexOf(from), 1);
+    const [head, ...others] = into.members;
+    into.members = [head, ...[...others, ...from.members].sort((p, q) => order.get(entities[p].first)! - order.get(entities[q].first)! || p - q)];
+  };
+  const bySpan = (a: StoryJoin['at'], b: StoryJoin['at']) => order.get(a.passage)! - order.get(b.passage)! || a.offset - b.offset;
+  const called = new Map<string, StoryMergedEntity[]>();
+  for (const entity of entities) for (const { key } of entity.names) called.set(key, [...(called.get(key) ?? []), entity]);
+  for (const entity of entities) {
+    const key = nameKey(entity.name);
+    const kind = entityKind(entity);
+    if (kind === 'idea') continue;
+    const holders = (called.get(key) ?? []).filter((other) => other !== entity && entityKind(other) === kind);
+    if (new Set(holders.map((other) => holding(other.id))).size !== 1) continue;
+    const shown =
+      kind === 'character' ? key.includes(' ') && ownWords(entity.name, lexicon).length > 0 : holders.some((other) => grouped(entity.id, other.id));
+    const own = ownWords(entity.name, lexicon);
+    // "Mr. Marsh" may be any Marsh of the cast, whomever one passage calls so.
+    const rival =
+      own.length === 1 && evidence.fullNames.some((other) => other.words.includes(own[0]) && holding(other.id) !== holding(holders[0].id));
+    if (shown && !rival) unite(entity.id, holders[0].id, 'given-name');
+  }
+  for (const [a, b] of listedPairs) {
+    if (entityKind(entities[a]) !== 'character' || entityKind(entities[b]) !== 'character') continue;
+    if (nearSpelling(ownWords(entities[a].name, lexicon), ownWords(entities[b].name, lexicon)) && evidence.borneOut(a, b)) unite(a, b, 'spelling');
+  }
+  joins.sort((a, b) => bySpan(a.at, b.at) || a.member - b.member);
   const firstOrder = (id: number) => order.get(entities[id].first)!;
   cast.sort((a, b) => Math.min(...a.members.map(firstOrder)) - Math.min(...b.members.map(firstOrder)) || a.id - b.id);
+  const joined = new Set(added.map(({ member }) => member));
+  const stillApart = undone.filter(({ member, into }) => holding(member) !== holding(into));
   return {
     groups: answeredGroups,
-    joins: base.joins.filter((join) => !left.has(join.member)),
+    joins,
     blocked: [
-      ...base.blocked,
-      ...undone.map(({ member }) => ({
+      ...base.blocked.filter(({ id }) => !joined.has(id)),
+      ...stillApart.map(({ member }) => ({
         id: member,
         reason: entityKind(entities[member]) === 'idea' ? ('no-name-link' as const) : ('another-person' as const),
       })),
     ],
     cast: cast.map((entity) => ({ ...entity, name: merge.entities[entity.id].name })),
-    ...(walked
-      ? {
-          discarded: {
-            reason: 'neighbouring-ids' as const,
-            groups: answeredGroups.length,
-            runs: answeredGroups.filter((group) => neighbours(group.ids)).length,
-          },
-        }
+    ...(walks.length > 0
+      ? { discarded: { reason: 'neighbouring-ids' as const, groups: walks.length, runs: walks.filter((group) => neighbours(group.ids)).length } }
       : {}),
-    undone,
+    ...(oversized.length > 0 ? { oversized: { groups: oversized, retries: 0, failed: 0 } } : {}),
+    added,
+    undone: stillApart,
   };
 }
+
+/** Why a batch has no answer to use. The step goes on without it, since its one unit left out would end the build. */
+const UNREAD: ReadonlySet<string> = new Set(['too-long', 'invalid-json', 'refused', 'filtered']);
 
 /**
  * `review` for non-fiction: one call over the reference list (in batches when it is too large), on
  * the careful slot. A long list answered with no match at all is asked for again, one kind of entry
- * at a time.
+ * at a time, and so are the entries of oversized groups. What is asked again is never asked a third
+ * time, so each batch costs at most one round more. A batch without a usable answer leaves its entries
+ * to what their names show.
  */
 export function nonFictionReviewAiStep(): AiStep<StoryGuideSubject> {
   const logger = new Logger('StoryGuidePipeline');
   return {
     id: 'review',
-    version: 4,
+    version: 5,
     slot: 'careful',
     dependsOn: ['text', 'merge'],
     units: () => [{ id: 'cast' }],
@@ -334,35 +503,48 @@ export function nonFictionReviewAiStep(): AiStep<StoryGuideSubject> {
       const text = textResult(ctx);
       const lexicon = storyLexicon(ctx.subject.text.language);
       const first = firstBatches(merge, text, REVIEW_CONTEXT_TOKENS, lexicon);
-      const requests = first.map((batch) => batch.request);
-      const answers: unknown[][] = [];
+      const asked = [...first];
+      const answers: NonFictionReviewAnswer[] = [];
       const empty = { answers: 0, retries: 0, failed: 0 };
-      // The list grows with the parts of a batch that was answered with nothing.
-      for (let index = 0; index < requests.length; index++) {
-        const request = requests[index];
+      const again = { retries: 0, failed: 0 };
+      let unread = 0;
+      /** What each part asked again counts towards. */
+      const causes: { retries: number; failed: number }[] = [];
+      // The list grows with the parts of a batch that was answered with nothing or with groups too large.
+      for (let index = 0; index < asked.length; index++) {
+        const { ids, request } = asked[index];
         const startedAt = Date.now();
         try {
           const answer = await askForJson(ctx, request, readReviewAnswer);
-          answers.push(answer);
-          if (answer.length === 0 && index < first.length && first[index].ids.length >= EMPTY_ANSWER_ROWS) {
-            const parts = nonFictionReviewRetries(first[index].ids, merge, text, lexicon);
-            empty.answers++;
-            empty.retries += parts.length;
-            requests.push(...parts);
-          }
+          answers.push({ groups: answer, rows: ids.length });
+          if (index >= first.length) continue;
+          const nothing = answer.length === 0 && ids.length >= EMPTY_ANSWER_ROWS;
+          const large = nonFictionReviewGroups(answer, merge, text).filter((group) => oversizedGroup(group.ids.length, ids.length));
+          if (!nothing && large.length === 0) continue;
+          const cause = nothing ? empty : again;
+          const parts = retryBatches(nothing ? ids : large.flatMap((group) => group.ids), merge, text, lexicon);
+          if (nothing) empty.answers++;
+          cause.retries += parts.length;
+          causes.push(...parts.map(() => cause));
+          asked.push(...parts);
         } catch (error) {
           const reason = error instanceof AiUnitSkipped ? error.reason : aiErrorCode(error);
-          if (ctx.signal.aborted || (reason !== 'too-long' && reason !== 'invalid-json')) throw error;
-          if (answers.length === 0 && index === requests.length - 1) throw error;
-          if (index >= first.length) empty.failed++;
+          if (ctx.signal.aborted || reason === null || !UNREAD.has(reason)) throw error;
+          if (index >= first.length) causes[index - first.length].failed++;
+          else unread++;
           const errorClass = error instanceof AiUnitSkipped ? 'AiUnitSkipped' : 'AiError';
           logger.warn(
-            `[story_guide.review] [fail] jobId=${ctx.job.id} batch=${index + 1} batches=${requests.length} durationMs=${Date.now() - startedAt} errorClass=${errorClass} error="${sanitizeLogValue(reason)}" - review batch skipped`,
+            `[story_guide.review] [fail] jobId=${ctx.job.id} batch=${index + 1} batches=${asked.length} durationMs=${Date.now() - startedAt} errorClass=${errorClass} error="${sanitizeLogValue(reason)}" - review batch skipped`,
           );
         }
       }
-      const result = applyNonFictionReview(answers.flat(), merge, text, lexicon);
-      return empty.answers > 0 ? { ...result, empty } : result;
+      const result = applyNonFictionAnswers(answers, merge, text, lexicon);
+      return {
+        ...result,
+        ...(unread > 0 ? { unread } : {}),
+        ...(empty.answers > 0 ? { empty } : {}),
+        ...(result.oversized ? { oversized: { ...result.oversized, ...again } } : {}),
+      };
     },
   };
 }

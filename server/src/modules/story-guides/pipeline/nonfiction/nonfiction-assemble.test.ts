@@ -277,8 +277,38 @@ describe('assembleNonFictionGuide', () => {
       expect(storyGuideLinkType(link.type)).toBeDefined();
       expect(link.label).toBe(storyGuideLinkType(link.type)!.label);
       expect(keys.has(link.a) && keys.has(link.b)).toBe(true);
-      expect(link.at).toEqual(link.quotes[0]);
     }
+  });
+
+  describe('from where a tie or a link holds', () => {
+    const PEOPLE = {
+      c1p1: [
+        { name: 'Hugh Marsh', subkind: 'person' },
+        { name: 'Ann Dale', subkind: 'person' },
+        { name: 'free trade', subkind: 'concept' },
+        { name: 'bounty', subkind: 'concept' },
+      ],
+    };
+    const build = (block: string, relation: { a: string; type: string; b: string; quote: string }) => {
+      const book = essayCast(PEOPLE, undefined, [[block]]);
+      const built = assembleNonFictionGuide(essayAssembleInput(book, { ties: essayLinks(book, { c1p1: [relation] }) })).payload;
+      return [...built.ties, ...built.links!][0];
+    };
+
+    it('is its first quote, also when an end is first named inside it', () => {
+      const text = 'The mill was old. In the wet spring of that long year, with the mill shut and the river high, Hugh Marsh married Ann Dale.';
+      const quote = 'In the wet spring of that long year, with the mill shut and the river high, Hugh Marsh married Ann Dale';
+      const tie = build(text, { a: 'Hugh Marsh', type: 'spouse_of', b: 'Ann Dale', quote });
+      expect(tie.at).toEqual(tie.quotes[0]);
+      expect(tie.quotes).toEqual([{ s: 2, o: text.indexOf('In the wet'), q: quote.split(' ').slice(0, 12).join(' ') }]);
+    });
+
+    it('is the first mention of an end that is named only after the quote', () => {
+      const text = 'The struggle was long, and no struggle of its day between free trade and any bounty was longer.';
+      const link = build(text, { a: 'free trade', type: 'contrasts_with', b: 'bounty', quote: 'The struggle was long' });
+      expect(link.at).toEqual({ s: 2, o: text.indexOf('bounty'), q: 'bounty' });
+      expect(link.quotes).toMatchObject([{ o: 0 }]);
+    });
   });
 
   it('folds a symmetric link stated both ways into one, its ends in key order, counting each statement', () => {

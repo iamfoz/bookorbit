@@ -1,6 +1,7 @@
 import {
   STORY_GUIDE_SUBKIND_KINDS,
   storyGuideLinkType,
+  storyGuideTieType,
   type StoryGuideAnchor,
   type StoryGuideLink,
   type StoryGuideLinkType,
@@ -197,15 +198,52 @@ function namedEntities(input: NonFictionAssembleInput): StoryMergedEntity[] {
   });
 }
 
+type AnchorOrder = (x: StoryGuideAnchor, y: StoryGuideAnchor) => number;
+
+/** Compares two anchors by their place in the book. */
+function anchorOrder(sectionOrder: ReadonlyMap<number, number>): AnchorOrder {
+  const place = (anchor: StoryGuideAnchor) => [
+    sectionOrder.get(anchor.s) ?? Number.MAX_SAFE_INTEGER,
+    'end' in anchor ? Number.MAX_SAFE_INTEGER : anchor.o,
+  ];
+  return (x, y) => place(x)[0] - place(y)[0] || place(x)[1] - place(y)[1];
+}
+
+/**
+ * Where a tie or link holds from: its first quote, or the first mention of an end that is named only
+ * after that quote, as when a "he" stands for someone the book names later. Its quotes stay as they are.
+ */
+function heldFrom(
+  quotes: readonly PassageSpan[],
+  ends: readonly string[],
+  placed: AssemblePlaced,
+  namedAt: ReadonlyMap<string, StoryGuideAnchor>,
+  order: AnchorOrder,
+): StoryGuideAnchor | undefined {
+  const anchored = quotes.find((quote) => placed.anchors.span(quote));
+  if (!anchored) return undefined;
+  const last = /\S+\s*$/u.exec(anchored.text);
+  const end = last && placed.anchors.span({ ...anchored, offset: anchored.offset + last.index, text: last[0].trimEnd() });
+  const start = placed.anchors.span(anchored)!;
+  const later = ends.flatMap((key) => namedAt.get(key) ?? []).filter((at) => order(at, end ?? start) > 0);
+  return later.reduce((latest, at) => (order(at, latest) > 0 ? at : latest), start);
+}
+
+/** The first mention of every entry and join, by key. A join comes no earlier than its entry, so its names never date the entry. */
+function firstMentions(payload: StoryGuidePayloadV1, order: AnchorOrder): Map<string, StoryGuideAnchor> {
+  const named = payload.entities.flatMap((entity) => [entity, ...entity.joins]).filter(({ names }) => names.length > 0);
+  return new Map(named.map(({ key, names }) => [key, names.map((name) => name.at).reduce((best, at) => (order(at, best) < 0 ? at : best))]));
+}
+
 /**
  * The story payload in the shape a client reads today, then what only a non-fiction guide has, in
  * optional fields: the variant, each entry's subkind where its kind agrees with it, where the book
  * defines it, the links between entries and each summary's claim. A member's definitions count for
- * its entity from its join on, so they never show a join early. Two plain fields differ from the
+ * its entity from its join on, so they never show a join early. Three plain fields differ from the
  * story assembly: a section a chapter was read from carries the chapter's title, which is the
  * heading its text prints and not the first contents entry of its file (often the notes of the
- * chapter before), and every entry lists its names in reading order, an idea from its first use on
- * (see `namedEntities`).
+ * chapter before), a tie whose end is named only after its quote holds from there (see `heldFrom`), and every entry
+ * lists its names in reading order, an idea from its first use on (see `namedEntities`).
  */
 export function assembleNonFictionGuide(input: NonFictionAssembleInput): {
   payload: StoryGuidePayloadV1;
@@ -258,6 +296,24 @@ export function assembleNonFictionGuide(input: NonFictionAssembleInput): {
     if (defined.length > 0) entity.defined = defined;
   }
 
+  const byAnchor = anchorOrder(sectionOrder);
+  const namedAt = firstMentions(payload, byAnchor);
+  const kept = ties.flatMap((result) => result.kept).sort((x, y) => byPlace(x.quote, y.quote));
+  for (const tie of payload.ties) {
+    const quotes = kept.filter(({ type, aEntity, bEntity, quote }) => {
+      const [a, b] = [placed.sideKey(aEntity, quote), placed.sideKey(bEntity, quote)];
+      return type === tie.type && ((a === tie.a && b === tie.b) || (storyGuideTieType(type)?.symmetric && a === tie.b && b === tie.a));
+    });
+    tie.at =
+      heldFrom(
+        quotes.map((item) => item.quote),
+        [tie.a, tie.b],
+        placed,
+        namedAt,
+        byAnchor,
+      ) ?? tie.at;
+  }
+
   const grouped = new Map<string, { a: string; type: StoryGuideLinkType; b: string; quotes: PassageSpan[] }>();
   const found = ties.flatMap((result) => result.links ?? []).sort((x, y) => byPlace(x.quote, y.quote));
   for (const link of found) {
@@ -293,7 +349,7 @@ export function assembleNonFictionGuide(input: NonFictionAssembleInput): {
       type: link.type,
       b: link.b,
       label: storyGuideLinkType(link.type)!.label,
-      at: quotes[0],
+      at: heldFrom(link.quotes, [link.a, link.b], placed, namedAt, byAnchor) ?? quotes[0],
       quotes,
       count: link.quotes.length,
     });

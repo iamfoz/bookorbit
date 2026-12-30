@@ -432,7 +432,6 @@ describe('checkNonFictionLinks', () => {
     });
 
     it.each([
-      ['the wrong way round', 'Edwin Hale was the son of Ann Dale.', 'Edwin Hale', 'parent_of', 'Ann Dale'],
       ['of someone in between', "Hugh Marsh's brother's wife, Ann Dale, came.", 'Hugh Marsh', 'spouse_of', 'Ann Dale'],
       ['by marriage only', "Hugh Marsh's brother-in-law, Edwin Hale, came.", 'Hugh Marsh', 'sibling_of', 'Edwin Hale'],
       ['of the one before in a list', "Hugh Marsh's brother Edwin Hale and Ann Dale came.", 'Hugh Marsh', 'sibling_of', 'Ann Dale'],
@@ -454,12 +453,161 @@ describe('checkNonFictionLinks', () => {
         'parent_of',
         'Edwin Hale',
       ],
+      ['of another of the same surname', 'Tom Marsh came when Hugh Marsh married Ann Dale.', 'Tom Marsh', 'spouse_of', 'Ann Dale'],
       ['by a likeness', 'Edwin Hale was like a son of Ann Dale.', 'Ann Dale', 'parent_of', 'Edwin Hale'],
       ['that never was', 'Hugh Marsh never married Ann Dale.', 'Hugh Marsh', 'spouse_of', 'Ann Dale'],
       ['that is denied before it is told', "It is not Hugh Marsh's son Edwin Hale who came.", 'Hugh Marsh', 'parent_of', 'Edwin Hale'],
       ['by a word for something else', 'Hugh Marsh fathered a plan with Ann Dale.', 'Hugh Marsh', 'spouse_of', 'Ann Dale'],
     ])('drops a tie of family %s', (_, text, a, type, b) => {
       expect(tie(text, a, type, b)).toBe('family not stated of the two');
+    });
+
+    it('keeps a tie of family told with "he" or "his" where only one of the two can be meant', () => {
+      const text =
+        'There was a man called Hugh Marsh in Leeds.[1] He had a wife called Bess and two children called Tom Marsh and Edwin Hale; and he owned a mill.';
+      expect(tie(text, 'Hugh Marsh', 'spouse_of', 'Bess', 'He had a wife called Bess')).toBe('kept');
+      expect(tie(text, 'Bess', 'spouse_of', 'Hugh Marsh', 'He had a wife called Bess')).toBe('kept');
+      expect(tie(text, 'Hugh Marsh', 'parent_of', 'Edwin Hale', 'two children called')).toBe('kept');
+      expect(tie('Hugh Marsh grew rich, for in 1475 he married Ann Dale, a widow.', 'Hugh Marsh', 'spouse_of', 'Ann Dale')).toBe('kept');
+      const named = 'Hugh Marsh was rich. We know from his will that he had a wife named Bess, and two daughters, Ann Dale and Edwin Hale.';
+      expect(tie(named, 'Hugh Marsh', 'parent_of', 'Ann Dale', 'two daughters, Ann Dale')).toBe('kept');
+      expect(
+        tie('Hugh Marsh grew up in Leeds. His father, Edwin Hale, was a miller.', 'Edwin Hale', 'parent_of', 'Hugh Marsh', 'His father, Edwin Hale'),
+      ).toBe('kept');
+    });
+
+    it('says that a tie told with a pronoun is not all in the sentence of its quote', () => {
+      const hand = handCast(
+        ['Hugh Marsh was rich. He had a wife called Bess.'],
+        [
+          { name: 'Hugh Marsh', subkind: 'person' },
+          { name: 'Bess', subkind: 'person' },
+        ],
+      );
+      const result = hand.run([{ a: 'Hugh Marsh', type: 'spouse_of', b: 'Bess', quote: 'He had a wife called Bess' }]);
+      expect(result.kept).toMatchObject([{ evidence: 'paragraph', quote: { text: 'He had a wife called Bess' } }]);
+    });
+
+    it.each([
+      ['two could be meant', 'Hugh Marsh met Edwin Hale. He had a wife called Bess.', 'Hugh Marsh', 'spouse_of', 'Bess'],
+      ['a title hides nobody', 'Hugh Marsh met Mr. Edwin Hale. He had a wife called Bess.', 'Edwin Hale', 'spouse_of', 'Bess'],
+      ['a step-son is told', 'Hugh Marsh was rich. His step-son Edwin Hale was not.', 'Hugh Marsh', 'parent_of', 'Edwin Hale'],
+      ['a stepson is told', 'Hugh Marsh was rich. His stepson Edwin Hale was not.', 'Hugh Marsh', 'parent_of', 'Edwin Hale'],
+      ['a godson is told', 'Hugh Marsh was rich. His godson, Edwin Hale, was not.', 'Hugh Marsh', 'parent_of', 'Edwin Hale'],
+      ['an adopted son is told', 'Hugh Marsh was rich. His adopted son, Edwin Hale, was not.', 'Hugh Marsh', 'parent_of', 'Edwin Hale'],
+      ['a brother-in-law is told', 'Hugh Marsh was rich. His brother-in-law, Edwin Hale, was not.', 'Hugh Marsh', 'sibling_of', 'Edwin Hale'],
+      ['it is denied', 'Hugh Marsh was rich. He never married Ann Dale.', 'Hugh Marsh', 'spouse_of', 'Ann Dale'],
+      ['it is a report', 'Hugh Marsh was rich. It was rumoured that he had a wife called Bess.', 'Hugh Marsh', 'spouse_of', 'Bess'],
+      ['it is a guess', 'Hugh Marsh was rich. Perhaps he married Ann Dale.', 'Hugh Marsh', 'spouse_of', 'Ann Dale'],
+      ['it is a report, told after', 'Hugh Marsh was rich. He married Ann Dale, or so it was rumoured.', 'Hugh Marsh', 'spouse_of', 'Ann Dale'],
+      ['it is a guess, told after', 'Hugh Marsh was rich. He had a wife called Bess, perhaps.', 'Hugh Marsh', 'spouse_of', 'Bess'],
+      ['it is a likeness', 'Hugh Marsh was rich. He was like his father Edwin Hale.', 'Edwin Hale', 'parent_of', 'Hugh Marsh'],
+      ['someone else says it', "Hugh Marsh was rich. They cried: 'He had a wife called Bess.'", 'Hugh Marsh', 'spouse_of', 'Bess'],
+    ])('drops a tie of family told with a pronoun when %s', (_, text, a, type, b) => {
+      const quote = text.split(/(?<=[^r]\.) /u).at(-1);
+      expect(tie(text, a, type, b, quote)).toMatch(/family not stated of the two|a side is not named near the quote/u);
+    });
+
+    it('turns a parent and a child given the wrong way round, once for the same words, and no other tie', () => {
+      const cast = essayCast({ c1p1: ['Ann Dale', 'Edwin Hale'].map((name) => ({ name, subkind: 'person' as const })) }, undefined, [
+        ['Edwin Hale was the son of Ann Dale.'],
+      ]);
+      const quote = 'Edwin Hale was the son of Ann Dale';
+      const wrong = { a: 'Edwin Hale', type: 'parent_of', b: 'Ann Dale', quote };
+      const right = { a: 'Ann Dale', type: 'parent_of', b: 'Edwin Hale', quote };
+      const [parent, child] = [cast.id('Ann Dale'), cast.id('Edwin Hale')];
+      expect(check(cast, 'c1p1', [wrong]).kept).toMatchObject([{ a: 'Ann Dale', b: 'Edwin Hale', aEntity: parent, bEntity: child, reversed: true }]);
+      for (const relations of [
+        [wrong, right],
+        [right, wrong],
+      ]) {
+        const both = check(cast, 'c1p1', relations);
+        expect(both.kept).toHaveLength(1);
+        expect(both.kept[0]).not.toHaveProperty('reversed');
+        expect(both.dropped).toEqual([{ ...wrong, reason: 'type not shown by the quote', rule: 'already kept from the same words' }]);
+      }
+    });
+
+    it.each([
+      ['guess', 'Perhaps Edwin Hale was the son of Ann Dale.', 'Edwin Hale was the son of Ann Dale'],
+      ['report', 'Edwin Hale was the son of Ann Dale, it was said.', 'Edwin Hale was the son of Ann Dale'],
+      ['cry', "They cried: 'Edwin Hale is the son of Ann Dale.'", 'Edwin Hale is the son of Ann Dale'],
+    ])('turns no parent and child that only a %s makes so', (_, text, quote) => {
+      expect(tie(text, 'Edwin Hale', 'parent_of', 'Ann Dale', quote)).toBe('family not stated of the two');
+    });
+
+    it('turns them after a doubt of the sentence before, which a note mark ends', () => {
+      const text = 'Perhaps Hugh Marsh came.[2] Edwin Hale was the son of Ann Dale.';
+      expect(tie(text, 'Edwin Hale', 'parent_of', 'Ann Dale', 'Edwin Hale was the son of Ann Dale')).toBe('kept');
+    });
+
+    it('reads no first name as the person who bears it when it can be someone else', () => {
+      const people = (names: string[], text: string, a: string, type: string, b: string) => {
+        const hand = handCast(
+          [text],
+          names.map((name) => ({ name, subkind: 'person' as const })),
+        );
+        const result = hand.run([{ a, type, b, quote: text }]);
+        return result.kept.length > 0 ? 'kept' : result.dropped[0].rule;
+      };
+      const godson = 'Hugh Marsh stood godfather to Hugh, son of Tom Dale.';
+      expect(people(['Hugh Marsh', 'Tom Dale'], godson, 'Tom Dale', 'parent_of', 'Hugh Marsh')).toBe('family not stated of the two');
+      const shared = 'Hugh married Ann Dale, and Hugh Hale was there.';
+      expect(people(['Hugh Marsh', 'Ann Dale', 'Hugh Hale'], shared, 'Hugh Marsh', 'spouse_of', 'Ann Dale')).toBe('family not stated of the two');
+      const apart = 'Hugh married Ann Dale in May.';
+      expect(people(['Hugh Marsh', 'Ann Dale', 'Hugh Hale'], apart, 'Hugh Marsh', 'spouse_of', 'Ann Dale')).toBe('family not stated of the two');
+      const surname = 'Tom Marsh came when Marsh married Ann Dale.';
+      expect(people(['Hugh Marsh', 'Ann Dale', 'Tom Marsh'], surname, 'Hugh Marsh', 'spouse_of', 'Ann Dale')).toBe('family not stated of the two');
+      const later = 'Hugh married Ann Dale, and Hugh Marsh grew rich.';
+      expect(people(['Hugh Marsh', 'Ann Dale'], later, 'Hugh Marsh', 'spouse_of', 'Ann Dale')).toBe('kept');
+    });
+
+    it("leaves a surname inside someone else's full name to them", () => {
+      const run = (a: string, b: string) => {
+        const hand = handCast(
+          ["Edwin Marsh's father, Hugh, kept the mill. Marsh was away."],
+          ['Marsh', 'Edwin Marsh', 'Hugh'].map((name) => ({ name, subkind: 'person' as const })),
+        );
+        return hand.run([{ a, type: 'parent_of', b, quote: "Marsh's father, Hugh, kept" }]);
+      };
+      expect(run('Hugh', 'Edwin Marsh').kept).toHaveLength(1);
+      expect(run('Hugh', 'Marsh').kept).toEqual([]);
+    });
+
+    it('reads a full name inside a longer name given to someone else', () => {
+      const listed = handCast(
+        ['Ann Dale met her brothers, Tom and Hugh Marsh.'],
+        [
+          { name: 'Tom', subkind: 'person', aliases: ['Tom and Hugh Marsh'] },
+          { name: 'Hugh Marsh', subkind: 'person' },
+          { name: 'Ann Dale', subkind: 'person' },
+        ],
+      );
+      expect(listed.run([{ a: 'Hugh Marsh', type: 'sibling_of', b: 'Ann Dale', quote: 'her brothers, Tom and Hugh Marsh' }]).kept).toHaveLength(1);
+    });
+
+    it.each([
+      ['a guess before the word of kin', 'Edwin Hale, doubtless the son of Ann Dale, came.', false],
+      ['a guess after the verb', 'Edwin Hale was perhaps the son of Ann Dale.', false],
+      ['a son and heir', "The land went to Ann Dale's son and heir, Edwin Hale.", true],
+      ['an heir named first', 'Edwin Hale, son and heir of Ann Dale, came.', true],
+      ['a son she certainly had', 'Ann Dale certainly had a son Edwin Hale.', true],
+      ['a son she never had', 'Ann Dale never had a son Edwin Hale.', false],
+    ])('reads %s', (_, text, kept) => {
+      expect(tie(text, 'Ann Dale', 'parent_of', 'Edwin Hale') === 'kept').toBe(kept);
+    });
+
+    it('drops work and teaching the sentence states the other way round', () => {
+      const other = 'stated the other way round';
+      const service = "Hugh Marsh and Edwin Hale stayed in the duke's town, Edwin Hale in Hugh Marsh's service.";
+      expect(tie(service, 'Hugh Marsh', 'works_for', 'Edwin Hale')).toBe(other);
+      expect(tie(service, 'Edwin Hale', 'works_for', 'Hugh Marsh')).toBe('kept');
+      expect(tie('Edwin Hale served Hugh Marsh for years.', 'Hugh Marsh', 'works_for', 'Edwin Hale')).toBe(other);
+      expect(tie('Hugh Marsh employed Edwin Hale for years.', 'Hugh Marsh', 'works_for', 'Edwin Hale')).toBe(other);
+      expect(tie("During Hugh Marsh's service with Edwin Hale he grew rich.", 'Hugh Marsh', 'works_for', 'Edwin Hale')).toBe('kept');
+      expect(tie('Hugh Marsh was a pupil of Edwin Hale.', 'Hugh Marsh', 'teaches', 'Edwin Hale')).toBe(other);
+      expect(tie('Hugh Marsh was a pupil of Edwin Hale.', 'Edwin Hale', 'teaches', 'Hugh Marsh')).toBe('kept');
+      expect(tie('Edwin Hale taught Hugh Marsh.', 'Hugh Marsh', 'teaches', 'Edwin Hale')).toBe(other);
     });
 
     it('takes no tie from words said to or of the speaker, unless they name both', () => {
@@ -581,6 +729,53 @@ describe('checkNonFictionLinks: how a type is shown', () => {
     ]);
     expect(kept(result)).toEqual([['Hale', 'wrote', 'The Closed Harbour']]);
     expect(result.droppedLinks.map((item) => [item.a, item.reason])).toEqual([['Penn', 'type not shown by the quote']]);
+  });
+
+  describe('a cue that is not said of the two', () => {
+    const shelf = (text: string, a: string, type: string, b: string, quote = text) => {
+      const kinds: Record<string, StoryGuideSubkind> = {
+        Penn: 'person',
+        Hale: 'person',
+        'The Closed Harbour': 'work',
+        Norsemen: 'school',
+        'free trade': 'concept',
+        tariff: 'concept',
+        bounty: 'concept',
+      };
+      const hand = handCast(
+        [text],
+        Object.entries(kinds).map(([name, subkind]) => ({ name, subkind })),
+      );
+      const result = hand.run([{ a, type, b, quote }]);
+      return result.links.length > 0 ? 'kept' : (result.droppedLinks[0].rule ?? result.droppedLinks[0].reason);
+    };
+
+    it('makes no author of someone when the words say who wrote it', () => {
+      const poem = "Penn's book holds a long poem written in 1342 by Hale, a clerk, and called The Closed Harbour.";
+      const said = 'a long poem written in 1342 by Hale';
+      expect(shelf(poem, 'Penn', 'wrote', 'The Closed Harbour', said)).toBe('written by someone else');
+      expect(shelf(poem, 'Hale', 'wrote', 'The Closed Harbour', said)).toBe('kept');
+      const both = 'The Closed Harbour was written by Hale and Penn.';
+      expect(shelf(both, 'Penn', 'wrote', 'The Closed Harbour')).toBe('kept');
+      const answer = 'Penn wrote The Closed Harbour, an answer to an essay by Hale.';
+      expect(shelf(answer, 'Penn', 'wrote', 'The Closed Harbour')).toBe('kept');
+      expect(shelf('The Closed Harbour, written by the hand of the aforesaid Penn.', 'Penn', 'wrote', 'The Closed Harbour')).toBe('kept');
+    });
+
+    it('takes a war for no argument, unless words of argument stand beside it or an idea is fought', () => {
+      expect(shelf('Penn led another campaign against the Norsemen.', 'Penn', 'argues_against', 'Norsemen')).toBe('a fight and no argument');
+      expect(shelf('Penn, after the war, wrote a book against Hale.', 'Penn', 'argues_against', 'Hale')).toBe('kept');
+      expect(shelf('Penn waged war against free trade.', 'Penn', 'argues_against', 'free trade')).toBe('kept');
+      expect(shelf('Penn spoke against Hale.', 'Penn', 'argues_against', 'Hale')).toBe('kept');
+    });
+
+    it('takes a distinction between two things for no contrast with a third that is likened to them', () => {
+      const text = 'Beside the tariff stood the levy, and the distinction corresponds to the distinction between free trade and bounty.';
+      const said = 'the distinction corresponds to the distinction between free trade and bounty';
+      expect(shelf(text, 'tariff', 'contrasts_with', 'bounty', said)).toBe('a contrast of two others');
+      expect(shelf(text, 'free trade', 'contrasts_with', 'bounty', said)).toBe('kept');
+      expect(shelf('The tariff is old, and the contrast between it and bounty is plain.', 'tariff', 'contrasts_with', 'bounty')).toBe('kept');
+    });
   });
 
   it('reads a type from where the two ends stand: "not A but B", an author before a colon, a title of its author, a possessive', () => {
@@ -775,7 +970,7 @@ describe('nonFictionLinksAiStep', () => {
   };
 
   it('is the ties step of the story pipeline in id, slot and what it reads', () => {
-    expect(step).toMatchObject({ id: 'ties', version: 3, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
+    expect(step).toMatchObject({ id: 'ties', version: 4, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
     expect(step.sequential).toBeUndefined();
     expect(step.units(fakeStepContext(results))).toEqual([{ id: 'c1p1' }, { id: 'c2p1' }]);
     expect(step.units(fakeStepContext({ ...results, names: { c2p1: cast.names.get('c2p1') } }))).toEqual([{ id: 'c2p1' }]);

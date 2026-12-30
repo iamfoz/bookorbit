@@ -153,6 +153,8 @@ function tract(): { merge: NonFictionCastMergeResult; id(name: string): number }
 describe('wordingKey', () => {
   it('reads two wordings as one when they differ only by case, a hyphen, an article or "X of Y" for "Y X"', () => {
     expect(wordingKey('non-conformity', cast)).toBe(wordingKey('Nonconformity', cast));
+    expect(wordingKey('Marsh-at-the-Hale', cast)).toBe(wordingKey('Marsh at the Hale', cast));
+    expect(wordingKey('A-level', cast)).not.toBe(wordingKey('level', cast));
     expect(wordingKey('the Reformation', cast)).toBe(wordingKey('Reformation', cast));
     expect(wordingKey('liberty of the individual', cast)).toBe(wordingKey('individual liberty', cast));
   });
@@ -383,7 +385,7 @@ describe('nonFictionMergeAiStep', () => {
   it('is the merge step of the story pipeline in id, slot and what it reads, and runs the non-fiction merge', async () => {
     const step = nonFictionMergeAiStep();
     const { text, names, merge } = essayCast();
-    expect(step).toMatchObject({ id: 'merge', version: 4, slot: null, dependsOn: ['text', 'names'] });
+    expect(step).toMatchObject({ id: 'merge', version: 5, slot: null, dependsOn: ['text', 'names'] });
     const ctx = fakeStepContext({ text: { book: text }, names: Object.fromEntries(names) });
     expect(step.units(ctx)).toEqual([{ id: 'book' }]);
     expect(step.fingerprint(ctx, { id: 'book' })).toBe(step.fingerprint(ctx, { id: 'book' }));

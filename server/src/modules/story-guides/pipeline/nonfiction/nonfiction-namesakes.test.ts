@@ -1,9 +1,10 @@
+import { ENGLISH_STORY_LEXICON } from '../story-lexicon';
 import type { StoryNamesResult } from '../story-guide.types';
 import type { StoryPassage } from '../text-step';
 import { essayCast } from './nonfiction-book.testing';
 import { nonFictionCastLexicon } from './nonfiction-cast-lexicon';
 import { mergeNonFictionNames, type NonFictionCastMergeResult } from './nonfiction-merge-step';
-import { closeSpelling, kinIn, oneNameTwoSpellings } from './nonfiction-namesakes';
+import { closeSpelling, descriptionsAgree, kinIn, oneNameTwoSpellings, twoLetterSpelling } from './nonfiction-namesakes';
 
 type Entry = { name: string; aliases?: string[]; subkind?: string; what?: string };
 
@@ -182,6 +183,38 @@ describe('spellings and kin', () => {
     expect(oneNameTwoSpellings(['lonsdale'], ['lonsdele'], true)).toBe(false);
     expect(book([[{ name: 'John Lonsdale' }], [{ name: 'John Lonsdele' }]]).seen).toEqual(['John Lonsdale: c1p1 c2p1']);
     expect(book([[{ name: 'John Lonsdale' }, { name: 'John Lonsdele' }]]).seen).toHaveLength(2);
+  });
+
+  it('reads a name of several words with and without its hyphens as one, unless a passage lists both', () => {
+    expect(book([[{ name: 'Mary-Ann Shaw' }], [{ name: 'Mary Ann Shaw' }]]).seen).toEqual(['Mary-Ann Shaw: c1p1 c2p1']);
+    expect(book([[{ name: 'Mary-Ann Shaw' }, { name: 'Mary Ann Shaw' }]]).seen).toHaveLength(2);
+    expect(book([[{ name: 'Marsh atte Hale', subkind: 'place' }], [{ name: 'Marsh-atte-Hale', subkind: 'place' }]]).seen).toEqual([
+      'Marsh atte Hale: c1p1 c2p1',
+    ]);
+  });
+
+  it('allows a long name two letters, never the first, and a shorter one a single letter', () => {
+    expect([twoLetterSpelling('winefride', 'winifrede'), twoLetterSpelling('lonsdale', 'lonsdele')]).toEqual([true, true]);
+    expect([twoLetterSpelling('jossen', 'jason'), twoLetterSpelling('georgiana', 'jeorgiana')]).toEqual([false, false]);
+    expect(twoLetterSpelling('winefride', "winefride's")).toBe(false);
+  });
+
+  it('reads two descriptions that share two words of content as agreeing, but no relative with a stranger', () => {
+    const [one, two, three, four] = book([
+      [{ name: 'Hugh Penn', what: 'a lawyer who was named in the will' }],
+      [{ name: 'Edwin Hale', what: 'lawyer named by the king' }],
+      [{ name: 'Tom Wren', what: "Marsh's son, a lawyer named in the will" }],
+      [{ name: 'Osric Dale', what: 'a ploughman' }],
+    ]).result.entities;
+    const agree = (a: typeof one, b: typeof one, language = 'en') => descriptionsAgree(a, b, ENGLISH_STORY_LEXICON, nonFictionCastLexicon(language));
+    expect([agree(one, two), agree(one, three), agree(one, four), agree(one, two, 'de')]).toEqual([true, false, false, false]);
+  });
+
+  it('records a relative known by a first name as apart from a titled person of that name, but not from one also called by it', () => {
+    const daughter = { name: 'Bess', what: "Marsh's daughter" };
+    expect(book([[{ name: 'Dame Bess', what: 'a housekeeper' }], [daughter]]).result.apart).toEqual([{ a: 0, b: 1, reason: 'no-evidence' }]);
+    expect(book([[{ name: 'Dame Bess', aliases: ['Bess'] }], [daughter]]).result.apart).toEqual([]);
+    expect(book([[{ name: 'Bess Marsh' }], [daughter]]).result.apart).toEqual([]);
   });
 
   it('reads whose relative a description says someone is, and nothing without the words of the language', () => {

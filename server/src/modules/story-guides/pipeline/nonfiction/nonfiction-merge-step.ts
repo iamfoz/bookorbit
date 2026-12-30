@@ -75,16 +75,18 @@ function nameWords(name: string): string[] {
 }
 
 /**
- * A name as two wordings of one term are compared: without case, hyphens and articles, and with
- * "X of Y" read as "Y X". Word order otherwise stays, so "philosophy of history" and "history of
- * philosophy" differ.
+ * A name as two wordings of one term are compared: without case, hyphens, spaces and articles, and
+ * with "X of Y" read as "Y X", so that a hyphen is a space or nothing. Word order otherwise stays:
+ * "philosophy of history" and "history of philosophy" differ.
  */
 export function wordingKey(name: string, cast: NonFictionCastLexicon): string {
-  const words = nameWords(name).filter((word) => !cast.articles.has(word));
+  const words = nameWords(name)
+    .filter((word) => !cast.articles.has(word))
+    .flatMap((word) => word.split('-').filter((part, index) => part && (index === 0 || !cast.articles.has(part))));
   const turns = words.flatMap((word, index) => (cast.genitive.has(word) ? [index] : []));
   const [at] = turns;
   const ordered = turns.length === 1 && at > 0 && at < words.length - 1 ? [...words.slice(at + 1), ...words.slice(0, at)] : words;
-  return ordered.map((word) => word.replace(/-/g, '')).join(' ');
+  return ordered.join('');
 }
 
 /**
@@ -176,7 +178,7 @@ function calledAsAnother(names: ReadonlyMap<string, StoryNamesResult>): (entry: 
  * first name kept apart unless the passages show them to be one (see `mergeNamesakes`). Entries
  * whose names are one wording but for case, a hyphen, an article or "X of Y" for "Y X" are joined
  * too when they are of one kind, people excepted, and so are names of several words that differ by a
- * letter (see `oneNameTwoSpellings`). Each entity gets the subkind most of its entries
+ * letter (see `oneNameTwoSpellings`) or a hyphen. Each entity gets the subkind most of its entries
  * gave, among the subkinds filed under its kind where there is one, and the places the book defines
  * it, in reading order.
  *
@@ -230,6 +232,12 @@ export function mergeNonFictionNames(
   };
   const byWording = new Map<string, number>();
   const spelt: { id: number; kind: string; words: string[] }[] = [];
+  const keptApart = new Set(merged.apart.flatMap(({ a, b }) => [`${a} ${b}`, `${b} ${a}`]));
+  /** A name written with a hyphen and with a space. */
+  const hyphened = (a: StoryMergedEntity, b: StoryMergedEntity) => {
+    const [mine, theirs] = [nameKey(a.name), nameKey(b.name)];
+    return mine !== theirs && mine.replace(/-/g, ' ') === theirs.replace(/-/g, ' ') && !keptApart.has(`${a.id} ${b.id}`);
+  };
   for (const entity of merged.entities) {
     const subkind = subkindOf(entity, given[entity.id]);
     const kind = entityKind(entity);
@@ -248,7 +256,7 @@ export function mergeNonFictionNames(
     const home = spelt.find(
       (other) =>
         other.kind === kind &&
-        oneNameTwoSpellings(other.words, own, kind === 'character') &&
+        (oneNameTwoSpellings(other.words, own, kind === 'character') || hyphened(merged.entities[other.id], entity)) &&
         !entities[other.id].passages.some((passage) => entity.passages.includes(passage)),
     );
     if (home) joinTo(home.id, entity);
@@ -379,7 +387,7 @@ export function mergeNonFictionNames(
 export function nonFictionMergeAiStep(): AiStep<StoryGuideSubject> {
   return {
     id: 'merge',
-    version: 4,
+    version: 5,
     slot: null,
     dependsOn: ['text', 'names'],
     units: () => [{ id: 'book' }],

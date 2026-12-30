@@ -7,13 +7,17 @@ import type { StoryReviewResult } from '../story-guide.types';
 import { essayCast } from './nonfiction-book.testing';
 import {
   EMPTY_ANSWER_ROWS,
+  GROUP_MAX,
+  LISTED_MAX,
   NEIGHBOUR_MIN_GROUPS,
   NON_FICTION_REVIEW_SYSTEM,
+  applyNonFictionAnswers,
   applyNonFictionReview,
   nonFictionReviewAiStep,
   nonFictionReviewGroups,
   nonFictionReviewRequests,
   nonFictionReviewRetries,
+  oversizedGroup,
   walksTheList,
   type NonFictionCastReviewResult,
 } from './nonfiction-review-step';
@@ -131,12 +135,12 @@ function cited() {
       ],
       c2p1: [
         { name: 'Leeds', subkind: 'place' },
-        { name: 'John Knox', subkind: 'person' },
+        { name: 'John Knox', subkind: 'person', what: 'a stern preacher of the northern church' },
         { name: 'Samuel Bowring', subkind: 'person' },
       ],
       c3p1: [
         { name: 'Bentham', subkind: 'person' },
-        { name: 'Knox', subkind: 'person' },
+        { name: 'Knox', subkind: 'person', what: 'preacher who shaped the northern church' },
       ],
     },
     undefined,
@@ -203,8 +207,9 @@ describe('joins of people a book cites by surname', () => {
     ]);
   });
 
-  it('joins a lone surname to a full name the review lists it with, or one named in the same chapter', () => {
+  it('joins a lone surname to a full name the review lists it with when the descriptions agree, or one named in the same chapter', () => {
     const { merge, text, id } = cited();
+    expect(pairs(applyNonFictionReview([{ ids: [id('Bentham'), id('General Sir Samuel Bentham')], from: 3 }], merge, text))).toEqual([]);
     const listed = applyNonFictionReview([{ ids: [id('Knox'), id('John Knox')], from: 3 }], merge, text);
     expect(pairs(listed)).toEqual([[id('Knox'), id('John Knox')]]);
     expect(listed.undone.map((item) => item.member)).toEqual([id('Bentham')]);
@@ -280,6 +285,24 @@ describe('joins of people a book cites by surname', () => {
     });
   });
 
+  it('does not let agreeing descriptions join a lone surname that another full name has too', () => {
+    const joined = (other: string) => {
+      const what = 'Naval engineer and inventor';
+      const { merge, text, id } = essayCast(
+        {
+          c1p1: [{ name: 'Tom Hale', subkind: 'person', what }],
+          c2p1: [{ name: other, subkind: 'person' }],
+          c3p1: [{ name: 'Hale', subkind: 'person', what }],
+        },
+        undefined,
+        [['Tom Hale sailed.'], [`${other} wrote.`], ['So said Hale.']],
+      );
+      return pairs(applyNonFictionReview([{ ids: [id('Tom Hale'), id('Hale')], from: 3 }], merge, text));
+    };
+    expect(joined('Ann Dale')).toHaveLength(1);
+    expect(joined('Ann Hale')).toEqual([]);
+  });
+
   it('does not let a listing join a lone surname where two people of the cast bear it', () => {
     const { merge, text, id } = essayCast(
       {
@@ -295,29 +318,35 @@ describe('joins of people a book cites by surname', () => {
     expect(review.undone).toEqual([{ member: id('Bentham'), into: id('Samuel Bentham'), reason: 'surname-alone' }]);
   });
 
-  it('keeps people the merge told apart as two, and joins a listed pair only when nothing speaks against it', () => {
+  it('keeps people the merge told apart as two, and joins a listed pair only when their descriptions agree', () => {
     const cast = essayCast(
       {
         c1p1: [
           { name: 'Tom Marsh', subkind: 'person', what: 'a miller' },
           { name: 'Tom', subkind: 'person', what: "Marsh's son" },
-          { name: 'Tom Dale', subkind: 'person', what: 'a weaver' },
+          { name: 'Tom Dale', subkind: 'person', what: 'a weaver of coarse cloth' },
         ],
         c2p1: [{ name: 'Tom', subkind: 'person', what: 'a boy at the fair' }],
+        c3p1: [{ name: 'Tom', subkind: 'person', what: 'weaver who sold his cloth' }],
       },
       undefined,
-      [['Tom Marsh had a son, Tom. Tom Dale wove.'], ['A boy called Tom sang.']],
+      [['Tom Marsh had a son, Tom. Tom Dale wove.'], ['A boy called Tom sang.'], ['Tom sold cloth.']],
     );
-    const [son, boy] = cast.merge.entities.filter((entity) => entity.names.some((name) => name.key === 'tom') && !/Marsh$|Dale$/u.test(entity.name));
+    const [son, boy, weaver] = cast.merge.entities.filter(
+      (entity) => entity.names.some((name) => name.key === 'tom') && !/Marsh$|Dale$/u.test(entity.name),
+    );
     const listed = applyNonFictionReview(
       [
         { ids: [cast.id('Tom Marsh'), son.id], from: 1 },
-        { ids: [cast.id('Tom Dale'), boy.id], from: 2 },
+        { ids: [cast.id('Tom Dale'), weaver.id], from: 3 },
       ],
       cast.merge,
       cast.text,
     );
-    expect(pairs(listed)).toEqual([[boy.id, cast.id('Tom Dale')]]);
+    expect(pairs(listed)).toEqual([[weaver.id, cast.id('Tom Dale')]]);
+    const doubtful = applyNonFictionReview([{ ids: [cast.id('Tom Dale'), boy.id], from: 2 }], cast.merge, cast.text);
+    expect(pairs(doubtful)).toEqual([]);
+    expect(doubtful.undone).toMatchObject([{ reason: 'namesakes' }]);
     expect(pairs(applyNonFictionReview([], cast.merge, cast.text))).toEqual([]);
   });
 
@@ -389,12 +418,188 @@ describe('joins of people a book cites by surname', () => {
   });
 });
 
+/** One entry a passage, each in a chapter of its own; an inner list puts several in one. */
+function people(...list: (Record<string, unknown> | Record<string, unknown>[])[]) {
+  const passages = list.map((item) => (Array.isArray(item) ? item : [item]).map((entry) => ({ subkind: 'person', ...entry })));
+  const written = (entry: Record<string, unknown>) =>
+    [entry.name, ...((entry.aliases as string[]) ?? [])].map((name) => `Then ${String(name)} came.`);
+  const cast = essayCast(
+    Object.fromEntries(passages.map((entries, index) => [`c${index + 1}p1`, entries])) as never,
+    undefined,
+    passages.map((entries) => [entries.flatMap(written).join(' ')]),
+  );
+  const all = cast.merge.entities.map((entity) => entity.id);
+  const members = (groups: unknown[]) =>
+    applyNonFictionReview(groups, cast.merge, cast.text)
+      .cast.map((entity) => entity.members)
+      .filter((ids) => ids.length > 1);
+  return { ...cast, all, members, listed: () => members([{ ids: all, from: null }]) };
+}
+
+describe('groups too large to be one', () => {
+  it('goes by the size of a group, and in a short list by its share of the rows', () => {
+    expect(oversizedGroup(8, 5000)).toBe(true);
+    expect([oversizedGroup(GROUP_MAX + 1, 5000), oversizedGroup(GROUP_MAX, 5000)]).toEqual([true, false]);
+    expect([oversizedGroup(LISTED_MAX + 1, 10), oversizedGroup(LISTED_MAX, 5), oversizedGroup(LISTED_MAX + 1, 40)]).toEqual([true, false, false]);
+  });
+
+  it('refuses only the oversized group, says so, and keeps the others of the answer', () => {
+    const halls = ['Aton', 'Bexton', 'Corley', 'Dunmere', 'Elsham', 'Farrow', 'Garth'].map((name) => ({ name, subkind: 'place' }));
+    const club = (name: string) => ({ name, subkind: 'organisation' });
+    const cast = people([club('Reform Club'), club('Chess Circle')], halls, [club('Reform Clubs')]);
+    const { merge, text, id } = cast;
+    const large = { ids: [...halls.map((hall) => id(hall.name)), id('Chess Circle')], from: 2 };
+    const review = applyNonFictionReview([large, { ids: [id('Reform Club'), id('Reform Clubs')], from: 3 }], merge, text);
+    expect(review.joins.map((join) => [join.member, join.into])).toEqual([[id('Reform Clubs'), id('Reform Club')]]);
+    expect(review.oversized).toEqual({ groups: [{ group: 0, size: 8, rows: merge.entities.length }], retries: 0, failed: 0 });
+    expect(review.groups).toHaveLength(2);
+    expect(review.blocked).toEqual([]);
+  });
+
+  it('judges each answer on its own: a walk down one list leaves another answer standing', () => {
+    const towns = Array.from({ length: NEIGHBOUR_MIN_GROUPS * 2 }, (_, index) => ({
+      name: `${String.fromCharCode(65 + index)}xford`,
+      subkind: 'place',
+    }));
+    const cast = people({ name: 'Reform Club', subkind: 'organisation' }, towns, { name: 'Reform Clubs', subkind: 'organisation' });
+    const walk = Array.from({ length: NEIGHBOUR_MIN_GROUPS }, (_, index) => ({ ids: [1 + index * 2, 2 + index * 2], from: 2 }));
+    const match = { ids: [cast.id('Reform Club'), cast.id('Reform Clubs')], from: 3 };
+    const answers = [match, ...walk].length;
+    const review = applyNonFictionAnswers(
+      [
+        { groups: [match], rows: answers },
+        { groups: walk, rows: answers },
+      ],
+      cast.merge,
+      cast.text,
+    );
+    expect(review.joins).toHaveLength(1);
+    expect(review.discarded).toEqual({ reason: 'neighbouring-ids', groups: NEIGHBOUR_MIN_GROUPS, runs: NEIGHBOUR_MIN_GROUPS });
+  });
+});
+
+describe('evidence that two listed people are two', () => {
+  it('does not chain two full names through the first name they share', () => {
+    const { merge, listed } = people({ name: 'Hugh Penn' }, { name: 'Hugh' }, { name: 'Hugh Wren' });
+    expect(merge.entities).toHaveLength(3);
+    expect(listed()).toEqual([]);
+    expect(
+      people(
+        { name: 'Hugh Penn', what: 'a famous lawyer in Leeds' },
+        { name: 'Hugh', what: 'lawyer, famous for wit' },
+        { name: 'Hugh Wren' },
+      ).listed(),
+    ).toEqual([[0, 1]]);
+  });
+
+  it('keeps full names with other surnames apart, a short first name and a shared bare name included', () => {
+    expect(people({ name: 'Will Penn' }, { name: 'William Wren' }).listed()).toEqual([]);
+    expect(people({ name: 'Hugh of Leeds', aliases: ['Hugh'] }, { name: 'Hugh Wren', aliases: ['Hugh'] }).listed()).toEqual([]);
+    expect(people({ name: 'Will Penn', aliases: ['Miller'] }, { name: 'William Wren', aliases: ['Miller'] }).listed()).toEqual([]);
+    expect(people({ name: 'Will Penn' }, { name: 'William Penn' }).listed()).toEqual([[0, 1]]);
+  });
+
+  it('keeps a relative known by a first name apart from a titled person of that name', () => {
+    const titled = [
+      { name: 'Dame Bess the Prudent', aliases: ['Dame Bess'], what: 'housekeeper' },
+      { name: 'Dame Bess', what: 'keeper of the house' },
+    ];
+    const daughter = people(...titled, { name: 'Bess', what: "Marsh's daughter" });
+    expect((daughter.merge as unknown as { apart: unknown[] }).apart.length).toBeGreaterThan(0);
+    expect(daughter.listed().flat()).not.toContain(daughter.id('Bess'));
+  });
+
+  it('keeps a lone name apart from a longer name of another chapter that only has the word', () => {
+    expect(people({ name: 'Rowan', what: 'the shepherd of the farm' }, { name: 'Rowan Wood', what: 'outlaw of popular tales' }).listed()).toEqual([]);
+    expect(people({ name: 'Marsh', what: 'quoted on trade' }, { name: 'Friar Marsh', what: 'figure of popular tales' }).listed()).toEqual([]);
+  });
+
+  /** What a review that lists everyone joins, with the whole book one chapter. */
+  const inOneChapter = (...list: Parameters<typeof people>) => {
+    const cast = people(...list);
+    const text = { ...cast.text, passages: cast.text.passages.map((passage) => ({ ...passage, chapter: 1 })) };
+    return applyNonFictionReview([{ ids: cast.all, from: 1 }], cast.merge, text).joins;
+  };
+
+  it('keeps apart two of one passage, and in one chapter someone named after another, a saint and another word with the title', () => {
+    expect(people([{ name: 'Mrs. Penn' }, { name: 'Penn' }]).listed()).toEqual([]);
+    expect(inOneChapter({ name: 'Penn' }, { name: "Penn's Miller" })).toEqual([]);
+    expect(inOneChapter({ name: 'Penn' }, { name: 'Pennington' })).toEqual([]);
+    expect(inOneChapter({ name: 'St Hugh' }, { name: 'Hugh Wren' })).toEqual([]);
+    expect(inOneChapter({ name: 'Bishop of Leeds', aliases: ['Bishop'] }, { name: 'Boy Bishop' })).toEqual([]);
+    expect(inOneChapter({ name: 'Penn' }, { name: 'Hugh Penn' })).toHaveLength(1);
+  });
+});
+
+describe('plain duplicates', () => {
+  it('joins a person named in full as a passage called another entry, without a listing', () => {
+    const cast = people({ name: 'Goodman of Leeds', aliases: ['Miller of Leeds'] }, { name: 'Penn' }, { name: 'Miller of Leeds' });
+    const review = applyNonFictionReview([], cast.merge, cast.text);
+    const [member, into] = [cast.id('Miller of Leeds'), cast.id('Goodman of Leeds')];
+    expect(review.added).toEqual([{ member, into, reason: 'given-name' }]);
+    expect(review.joins).toEqual([{ member, into, chapter: 3, at: cast.merge.entities[member].names[0].at, reveal: false }]);
+    expect(review.cast.find((entity) => entity.id === into)!.members).toEqual([into, member]);
+    expect(
+      people({ name: 'Goodman of Leeds', aliases: ['Miller of Leeds'] }, [{ name: 'Goodman of Leeds' }, { name: 'Miller of Leeds' }]).members([]),
+    ).toEqual([]);
+  });
+
+  it('does not take a title and a surname two people have for the one a passage called so', () => {
+    const { merge, text } = people({ name: 'Edwin Marsh' }, { name: 'Hugh Marsh' }, { name: 'Mr. Marsh' });
+    const [edwin, hugh, mister] = merge.entities;
+    const given = { ...merge, entities: [{ ...edwin, names: [...edwin.names, ...mister.names] }, hugh, mister] };
+    expect(applyNonFictionReview([], given, text).added).toEqual([]);
+    const alone = { ...given, entities: given.entities.map((entity) => (entity === hugh ? { ...hugh, name: 'Hugh Penn' } : entity)) };
+    expect(applyNonFictionReview([], alone, text).joins).toMatchObject([{ member: 2, into: 0 }]);
+  });
+
+  it('dates no member before it first appears when two joined entries become one', () => {
+    const goodman = { name: 'Goodman of Leeds' };
+    const cast = people(goodman, { name: 'Osric' }, { name: 'King Osric' }, { name: 'King Osric' }, goodman, goodman);
+    const [first, bare, king] = cast.merge.entities;
+    expect([first, bare, king].map((entity) => entity.passages.length)).toEqual([3, 1, 2]);
+    const given = { ...cast.merge, entities: [{ ...first, names: [...first.names, ...king.names] }, bare, king] };
+    const text = {
+      ...cast.text,
+      passages: cast.text.passages.map((passage) => ({ ...passage, chapter: king.passages.includes(passage.id) ? 2 : 1 })),
+    };
+    const review = applyNonFictionReview([], given, text);
+    expect(review.added.map(({ member }) => member).sort()).toEqual([1, 2]);
+    expect(review.joins.map(({ member, into, at }) => [member, into, at.passage])).toEqual([
+      [1, 0, 'c3p1'],
+      [2, 0, 'c3p1'],
+    ]);
+  });
+
+  it('joins a body to one a passage gave its name only when the review lists the two', () => {
+    const body = (name: string) => ({ name, subkind: 'organisation' });
+    const { merge, text } = people(body('Merchants of the Harbour'), body('Quay'));
+    const [merchants, quay] = merge.entities;
+    const given = { ...merge, entities: [{ ...merchants, names: [...merchants.names, ...quay.names] }, quay] };
+    expect(applyNonFictionReview([], given, text).joins).toEqual([]);
+    const review = applyNonFictionReview([{ ids: [0, 1], from: 2 }], given, text);
+    expect(review.joins).toMatchObject([{ member: 1, into: 0 }]);
+    const both = { ...given, entities: given.entities.map((entity) => ({ ...entity, passages: ['c1p1', 'c2p1'] })) };
+    expect(applyNonFictionReview([{ ids: [0, 1], from: 2 }], both, text).added).toEqual([]);
+  });
+
+  it('joins near spellings of a person only when a small group lists them and their descriptions agree', () => {
+    const cast = people({ name: 'Winefride', what: 'patient figure of a famous tale' }, { name: 'Winifrede', what: 'patient wife of the tale' });
+    expect(cast.members([])).toEqual([]);
+    expect(cast.listed()).toEqual([[0, 1]]);
+    expect(people({ name: 'Winefride', what: 'a nun' }, { name: 'Winifrede', what: 'patient wife of the tale' }).listed()).toEqual([]);
+    expect(
+      people({ name: 'Francis Hale', what: 'weaver of coarse cloth' }, { name: 'Frances Hale', what: 'weaver of coarse cloth' }).listed(),
+    ).toEqual([]);
+  });
+});
+
 describe('nonFictionReviewAiStep', () => {
   const step = nonFictionReviewAiStep();
 
   it('is the review step of the story pipeline in id, slot and what it reads', () => {
     const { text, merge } = essayCast();
-    expect(step).toMatchObject({ id: 'review', version: 4, slot: 'careful', dependsOn: ['text', 'merge'] });
+    expect(step).toMatchObject({ id: 'review', version: 5, slot: 'careful', dependsOn: ['text', 'merge'] });
     const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } });
     expect(step.units(ctx)).toEqual([{ id: 'cast' }]);
     expect(step.fingerprint(ctx, { id: 'cast' })).toMatch(/^[0-9a-f]{64}$/u);
@@ -472,6 +677,43 @@ describe('nonFictionReviewAiStep', () => {
     expect(review.cast.length).toBeGreaterThan(EMPTY_ANSWER_ROWS);
   });
 
+  describe('an oversized group in the answer', () => {
+    const run = async (parts: (rows: string[], cast: ReturnType<typeof long>) => unknown) => {
+      const cast = long();
+      const { text, merge, id } = cast;
+      const all = merge.entities.map((entity) => entity.id);
+      const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } }, (request, index) => {
+        const answer = index === 0 ? { groups: [{ ids: all, from: 1 }] } : parts(request.user.split('\n'), cast);
+        return typeof answer === 'string' ? answer : JSON.stringify(answer);
+      });
+      const review = (await step.run(ctx, { id: 'cast' })) as NonFictionCastReviewResult;
+      return { ctx, review, joins: review.joins.map((join) => [join.member, join.into]), match: [id('Reform Clubs'), id('Reform Club')] };
+    };
+    const idsOf = (rows: string[]) => rows.map((row) => Number(row.split(' | ')[0]));
+
+    it('is asked for again kind by kind, and what that finds is used', async () => {
+      const { ctx, review, joins, match } = await run((rows) => ({ groups: rows.length === 2 ? [{ ids: idsOf(rows), from: 2 }] : [] }));
+      expect(ctx.requests).toHaveLength(3);
+      expect(joins).toEqual([match]);
+      expect(review.oversized).toMatchObject({ groups: [{ group: 0, size: EMPTY_ANSWER_ROWS + 2 }], retries: 2, failed: 0 });
+    });
+
+    it('is never asked for a third time: oversized, walking, empty and unreadable parts end in what the names show', async () => {
+      const pairsOf = (ids: number[]) =>
+        ids.flatMap((id, index) => (index % 2 === 0 && index + 1 < ids.length ? [{ ids: [id, ids[index + 1]], from: 1 }] : []));
+      const large = await run((rows) => ({ groups: [{ ids: idsOf(rows), from: 1 }] }));
+      expect(large.review.oversized!.groups).toHaveLength(2);
+      expect(large.joins).toEqual([large.match]);
+      const walking = await run((rows) => ({ groups: rows.length > 2 ? pairsOf(idsOf(rows)) : [] }));
+      expect(walking.review.discarded).toMatchObject({ reason: 'neighbouring-ids' });
+      const empty = await run(() => ({ groups: [] }));
+      const broken = await run(() => 'no json');
+      expect(broken.review.oversized).toMatchObject({ retries: 2, failed: 2 });
+      for (const { joins } of [walking, empty, broken]) expect(joins).toEqual([]);
+      for (const { ctx } of [large, walking, empty]) expect(ctx.requests).toHaveLength(3);
+    });
+  });
+
   it('takes an empty answer for a short list as it is', async () => {
     const { text, merge } = essayCast();
     const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } }, () => JSON.stringify({ groups: [] }));
@@ -480,10 +722,22 @@ describe('nonFictionReviewAiStep', () => {
     expect(review.empty).toBeUndefined();
   });
 
-  it('leaves the unit out when its only batch cannot be read twice', async () => {
+  it('goes on with what the names show when its only batch cannot be read twice or is refused', async () => {
     const { text, merge } = essayCast();
     const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } }, () => 'no json here');
-    await expect(step.run(ctx, { id: 'cast' })).rejects.toBeInstanceOf(AiUnitSkipped);
+    expect(await step.run(ctx, { id: 'cast' })).toEqual({ ...applyNonFictionReview([], merge, text), unread: 1 });
     expect(ctx.requests).toHaveLength(2);
+    const refusing = fakeStepContext({ text: { book: text }, merge: { book: merge } }, () => {
+      throw new AiUnitSkipped('refused');
+    });
+    expect(await step.run(refusing, { id: 'cast' })).toMatchObject({ unread: 1 });
+  });
+
+  it('still fails when the provider does', async () => {
+    const { text, merge } = essayCast();
+    const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } }, () => {
+      throw new Error('no connection');
+    });
+    await expect(step.run(ctx, { id: 'cast' })).rejects.toThrow('no connection');
   });
 });

@@ -354,8 +354,11 @@ export function citedOnlyMeasure(index: GuideIndex, book: EvalBook): Measure {
   return { id: 'cast.cited-only', label: 'Entries named only in notes or citations', value: items.length, of: index.guide.entities.length, items };
 }
 
+/** The quotes that show a link. Its `at` can be the one word it holds from, which shows nothing alone. */
+const linkQuotes = (link: StoryGuideLink) => (link.quotes.length > 0 ? link.quotes : [link.at]);
+
 function linkLabel(link: StoryGuideLink): string {
-  const quote = [link.at, ...link.quotes].find(isQuote);
+  const quote = linkQuotes(link).find(isQuote);
   return `${link.a} ${link.type} ${link.b}${quote ? ` (s${quote.s}: "${clip(quote.q, 60)}")` : ''}`;
 }
 
@@ -393,6 +396,7 @@ export function linkMeasures(index: GuideIndex, book: EvalBook): Measure[] {
         lost.push(`${link.key} at s${quote.s}${isQuote(quote) ? ` "${clip(quote.q, 50)}"` : ' end'}`);
         continue;
       }
+      if (quote === link.at && link.quotes.length > 0) continue;
       const text = foldApostrophes(book.text(quote.s));
       const [start, end] = blockAround(book, quote.s, quote.o);
       const [from, to] = sentenceAround(text, quote.o, quote.o + quote.q.length, start, end, abbreviations);
@@ -974,7 +978,7 @@ export function negatedLinkMeasure(index: GuideIndex, book: EvalBook): Measure {
     const cue = cues[link.type as keyof typeof cues];
     if (!cue) continue;
     let found: string | null = null;
-    for (const quote of [link.at, ...link.quotes]) {
+    for (const quote of linkQuotes(link)) {
       if (found || !isQuote(quote) || !resolves(book, quote)) continue;
       const text = foldApostrophes(book.text(quote.s));
       const [start, end] = blockAround(book, quote.s, quote.o);

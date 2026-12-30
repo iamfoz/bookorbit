@@ -21,6 +21,8 @@ const AGREEING_WORDS = 2;
 const CONTENT_MIN_LETTERS = 4;
 /** A name this long may be spelt with one letter more, less or other and still be the same name. */
 const SPELLING_MIN_LETTERS = 5;
+/** One this long may differ in two letters, where something else shows the two to be one. */
+const TWO_LETTERS_MIN = 8;
 /** A first name alone in this many passages, and this share of them, speaks of one main person of the book. */
 export const MAIN_PASSAGES = 4;
 export const MAIN_SHARE = 0.03;
@@ -39,6 +41,19 @@ export function closeSpelling(a: string, b: string): boolean {
   return short.slice(at + (short.length === long.length ? 1 : 0)) === long.slice(at + 1);
 }
 
+/** One long name with at most two letters added, left out or changed after its first ("Winifrede", "Winefride"), an ending added ("Winefride's") excepted. */
+export function twoLetterSpelling(a: string, b: string): boolean {
+  if (closeSpelling(a, b)) return a[0] === b[0];
+  if (a[0] !== b[0] || Math.min(a.length, b.length) < TWO_LETTERS_MIN || a.startsWith(b) || b.startsWith(a)) return false;
+  let row = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (const [i, letter] of [...a].entries()) {
+    const next = [i + 1];
+    for (let j = 1; j <= b.length; j++) next.push(Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (letter === b[j - 1] ? 0 : 1)));
+    row = next;
+  }
+  return row[b.length] <= 2;
+}
+
 /**
  * Whether two names of people, places or bodies, by their own words, are one name spelt in two ways:
  * the same words but for a long one that differs in a letter after its first ("John Lonsdale" and
@@ -54,7 +69,7 @@ export function oneNameTwoSpellings(a: readonly string[], b: readonly string[], 
 }
 
 /** "Ann" and "Anne". */
-function sameFirstName(a: string, b: string): boolean {
+export function sameFirstName(a: string, b: string): boolean {
   const [short, long] = a.length <= b.length ? [a, b] : [b, a];
   return a === b || (short.length >= 3 && long.length === short.length + 1 && long.startsWith(short));
 }
@@ -83,6 +98,30 @@ export function kinIn(what: string, cast: NonFictionCastLexicon): Kin[] {
 
 function sameHolder(a: Kin, b: Kin): boolean {
   return a.holder.every((word) => b.holder.includes(word)) || b.holder.every((word) => a.holder.includes(word));
+}
+
+/** What a description says of someone, without names: its words in lower case, and the first one. */
+function descriptionWords(what: string, cast: NonFictionCastLexicon): string[] {
+  return (what.match(/(?<![\p{L}'’-])\p{L}+/gu) ?? [])
+    .filter((word, index) => index === 0 || /^\p{Ll}/u.test(word))
+    .map((word) => word.toLowerCase())
+    .filter((word) => word.length >= CONTENT_MIN_LETTERS && !cast.functionWords.has(word));
+}
+
+/**
+ * Whether one description of each of two people says the same of them. Someone described as a
+ * relative is only like another relative of the same person. Without the words of the language
+ * nothing agrees.
+ */
+export function descriptionsAgree(a: StoryMergedEntity, b: StoryMergedEntity, lexicon: StoryLexicon, cast: NonFictionCastLexicon): boolean {
+  if (!cast.supported) return false;
+  const kin = (entity: StoryMergedEntity) => entity.what.flatMap((item) => kinIn(item.text, cast));
+  const [mine, theirs] = [kin(a), kin(b)];
+  if (mine.length + theirs.length > 0) return mine.some((x) => theirs.some((y) => sameHolder(x, y) && x.relation === y.relation));
+  const names = new Set([...a.names, ...b.names].flatMap((name) => ownWords(name.text, lexicon)));
+  const said = (entity: StoryMergedEntity) =>
+    entity.what.map((item) => new Set(descriptionWords(item.text, cast).filter((word) => !names.has(word))));
+  return said(a).some((x) => said(b).some((y) => [...x].filter((word) => y.has(word)).length >= AGREEING_WORDS));
 }
 
 /** The entries of a passage by name. */
@@ -263,13 +302,11 @@ class Namesake {
   /** Words a description or a name says of someone beside the name itself. */
   private content(): { words: Set<string>; roles: Set<string> } {
     const own = new Set(this.entity.names.flatMap((name) => ownWords(name.text, this.lexicon)));
-    const words = this.entity.what.flatMap((item) => item.text.match(/(?<![\p{L}'’-])\p{L}+/gu) ?? []);
-    const plain = words.filter((word, index) => index === 0 || /^\p{Ll}/u.test(word)).map((word) => word.toLowerCase());
     const roles = this.entity.names
       .flatMap((name) => name.key.split(' '))
       .filter((word) => (this.lexicon.titles.has(word) || own.has(word)) && word !== this.mention?.word && !this.lexicon.honorifics.has(word));
     return {
-      words: new Set(plain.filter((word) => word.length >= CONTENT_MIN_LETTERS && !this.cast.functionWords.has(word))),
+      words: new Set(this.entity.what.flatMap((item) => descriptionWords(item.text, this.cast))),
       roles: new Set(roles),
     };
   }
@@ -384,7 +421,7 @@ function group(all: readonly Namesake[], surnames: ReadonlyMap<string, number>, 
  * their descriptions agree, that person is the one the whole book calls by it (see `mainBearer`), or
  * is the only one the name can mean in its chapter; and never one listed beside them in a passage or shown to be another relative of the same person.
  * Everyone else stays an entry of their own, which `split` records, and `apart` lists the pairs
- * for the steps that join later. Works, merged on their own, keep their entries too.
+ * for the steps that join later, with a relative and others of the first name (see `relativesApart`). Works, merged on their own, keep their entries too.
  */
 export function mergeNamesakes(
   passages: readonly StoryPassage[],
@@ -479,12 +516,41 @@ export function mergeNamesakes(
   };
   place(true);
   place(false);
+  const entities = everyone.map((entity, id) => ({ ...entity, id }));
+  const pairs = apart.map(([a, b, reason]): NonFictionApartPair => ({ a: idOf.get(resolve(a))!, b: idOf.get(resolve(b))!, reason }));
+  const known = new Set(pairs.flatMap(({ a, b }) => [`${a} ${b}`, `${b} ${a}`]));
   return {
-    entities: everyone.map((entity, id) => ({ ...entity, id })),
+    entities,
     placement,
-    apart: apart.map(([a, b, reason]) => ({ a: idOf.get(resolve(a))!, b: idOf.get(resolve(b))!, reason })),
+    apart: [...pairs, ...relativesApart(entities, lexicon, cast).filter(({ a, b }) => !known.has(`${a} ${b}`))],
     split,
   };
+}
+
+/**
+ * People known by a first name alone who are described as someone's relative ("Marsh's daughter"),
+ * each with the people of that first name whom nothing makes that relative or gives that family's
+ * name: "Bess" beside "Dame Bess". One of them that a passage calls by the first name alone is left
+ * out, since the name is theirs too.
+ */
+function relativesApart(entities: readonly StoryMergedEntity[], lexicon: StoryLexicon, cast: NonFictionCastLexicon): NonFictionApartPair[] {
+  const people = entities.filter((entity) => entityKind(entity) === 'character');
+  return people.flatMap((entity) => {
+    const [word, ...more] = nameKey(entity.name).split(' ');
+    const kin = entity.what.flatMap((item) => kinIn(item.text, cast));
+    if (more.length > 0 || kin.length === 0) return [];
+    const holders = new Set(kin.flatMap(({ holder }) => holder));
+    return people
+      .filter((other) => {
+        if (other === entity || entity.names.some((name) => other.names.some(({ key }) => key === name.key))) return false;
+        const names = other.names.map((name) => ownWords(name.text, lexicon)).filter((words) => words.length > 0);
+        if (!names.some(([first]) => sameFirstName(first, word)) || names.some((words) => words.slice(1).some((item) => holders.has(item))))
+          return false;
+        const theirs = other.what.flatMap((item) => kinIn(item.text, cast));
+        return !kin.some((x) => theirs.some((y) => sameHolder(x, y) && x.relation === y.relation));
+      })
+      .map((other) => ({ a: Math.min(entity.id, other.id), b: Math.max(entity.id, other.id), reason: 'no-evidence' as const }));
+  });
 }
 
 /** What tells a person from another of the same name, from the first passage that names them: a longer name of theirs, or how it describes them. */

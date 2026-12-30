@@ -29,7 +29,7 @@ describe('createNonFictionGuidePipeline', () => {
   const name = nonFictionPipelineName(pipeline.steps, pipeline.assembleVersion);
 
   it('has the pinned name: a change to a step version or the assembly changes it and marks built guides outdated', () => {
-    expect(name).toBe(`nf.x${STORY_TEXT_EXTRACTION_VERSION}te3na4me4re4ti3li2pr2su3as4`);
+    expect(name).toBe(`nf.x${STORY_TEXT_EXTRACTION_VERSION}te3na4me5re5ti4li2pr2su3as5`);
     expect(pipeline.assembleVersion).toBe(NON_FICTION_ASSEMBLE_VERSION);
   });
 
@@ -56,14 +56,14 @@ describe('createNonFictionGuidePipeline', () => {
     expect(Object.fromEntries(pipeline.steps.map((step) => [step.id, step.version]))).toEqual({
       text: 3,
       names: 4,
-      merge: 4,
-      review: 4,
-      ties: 3,
+      merge: 5,
+      review: 5,
+      ties: 4,
       lines: 2,
       profiles: 2,
       summaries: 3,
     });
-    expect(pipeline.assembleVersion).toBe(4);
+    expect(pipeline.assembleVersion).toBe(5);
   });
 
   it('renders format 1 as it is and no other format', () => {

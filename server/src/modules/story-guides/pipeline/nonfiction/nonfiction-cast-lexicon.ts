@@ -55,6 +55,8 @@ export interface NonFictionCastLexicon {
   defining: NonFictionDefiningCues | null;
   /** Whose relative a description says someone is; null without words. */
   kin: NonFictionKinCues | null;
+  /** "st", "saint": a first name with one is no person of that first name with a surname. */
+  saints: ReadonlySet<string>;
   /** "who", "whose", "in": where a description stops saying what someone is. */
   clauseWords: ReadonlySet<string>;
   /** How a description starts of a thing whose sort a book only lists ("Coin of ...", "Name of ...'s horse"), not explains; null without words. */
@@ -248,6 +250,7 @@ const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
     of: new RegExp(`(?<!\\p{L})${EN_KIN}\\s+of\\s+${EN_HOLDER}`, 'gu'),
     same: new Map([['widow', 'wife']]),
   },
+  saints: words('st saint'),
   clauseWords: words('who whom whose which that when where while with from in at on to and or is was named called'),
   listedThing: EN_LISTED_THING,
 };
@@ -277,6 +280,7 @@ const NONE: Omit<NonFictionCastLexicon, 'language'> = {
   termMark: null,
   defining: null,
   kin: null,
+  saints: new Set(),
   clauseWords: new Set(),
   listedThing: null,
 };

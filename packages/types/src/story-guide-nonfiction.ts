@@ -98,7 +98,7 @@ export interface StoryGuideLink {
   b: string;
   /** English fallback, read as "a <label> b". */
   label: string;
-  /** The first quote. */
+  /** The first quote; in non-fiction, where an end is first named when that comes after the quote. */
   at: StoryGuideAnchor;
   /** The first few quotes, in reading order. */
   quotes: StoryGuideAnchor[];

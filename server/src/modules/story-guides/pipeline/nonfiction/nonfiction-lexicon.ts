@@ -39,10 +39,62 @@ export interface NonFictionLexicon {
   linkPhrases: Partial<Record<StoryGuideLinkType, { a: string; b: string }>>;
   /** What shows a tie by where its two ends stand in a sentence, marked as `LINK_END_A` and `LINK_END_B`. A tie of family is shown only so. */
   tieStructures: Partial<Record<StoryGuideNonFictionTieType, readonly RegExp[]>>;
+  /** What shows a tie to run from b to a, marked as in `tieStructures`; read only where no structure states it from a to b. */
+  tieReversed: Partial<Record<StoryGuideNonFictionTieType, readonly RegExp[]>>;
+  /** What shows whom "he" or "she" stands for; null without cue words, where no pronoun is read. */
+  persons: NonFictionPersonWords | null;
+  /** What shows that the cue of a link is not said of its two ends; null without cue words. */
+  linkMisread: NonFictionLinkMisread | null;
   /** Words of someone who speaks of themselves or to another; null without cue words. */
   addressed: RegExp | null;
   /** Words that tell a reader nothing in a line, because they point at something the line does not hold; null without cue words. */
   vagueLine: RegExp | null;
+}
+
+export interface NonFictionPersonWords {
+  /** Each pronoun, as group `subject` or `possessive`; read over the text as written. */
+  he: RegExp;
+  she: RegExp;
+  /** Titles and words of kin that tell a man or a woman, right before a name. */
+  man: RegExp;
+  woman: RegExp;
+  /** Someone spoken of without a name whom the pronoun could stand for. */
+  someMan: RegExp;
+  someWoman: RegExp;
+  /** "Him" and "her" as an object: right after a name, in the same stretch of words, someone else. */
+  him: RegExp;
+  her: RegExp;
+  /** At the end of the text before a name: a word for someone that is that same person ("a man called"). */
+  sameBefore: RegExp;
+  /** At the start of the text after a name: what the name's own aside or predicate calls that person ("was a merchant"). */
+  sameAfter: RegExp;
+  /** At the end of the text before a surname, and the start of the text after it, where it only tells which thing is meant ("the Marsh papers"). */
+  attribute: { before: RegExp; after: RegExp };
+  /** Someone who speaks of themselves or to another, so that "he" may be whom they speak of. */
+  speaker: RegExp;
+  /** Words before or in a statement that make it a guess, a report or a likeness. */
+  doubted: RegExp;
+  /** Words after a statement that do so ("or so it was said"). */
+  doubtedAfter: RegExp;
+}
+
+/** Each is read over a stretch in which `LINK_END_A` and `LINK_END_B` stand for the ends. */
+export interface NonFictionLinkMisread {
+  /** Whom a writing is said to be by, as group `who`. */
+  writtenBy: RegExp;
+  /** The title of b with whom it is by, as group `who`. */
+  titleBy: RegExp;
+  /** That a wrote something, whoever else is named. */
+  wroteIt: RegExp;
+  /** Words of war, and those that show an argument in spite of them. */
+  warfare: RegExp;
+  argument: RegExp;
+  /** A contrast said to be between two things, which are in group `pair`. */
+  contrastOf: RegExp;
+  /** The word for a contrast where what it is between is not said ("the distinction corresponds to"). */
+  contrastAlone: RegExp;
+  /** A word in that pair that points at something named before. */
+  pointsBack: RegExp;
 }
 
 /** What stands for each end of a link in the sentence a structure is read over. */
@@ -102,7 +154,7 @@ const EN_FAMILY_NAMED = '(?:(?:called|named)\\s+)?[\'"\u2018\u201C]?(?:the\\s+)?
 const EN_NAME_CLOSES = '(?=[\'"\u2019\u201D]?\\s*(?:[,.;:!)\\]]|--|$))';
 const EN_LAST_LISTED = '(?<=(?<!\\p{L})and\\s+[^\\s,]*)';
 const EN_FAMILY_WORDS =
-  `(?:(?!(?:of|to|and|or|with|for|by|in|not|never|no|nearly|almost|would|might|had|step|foster|god|alleged|supposed|reputed|putative|pretended|so-called|spiritual|intellectual|honorary|like)${WORD_EDGE})` +
+  `(?:(?!(?:of|to|and|or|with|for|by|in|not|never|no|nearly|almost|would|might|had|adopted|step|foster|god|alleged|supposed|reputed|putative|pretended|so-called|spiritual|intellectual|honorary|like)${WORD_EDGE})` +
   '\\p{Ll}[\\p{Ll}-]*\\s+)';
 /** The end of a word of kin: "son-in-law" and "son's friend" are someone else. */
 const EN_KIN_EDGE = "(?!\\p{L}|-|['\u2019]s)";
@@ -119,8 +171,12 @@ const EN_BETROTHED = '(?:betrothed|affianced|engaged)(?![\\p{L}-])';
 const EN_LISTED = "(?:\\p{Lu}[\\p{L}'-]*(?:\\s+\\p{Lu}[\\p{L}'-]*)?(?:,\\s*(?:and\\s+)?|\\s+and\\s+)){0,6}";
 /** Words of kin and the name after them: a single relative is the very next name, several may be a list. */
 const relativeNamed = ({ one, many }: EnKin, name: string) =>
-  `(?:(?:${one}${EN_KIN_EDGE}|${many}${EN_KIN_EDGE})\\s+${EN_FAMILY_NAMED}${name}|${one}${EN_KIN_EDGE},\\s+${EN_FAMILY_NAMED}${name}${EN_NAME_CLOSES}|` +
+  `(?:(?:${one}${EN_KIN_EDGE}|${many}${EN_KIN_EDGE})\\s+${EN_FAMILY_NAMED}${name}|${one}${EN_KIN_EDGE}${EN_AND_HEIR},\\s+${EN_FAMILY_NAMED}${name}${EN_NAME_CLOSES}|` +
   `${many}${EN_KIN_EDGE}[,\\s]+${EN_FAMILY_NAMED}${EN_LISTED}(?:${EN_LAST_LISTED}${name}|${name}(?:${EN_NAME_CLOSES}|(?=\\s+and\\s))))`;
+/** The words between a name and a word of kin, none of which makes the kinship a guess. */
+const EN_SURE_WORDS = `(?:(?!(?:perhaps|maybe|probably|possibly|presumably|apparently|seemingly|doubtless|conjecturally)${WORD_EDGE})${EN_FAMILY_WORDS})`;
+/** "Son and heir". */
+const EN_AND_HEIR = '(?:\\s+and\\s+(?:sole\\s+)?heir(?:ess)?)?';
 /** Someone a sentence speaks of without a name, for whom "his" could stand. */
 const EN_SOMEONE = `(?<!\\p{L})(?:king|queen|prince|princess|emperor|empress|duke|duchess|earl|count|baron|lord|lady|knight|pope|priest|monk|nun|man|woman|boy|girl|friend|neighbour|neighbor|master|mistress|patron|rival|son|daughter|father|mother|wife|husband|brother|sister|uncle|aunt|cousin|nephew|niece|bishop|abbot|captain|governor|servant|merchant)s?(?!\\p{L})`;
 /** From a name to "his" or "her" with nobody between that it could stand for, but for what the name's own aside holds. */
@@ -129,9 +185,9 @@ const EN_WHOSE =
   '\\s*(?<!\\p{L})(?:his|her)\\s+[\'"\u2018\u201C]?';
 
 const relativeOf = (kin: EnKin, first: string, second: string) => [
-  `${first}'s\\s+${EN_FAMILY_WORDS}{0,3}${relativeNamed(kin, second)}`,
-  `${second}(?:,|\\s+(?:is|was))\\s+(?:${first}'s\\s+${EN_FAMILY_WORDS}{0,3}${kin.one}${EN_KIN_EDGE}|${EN_FAMILY_WORDS}{0,4}${kin.one}\\s+of\\s+(?:the\\s+)?${first})`,
-  `${first}${EN_WHOSE}${EN_FAMILY_WORDS}{0,3}${relativeNamed(kin, second)}`,
+  `${first}'s\\s+${EN_SURE_WORDS}{0,3}${relativeNamed(kin, second)}`,
+  `${second}(?:,|\\s+(?:is|was))\\s+(?:${first}'s\\s+${EN_SURE_WORDS}{0,3}${kin.one}${EN_KIN_EDGE}|${EN_SURE_WORDS}{0,4}${kin.one}${EN_AND_HEIR}\\s+of\\s+(?:the\\s+)?${first})`,
+  `${first}${EN_WHOSE}${EN_SURE_WORDS}{0,3}${relativeNamed(kin, second)}`,
 ];
 
 const EN_OFFICE =
@@ -146,11 +202,14 @@ const EN_TRADE =
 const EN_NOT_BY = '(?<!(?<!\\p{L})by\\s+(?:\\p{L}+\\.?\\s+)?)';
 const EN_ARTICLES_AND = `(?:(?:a|an|the|then|later|formerly|once|now)\\s+){0,2}${EN_FAMILY_WORDS}{0,2}`;
 
+/** "Had a wife called Bess and three children": the children are those of the one who had both. */
+const EN_AND_A_SPOUSE = `(?:an?\\s+${EN_FAMILY_WORDS}{0,2}${EN_SPOUSE.one}${EN_KIN_EDGE},?\\s+${EN_FAMILY_NAMED}(?:\\p{Lu}[\\p{L}'-]*,?\\s+){1,3}and\\s+)?`;
+
 const EN_TIE_STRUCTURES: Partial<Record<StoryGuideNonFictionTieType, readonly RegExp[]>> = {
   parent_of: namedStructures([
     ...relativeOf(EN_CHILD, '{a}', '{b}'),
     ...relativeOf(EN_PARENT, '{b}', '{a}'),
-    `{a}(?:\\s+and\\s+(?:the\\s+)?(?:\\p{Lu}\\S*\\s*){1,4})?\\s+(?:had|has)\\s+${EN_FAMILY_WORDS}{1,4}` +
+    `{a}(?:\\s+and\\s+(?:the\\s+)?(?:\\p{Lu}\\S*\\s*){1,4})?\\s+(?:(?:certainly|also|already|then|now)\\s+)?(?:had|has)\\s+${EN_AND_A_SPOUSE}${EN_FAMILY_WORDS}{1,4}` +
       `(?:${EN_CHILD.many},\\s+${EN_LISTED}${EN_FAMILY_WORDS}{1,3}){0,3}${relativeNamed(EN_CHILD, '{b}')}`,
   ]),
   spouse_of: namedStructures(
@@ -190,6 +249,67 @@ const EN_TIE_STRUCTURES: Partial<Record<StoryGuideNonFictionTieType, readonly Re
   ]),
 };
 
+const EN_LEARNER = '(?:pupil|student|disciple|apprentice)s?';
+const EN_TEACHER = '(?:teacher|tutor|mentor|instructor|master)s?';
+const EN_HIRED = '(?:employed|hired|appointed|engaged)';
+
+const EN_MAN =
+  'sir|lord|king|prince|emperor|duke|earl|count|baron|father|son|brother|husband|widower|uncle|nephew|grandfather|mr|monsieur|pope|abbot|friar';
+const EN_WOMAN =
+  'dame|lady|queen|princess|empress|duchess|countess|baroness|mother|daughter|sister|wife|widow|aunt|niece|grandmother|mrs|miss|ms|mistress|madam|madame|mademoiselle|abbess|prioress|nun';
+const EN_ANYONE =
+  'person|child|baby|friend|neighbou?r|cousin|patron|rival|servant|agent|clerk|steward|doctor|physician|lawyer|judge|writer|author|poet|painter|scholar|teacher|pupil|' +
+  'student|apprentice|prisoner|colleague|partner|companion|visitor|guest|leader|ruler|heir|successor|predecessor|predecessors|parent|biographer|editor|critic|orphan|stranger';
+const EN_ANY_MAN =
+  'man|boy|lad|youth|gentleman|knight|priest|monk|bishop|archbishop|captain|governor|merchant|master|farmer|miller|soldier|sailor|general|officer|minister|' +
+  'ambassador|envoy|bridegroom|stepson|stepfather|godfather|godson|tutor|professor|president|chancellor|secretary|sultan|tsar|khan';
+const EN_ANY_WOMAN = 'woman|girl|maid|bride|stepdaughter|stepmother|godmother|goddaughter|hostess|widow';
+/** "A tailor", "the old printer": someone by what they do, told by the ending of the word. */
+const EN_DOER =
+  '(?<=(?<!\\p{L})(?:an?|the|this|that|another|one|some|certain)\\s+(?:\\p{Ll}+\\s+)?)' +
+  '(?!(?:letter|river|manor|number|power|order|matter|winter|summer|quarter|paper|chapter|corner|border|tower|water|silver|copper|chamber|dinner|supper|offer|other|former|latter|' +
+  'greater|larger|longer|shorter|higher|lower|upper|better|further|inner|outer|later|earlier|older|younger|elder|whether|never|ever|over|under|after|her|error|terror|floor|door|' +
+  'harbor|honor|labor|favor|color|minor|major|moor|center|theater|member|charter|register|matter|answer|character|danger|anger|finger|shoulder|murder|disorder|weather|affair)(?!\\p{L}))' +
+  '\\p{Ll}{3,}(?:er|or|ist|smith|wright|man)';
+const EN_SOMEONE_NOUN = `(?:${EN_MAN}|${EN_WOMAN}|${EN_ANYONE}|${EN_ANY_MAN}|${EN_ANY_WOMAN}|${EN_DOER})`;
+const EN_PERSONS: NonFictionPersonWords = {
+  he: /(?<!\p{L})(?:(?<subject>[Hh]e)|(?<possessive>[Hh]is))(?!\p{L}|['\u2019]\p{L})/gu,
+  she: /(?<!\p{L})(?:(?<subject>[Ss]he)|(?<possessive>[Hh]er))(?!\p{L}|['\u2019]\p{L})/gu,
+  man: new RegExp(`(?<!\\p{L})(?:${EN_MAN})\\.?,?\\s*$`, 'iu'),
+  woman: new RegExp(`(?<!\\p{L})(?:${EN_WOMAN})\\.?,?\\s*$`, 'iu'),
+  someMan: new RegExp(`(?<![\\p{L}-])(?:${EN_MAN}|${EN_ANYONE}|${EN_ANY_MAN}|${EN_DOER})(?!\\p{L})`, 'giu'),
+  someWoman: new RegExp(`(?<![\\p{L}-])(?:${EN_WOMAN}|${EN_ANYONE}|${EN_ANY_WOMAN}|${EN_DOER})(?!\\p{L})`, 'giu'),
+  him: /^[^,;:.!?]*(?<!\p{L})him(?!\p{L})/iu,
+  her: /^[^,;:.!?]*(?<!\p{L})her(?=\s*(?:[,;:.!?)]|$)|\s+(?:and|or|to|in|at|with|for|by|on|from|as|that|an?|the)(?!\p{L}))/iu,
+  sameBefore: new RegExp(`(?<!\\p{L})${EN_SOMEONE_NOUN},?\\s+(?:(?:called|named)\\s+)?['"\u2018\u201C]?$`, 'iu'),
+  sameAfter: new RegExp(`^(?:,|\\s+(?:is|was|became))\\s+(?:an?|the|then|now|once)\\s[^,.;:!?]{0,50}?(?<!\\p{L})${EN_SOMEONE_NOUN}(?!\\p{L})`, 'iu'),
+  attribute: { before: /(?<!\p{L})[Tt]he\s+$/u, after: /^\s+\p{Ll}/u },
+  speaker: /(?<!\p{L})(?:me|[Mm]y|[Yy]ou|[Yy]our|[Tt]hy|thee|(?<!\p{Lu}[\p{L}'\u2019-]*\s+)I)(?!\p{L})/u,
+  doubted:
+    /(?<!\p{L})(?:perhaps|probably|possibly|maybe|presumably|doubtless|apparently|seem(?:s|ed)?|may|might|could|would|if|whether|unless|said\s+to|believed|thought|supposed(?:ly)?|suspected|claim(?:s|ed)?|pretend(?:s|ed)?|wish(?:es|ed)?|hope[ds]?|allege[ds]?|allegedly|reputed(?:ly)?|rumou?r(?:s|ed)?|legend|gossip|dream(?:s|t|ed)?|fancied|like|than|as\s+though)(?!\p{L})/iu,
+  doubtedAfter:
+    /(?<!\p{L})(?:(?:it|as)\s+(?:is|was|has\s+been)\s+(?:\p{L}+ly\s+)?(?:said|told|rumou?red|believed|thought|supposed|alleged|claimed|reported)|(?:they|people|some|many|men)\s+(?:say|said|believed?|thought|claim(?:ed)?)|according\s+to)(?!\p{L})|,\s*(?:perhaps|probably|possibly|apparently|supposedly|allegedly)\s*(?:[,.;:!?]|$)/iu,
+};
+
+const EN_TIE_REVERSED: Partial<Record<StoryGuideNonFictionTieType, readonly RegExp[]>> = {
+  works_for: structures([
+    `{a}'s\\s+(?:[\\p{L}-]+\\s+){0,3}(?:service|employ|employment|staff|${EN_OFFICE}|servants?|clerks?|agents?)${WORD_EDGE}(?!\\s+(?:with|to|under|for|at|of)\\s)`,
+    `${WORD_EDGE}(?:service|employ|employment|staff|servants?|${EN_OFFICE})\\s+(?:of|to)\\s+(?:the\\s+)?{a}`,
+    `${WORD_EDGE}(?:serv(?:e|es|ed|ing)|work(?:s|ed|ing)?\\s+(?:for|under))\\s+(?:the\\s+)?(?:[\\p{L}-]+\\s+)?{a}`,
+    `{a}\\s+(?:had\\s+|has\\s+)?${EN_HIRED}\\s+(?:[\\p{L}-]+\\s+){0,3}{b}`,
+    `{b}\\s+(?:is|was|had\\s+been)\\s+${EN_HIRED}\\s+(?:[\\p{L}-]+\\s+){0,4}by\\s+(?:[\\p{L}-]+\\s+){0,2}{a}`,
+  ]),
+  teaches: structures([
+    `{a}(?:,|\\s+(?:is|was|became|had\\s+been))\\s+(?:[\\p{L}-]+\\s+){0,3}${EN_LEARNER}\\s+of\\s+(?:[\\p{L}-]+\\s+){0,2}{b}`,
+    `{b}'s\\s+(?:[\\p{L}-]+\\s+){0,2}${EN_LEARNER}[,\\s]+{a}`,
+    `{a}(?:,|\\s+(?:is|was|became|had\\s+been))\\s+{b}'s\\s+(?:[\\p{L}-]+\\s+){0,2}${EN_LEARNER}`,
+    `{b}\\s+(?:had\\s+)?(?:taught|tutored|instructed)\\s+(?:[\\p{L}-]+\\s+){0,2}{a}`,
+    `{a}\\s+(?:is|was|had\\s+been)\\s+(?:taught|tutored|instructed)\\s+(?:[\\p{L}-]+\\s+){0,3}by\\s+(?:[\\p{L}-]+\\s+){0,2}{b}`,
+    `{a}'s\\s+(?:[\\p{L}-]+\\s+){0,2}${EN_TEACHER}[,\\s]+{b}`,
+    `{b}(?:,|\\s+(?:is|was|became|had\\s+been))\\s+(?:[\\p{L}-]+\\s+){0,3}${EN_TEACHER}\\s+(?:of|to)\\s+(?:[\\p{L}-]+\\s+){0,2}{a}`,
+  ]),
+};
+
 const EN_LINK_CUES: Record<StoryGuideLinkType, RegExp> = {
   argues_against: cue(
     `against|oppos${W}|reject${W}|refut${W}|critici[sz]${W}|critique|critic|den(?:y|ies|ied|ial)|disput${W}|object${W}|attack${W}|contradict${W}|` +
@@ -226,6 +346,30 @@ const EN_ADDRESSED = new RegExp(
 const EN_NO_CONTRAST = 'only|merely|just|simply|solely|alone|also|even';
 const EN_WRITING =
   'books?|works?|essays?|treatises?|papers?|articles?|volumes?|poems?|pamphlets?|tracts?|dialogues?|stud(?:y|ies)|lectures?|memoirs?';
+
+const EN_WRITTEN = 'written|composed|penned|drafted|authored';
+const EN_CONTRAST_NOUN = '(?:contrast|opposition|distinction|difference|struggle|conflict|antagonism|tension)s?';
+const EN_LINK_MISREAD: NonFictionLinkMisread = {
+  writtenBy: new RegExp(
+    `${WORD_EDGE}(?:${EN_WRITTEN}|${EN_WRITING})\\s+(?:(?!by${WORD_EDGE})[\\p{L}\\p{N}'-]+\\s+){0,5}by\\s+(?<who>(?:[^\\s.;:!?]+\\s*){1,8})`,
+    'iu',
+  ),
+  titleBy: new RegExp(`${LINK_END_B},?\\s+(?:(?:is|was|were)\\s+)?(?:(?:${EN_WRITTEN})\\s+)?by\\s+(?<who>(?:[^\\s.;:!?]+\\s*){1,8})`, 'iu'),
+  wroteIt: new RegExp(
+    `${LINK_END_A},?\\s+(?:(?:who|had|has|himself|herself|also|then|later)\\s+){0,3}(?:wrote|writes|composed|penned|drafted)${WORD_EDGE}`,
+    'iu',
+  ),
+  warfare: cue(
+    'campaigns?|wars?|warfare|battles?|expeditions?|sieges?|besieg(?:ed|es|ing)|troops|arm(?:y|ies)|invasions?|invad(?:e|ed|es|ing)|raids?|fleets?|legions?|soldiers?|military',
+  ),
+  argument: cue(
+    `argu${W}|reject${W}|refut${W}|critici[sz]${W}|critique|critics?|den(?:y|ies|ied|ial)|disput${W}|contradict${W}|dissent${W}|disagree${W}|rebut${W}|fallac${W}|mistaken|` +
+      `erroneous|wrote|writ(?:es?|ing|ings|ten)|book|essay|pamphlets?|doctrines?|theor(?:y|ies)|opinions?|views?|philosoph${W}|teachings?`,
+  ),
+  contrastOf: new RegExp(`${WORD_EDGE}${EN_CONTRAST_NOUN}\\s+between\\s+(?<pair>[^.;:!?]+)`, 'iu'),
+  contrastAlone: new RegExp(`${WORD_EDGE}${EN_CONTRAST_NOUN}${WORD_EDGE}(?!\\s+(?:between|from|to|with)${WORD_EDGE})`, 'giu'),
+  pointsBack: cue('it|its|this|that|these|those|them|they|he|she|him|her|former|latter|both|two'),
+};
 
 /** Up to `most` words between two places of a structure, none of them a preposition, which would hang what follows on another word. */
 const GAP = (most: number, except = EN_PREPOSITIONS) => `(?:(?!(?:${except})${WORD_EDGE})[\\p{L}\\p{N}'-]+\\s+){0,${most}}`;
@@ -317,6 +461,9 @@ export function nonFictionLexicon(language: string | null | undefined): NonFicti
       nameEndings: supported ? EN_NAME_ENDINGS : '',
       tieCues: supported ? EN_TIE_CUES : {},
       tieStructures: supported ? EN_TIE_STRUCTURES : {},
+      tieReversed: supported ? EN_TIE_REVERSED : {},
+      persons: supported ? EN_PERSONS : null,
+      linkMisread: supported ? EN_LINK_MISREAD : null,
       addressed: supported ? EN_ADDRESSED : null,
       linkCues: supported ? EN_LINK_CUES : {},
       linkStructures: supported ? EN_LINK_STRUCTURES : {},

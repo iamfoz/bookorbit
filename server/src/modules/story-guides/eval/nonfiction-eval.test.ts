@@ -310,6 +310,22 @@ describe('links', () => {
     expect(measure(linkMeasures(read, book), 'links.support.paragraph').value).toBe(1);
   });
 
+  it('reads and shows the quotes of a link, not the word it holds from', () => {
+    const later = link('m-comte', 'influenced', 'jones', 'Jones lived in Paris');
+    later.at = at(0, 'Treatise');
+    const { index: read, book } = index(guide({ links: [later] }));
+    const measures = linkMeasures(read, book);
+    expect(measure(measures, 'links.support.paragraph').items).toEqual(['m-comte influenced jones (s0: "Jones lived in Paris")']);
+    expect(measure(measures, 'links.anchors-lost').value).toBe(0);
+  });
+
+  it('counts no names around the word a link holds from as its support', () => {
+    const later = link('smith', 'influenced', 'jones', 'Custom is another matter');
+    later.at = at(0, 'Treatise');
+    const { index: read, book } = index(guide({ links: [later] }));
+    expect(measure(linkMeasures(read, book), 'links.support.neither').value).toBe(1);
+  });
+
   it('lists a link with a missing end, with both ends in one entry, and a repeated key', () => {
     const payload = guide({
       links: [
@@ -950,6 +966,13 @@ describe('links with a negated cue', () => {
     const negated = negatedLinkMeasure(built, book);
     expect(negated).toMatchObject({ value: 1, of: 2 });
     expect(negated.items[0]).toMatch(/^duty part_of christian-ethics .*: "scarcely" by "department"$/u);
+  });
+
+  it('does not read the sentence of the word a link holds from', () => {
+    const later = essayLink('toleration', 'part_of', 'liberty', 'Toleration is a part of liberty');
+    later.at = essayLink('duty', 'part_of', 'christian-ethics', 'scarcely').at;
+    const { index: built, book } = essayIndex(essay({ entities: entities(), links: [later] }));
+    expect(negatedLinkMeasure(built, book).value).toBe(0);
   });
 
   it('reads the whole sentence when the quote holds no cue word', () => {

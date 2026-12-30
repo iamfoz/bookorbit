@@ -25,6 +25,9 @@ describe('nonFictionLexicon', () => {
       expect(lexicon.tieCues).toEqual({});
       expect(lexicon.tieStructures).toEqual({});
       expect(lexicon.addressed).toBeNull();
+      expect(lexicon.tieReversed).toEqual({});
+      expect(lexicon.persons).toBeNull();
+      expect(lexicon.linkMisread).toBeNull();
       expect(lexicon.linkCues).toEqual({});
       expect(lexicon.linkStructures).toEqual({});
       expect(lexicon.cueDenied).toBeNull();
