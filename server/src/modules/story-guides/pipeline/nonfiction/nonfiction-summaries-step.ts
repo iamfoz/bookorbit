@@ -95,16 +95,22 @@ export const NON_FICTION_SUMMARY_CHECK_SYSTEM =
 
 /** Any change to it bumps the step's version. */
 export const NON_FICTION_SUMMARY_CORRECTION_SYSTEM =
-  'The summary below, of one stretch of a non-fiction book, states something the stretch contradicts. Under it stands each clause that ' +
-  'is wrong, with what is wrong in it, the passage of the stretch that shows it and what the stretch says instead. Write the two ' +
-  'parts of the summary again with each wrong statement put right, saying no more than that passage of the stretch supports. Keep ' +
-  'whatever else such a clause says, leave everything else as it is, add nothing, and do not mention the correction: together at most ' +
-  `${NON_FICTION_SUMMARY_WORDS} words. Keep the language of the summary.\n` +
-  `Answer with JSON only: ${SHAPE}`;
+  'The summary below, of one stretch of a non-fiction book, states something the stretch contradicts. Under it stand the numbered ' +
+  'sentences of the summary, or clauses of one, that are wrong. Each has the most words it may take and every fault in it: what is wrong ' +
+  'in it, what is so instead, and the passage of the stretch that shows it. Write each of them again with every fault put right:\n' +
+  '- change only what is wrong. Keep every other name, date, number and fact in it. Where the fault cannot be put right in a few words, ' +
+  'leave the wrong words out and keep the rest;\n' +
+  '- write it in the brief style of the summary, as a part of it: it takes the place of the old words, between the words that stand ' +
+  'before and after them;\n' +
+  '- use the passage only to see what is so. Do not copy its wording at length, and add nothing else from it;\n' +
+  '- say what is so and not what is not. Do not mention the stretch, the passage or the correction;\n' +
+  '- name a person where "he", "she", "him" or "her" could be taken for someone else.\n' +
+  'Keep the language of the summary.\n' +
+  'Answer with JSON only: {"sentences": [{"number": <number>, "sentence": "<the sentence or clause written again>"}]}';
 
 /**
- * A second look at statements of a summary, each beside the passage it rests on, and at what a
- * rewrite made of them. It is told no earlier verdict. Any change to it bumps the step's version.
+ * A second look at statements of a summary, each beside the passage it rests on. It is told no
+ * earlier verdict. Any change to it bumps the step's version.
  */
 export const NON_FICTION_SUMMARY_LOOK_SYSTEM =
   'Between <summary> tags stands a short summary of one stretch of a non-fiction book. Under it stand numbered statements from the ' +
@@ -131,6 +137,11 @@ export const NON_FICTION_SUMMARY_LOOK_SYSTEM =
   'Answer with JSON only: {"statements": [{"number": <number>, "statement": "<statement>", "says": "<what the passage says>", ' +
   '"verdict": "<verdict>", "correction": "<correction>"}]}';
 
+/** What the look at a correction is told besides: a whole sentence is judged there, by a passage that bears on one fault. Any change to it bumps the step's version. */
+export const NON_FICTION_SUMMARY_JUDGE_RULE =
+  'A statement here may say more than its passage covers: what the passage says nothing of counts neither for it nor against it. It is ' +
+  'contradicted if any part of it conflicts with the passage, however much else in it is right.\n';
+
 const STATEMENT_FIELDS = ['clause', 'statement', 'quote', 'verdict', 'correction'] as const;
 
 export const NON_FICTION_SUMMARY_CHECK_SCHEMA: NonNullable<AiStepRequest['schema']> = {
@@ -147,6 +158,23 @@ export const NON_FICTION_SUMMARY_CHECK_SCHEMA: NonNullable<AiStepRequest['schema
     },
   },
   required: ['statements'],
+  additionalProperties: false,
+};
+
+export const NON_FICTION_SUMMARY_CORRECTION_SCHEMA: NonNullable<AiStepRequest['schema']> = {
+  type: 'object',
+  properties: {
+    sentences: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { number: { type: 'integer' }, sentence: { type: 'string' } },
+        required: ['number', 'sentence'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['sentences'],
   additionalProperties: false,
 };
 
@@ -285,10 +313,27 @@ export function nonFictionSummaryCheckRequest(
   };
 }
 
-/** What a second look judges: a statement of the summary, or a clause of its rewrite, and the passage it rests on. */
+/** What a look judges: a statement of the summary, or a corrected sentence of it, and the passage it rests on. */
 export interface SummaryLook {
   text: string;
   passage: string;
+}
+
+function lookRequest(
+  system: string,
+  summary: string,
+  looks: readonly SummaryLook[],
+  lexicon: StoryLexicon,
+  authors: readonly string[],
+): AiStepRequest {
+  const items = looks.map(({ text, passage }, index) => `${index + 1}. statement: ${text}\n   passage: ${passage}`);
+  return {
+    system: writingIn(withRule(system, speakerRule(authors, lexicon)), lexicon, 'every statement, what the passage says and every correction'),
+    user: `<summary>\n${summary}\n</summary>\n\n${items.join('\n\n')}`,
+    schema: NON_FICTION_SUMMARY_LOOK_SCHEMA,
+    maxOutputTokens: SUMMARIES_MAX_OUTPUT_TOKENS,
+    effort: 'medium',
+  };
 }
 
 /** One request to judge statements against their passages, the summary shown for what its pronouns stand for. */
@@ -298,36 +343,43 @@ export function nonFictionSummaryLookRequest(
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
   authors: readonly string[] = [],
 ): AiStepRequest {
-  const items = looks.map(({ text, passage }, index) => `${index + 1}. statement: ${text}\n   passage: ${passage}`);
-  return {
-    system: writingIn(
-      withRule(NON_FICTION_SUMMARY_LOOK_SYSTEM, speakerRule(authors, lexicon)),
-      lexicon,
-      'every statement, what the passage says and every correction',
-    ),
-    user: `<summary>\n${summary}\n</summary>\n\n${items.join('\n\n')}`,
-    schema: NON_FICTION_SUMMARY_LOOK_SCHEMA,
-    maxOutputTokens: SUMMARIES_MAX_OUTPUT_TOKENS,
-    effort: 'medium',
-  };
+  return lookRequest(NON_FICTION_SUMMARY_LOOK_SYSTEM, summary, looks, lexicon, authors);
 }
 
-/** The one rewrite of a summary the stretch contradicts. It sees the stretch only through the passages round the quotes. */
-export function nonFictionSummaryCorrectionRequest(
-  parts: Pick<NonFictionSummaryParts, 'claim' | 'support'>,
-  objections: readonly (Pick<SummaryObjection, 'clause' | 'statement' | 'correction'> & { passage: string })[],
+/** The same for corrected sentences, each whole beside the passage of one fault it had, the new summary shown. */
+export function nonFictionSummaryJudgeRequest(
+  summary: string,
+  looks: readonly SummaryLook[],
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
   authors: readonly string[] = [],
 ): AiStepRequest {
-  const wrong = objections.map(
-    (item) =>
-      `- clause: "${item.clause}"\n  wrong in it: ${item.statement}\n  passage of the stretch: ${item.passage}\n` +
-      `  what it says instead: ${item.correction}`,
+  return lookRequest(withRule(NON_FICTION_SUMMARY_LOOK_SYSTEM, NON_FICTION_SUMMARY_JUDGE_RULE), summary, looks, lexicon, authors);
+}
+
+/** A sentence or clause of a summary to be put right, with all that is wrong in it. */
+export interface SummaryCorrection {
+  text: string;
+  maxWords: number;
+  faults: readonly { statement: string; correction: string; passage: string }[];
+}
+
+/** The one request to put wrong sentences right. It sees the stretch only through the passages round the quotes. */
+export function nonFictionSummaryCorrectionRequest(
+  parts: Pick<NonFictionSummaryParts, 'claim' | 'support'>,
+  wrong: readonly SummaryCorrection[],
+  lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
+  authors: readonly string[] = [],
+): AiStepRequest {
+  const items = wrong.map(({ text, maxWords, faults }, index) =>
+    [
+      `${index + 1}. sentence: ${text}\n   at most ${maxWords} words`,
+      ...faults.map((fault) => `   wrong in it: ${fault.statement}\n   what is so: ${fault.correction}\n   passage: ${fault.passage}`),
+    ].join('\n'),
   );
   return {
-    system: writingIn(withRule(NON_FICTION_SUMMARY_CORRECTION_SYSTEM, speakerRule(authors, lexicon)), lexicon, 'the summary'),
-    user: `claim: "${parts.claim}"\nsupport: "${parts.support}"\n\n${wrong.join('\n')}`,
-    schema: NON_FICTION_SUMMARIES_SCHEMA,
+    system: writingIn(withRule(NON_FICTION_SUMMARY_CORRECTION_SYSTEM, speakerRule(authors, lexicon)), lexicon, 'every sentence'),
+    user: `claim: "${parts.claim}"\nsupport: "${parts.support}"\n\n${items.join('\n\n')}`,
+    schema: NON_FICTION_SUMMARY_CORRECTION_SCHEMA,
     maxOutputTokens: SUMMARIES_MAX_OUTPUT_TOKENS,
     effort: 'medium',
   };
@@ -347,21 +399,35 @@ export function nonFictionSummaryProblem(summary: string, names: LineNames): { r
 const SENTENCE_END = /[.!?\u2026\u3002\uFF01\uFF1F]["'\u201D\u2019)\]]*\s+(?=["'\u201C\u2018([]?[\p{Lu}\p{N}])/gu;
 const LAST_WORD = /([\p{L}\p{N}]+)\.["'\u201D\u2019)\]]*\s+$/u;
 
-/** The sentences of a text. The full stop of a title or of an initial ("Dr. Hale", "J. Hale") ends none. */
-export function summarySentences(text: string, lexicon: StoryLexicon = ENGLISH_STORY_LEXICON): string[] {
-  const sentences: string[] = [];
+interface Piece {
+  text: string;
+  /** Where it stands in the text it was cut from. */
+  at: number;
+}
+
+function sentencePieces(text: string, lexicon: StoryLexicon): Piece[] {
+  const sentences: Piece[] = [];
   let from = 0;
+  const add = (to: number) => {
+    const raw = text.slice(from, to);
+    const sentence = raw.trim();
+    if (sentence) sentences.push({ text: sentence, at: from + raw.indexOf(sentence) });
+    from = to;
+  };
   for (const match of text.matchAll(SENTENCE_END)) {
     const end = match.index + match[0].length;
     const word = LAST_WORD.exec(text.slice(from, end))?.[1] ?? '';
     const short = word.toLowerCase();
     if (word.length === 1 || lexicon.titles.has(short) || lexicon.honorifics.has(short)) continue;
-    sentences.push(text.slice(from, end).trim());
-    from = end;
+    add(end);
   }
-  const rest = text.slice(from).trim();
-  if (rest) sentences.push(rest);
+  add(text.length);
   return sentences;
+}
+
+/** The sentences of a text. The full stop of a title or of an initial ("Dr. Hale", "J. Hale") ends none. */
+export function summarySentences(text: string, lexicon: StoryLexicon = ENGLISH_STORY_LEXICON): string[] {
+  return sentencePieces(text, lexicon).map((sentence) => sentence.text);
 }
 
 const FULL_WIDTH_END = /[\u3002\uFF01\uFF1F]/u;
@@ -386,15 +452,9 @@ const EN_LEANS_BACK =
 const EN_CLAUSE_LEANS_BACK =
   /^["'\u201C\u2018([]*(?:while|whereas|which|who|whom|whose|where|when|because|since|as|though|although|for|with|some|others?|another|the (?:others?|former|latter|same|rest|second|third|fourth|last)|(?:after|against|among|before|beside|besides|by|from|in|like|of|on|through|to|under|with|without) (?:him|her|it|this|that|these|those|them))(?![\p{L}\p{N}])/iu;
 
-interface Clause {
-  text: string;
-  /** Where it stands in its sentence. */
-  at: number;
-}
-
 /** The clauses of a sentence, cut at its semicolons only, and at none within brackets or quotation marks. */
-function sentenceClauses(sentence: string): Clause[] {
-  const clauses: Clause[] = [];
+function sentenceClauses(sentence: string): Piece[] {
+  const clauses: Piece[] = [];
   const semicolons = new Set(Array.from(sentence.matchAll(SEMICOLON), (match) => match.index));
   const open: string[] = [];
   let from = 0;
@@ -416,12 +476,17 @@ function sentenceClauses(sentence: string): Clause[] {
   return clauses;
 }
 
+function capitalised(text: string): string {
+  const first = String.fromCodePoint(text.codePointAt(0) ?? 32);
+  return first.toLocaleUpperCase() + text.slice(first.length);
+}
+
 /** Some clauses of a sentence as a sentence of their own. */
-function clausesAsSentence(sentence: string, kept: readonly Clause[]): string {
+function clausesAsSentence(sentence: string, kept: readonly Piece[]): string {
   const body = kept.map((clause) => clause.text).join(' ');
-  const ended = END_MARK.test(body) ? body : body.replace(/\s*[;,\uFF1B\u061B]$/u, '') + (FULL_WIDTH_END.test(sentence) ? '\u3002' : '.');
-  const first = String.fromCodePoint(ended.codePointAt(0) ?? 32);
-  return first.toLocaleUpperCase() + ended.slice(first.length);
+  const bare = body.replace(/\s*[;,\uFF1B\u061B]$/u, '');
+  const ended = END_MARK.test(body) || STOPS.test(bare) || CLOSED_WITH_STOP.test(bare);
+  return capitalised(ended ? bare : bare + (FULL_WIDTH_END.test(sentence) ? '\u3002' : '.'));
 }
 
 /**
@@ -430,8 +495,8 @@ function clausesAsSentence(sentence: string, kept: readonly Clause[]): string {
  * pronoun for its subject did ("It lists the tools; the men; and the wages"). What leans is known
  * for English only: in any other language nothing after the first bad clause is kept.
  */
-function standingClauses(clauses: readonly Clause[], bad: (clause: Clause) => boolean, english: boolean): { kept: Clause[]; endsCut: boolean } {
-  const kept: Clause[] = [];
+function standingClauses(clauses: readonly Piece[], bad: (clause: Piece) => boolean, english: boolean): { kept: Piece[]; endsCut: boolean } {
+  const kept: Piece[] = [];
   let cut = false;
   for (const clause of clauses) {
     const leans = cut && (EN_LEANS_BACK.test(clause.text) || EN_CLAUSE_LEANS_BACK.test(clause.text));
@@ -464,7 +529,7 @@ export function fitNonFictionSummary(
   let claim = parts.claim;
   if (early(claim) || long(claim)) {
     const first = summarySentences(claim, lexicon)[0] ?? '';
-    const kept: Clause[] = [];
+    const kept: Piece[] = [];
     for (const clause of sentenceClauses(first)) {
       const longer = clausesAsSentence(first, [...kept, clause]);
       if (early(longer) || long(longer)) break;
@@ -511,9 +576,8 @@ export function knowingAuthors(names: LineNames, authors: readonly string[]): Li
 
 export type SummaryVerdict = 'supported' | 'contradicted' | 'not found';
 
-/** A statement the check did not call supported. */
+/** A statement the check called contradicted. */
 export interface SummaryObjection {
-  verdict: Exclude<SummaryVerdict, 'supported'>;
   /** The words of the summary the wrong statement stands in; they may hold a right one too. */
   clause: string;
   statement: string;
@@ -527,7 +591,7 @@ export interface CheckedObjection extends SummaryObjection {
   clauseFound: boolean;
   /** What the second look says of the statement; null when it was not asked. */
   second: SummaryVerdict | 'missing' | null;
-  /** What the look at the rewrite says of what the clause became; null when it was not asked. */
+  /** What the look at the correction of its sentence says, by its passage; null when it was not asked. */
   rewrite: SummaryVerdict | 'missing' | null;
   /** Whether it was acted on. */
   used: boolean;
@@ -540,15 +604,17 @@ export interface SummaryVerdicts {
   notFound: number;
 }
 
-/** At most this many statements of one summary get a second look, those first called contradicted before the rest. */
+/** At most this many statements of one summary get a second look. */
 export const SUMMARY_OBJECTIONS = 6;
 /** At most this many are stored, those acted on first, then those looked at. */
 export const SUMMARY_OBJECTIONS_STORED = 12;
 const OBJECTION_CHARS = 500;
 /** A shorter quote is found in any stretch and shows nothing. */
 const QUOTE_MIN_WORDS = 4;
-/** A shorter clause may stand in sentences that are right, and in a rewrite that is. */
+/** A shorter clause may stand in sentences that are right. */
 const CLAUSE_FOUND_MIN_WORDS = 3;
+/** How many words a correction may add to a sentence, and all of them to the summary. */
+export const SUMMARY_CORRECTION_MORE_WORDS = 15;
 
 function verdictOf(value: unknown): SummaryVerdict | null {
   const word = typeof value === 'string' ? value.toLowerCase().replace(/[^a-z]/gu, '') : '';
@@ -562,18 +628,38 @@ function textField(value: unknown): string {
   return text.length > OBJECTION_CHARS ? '' : text;
 }
 
-function statementsOf(reply: string): unknown[] | null {
-  const wrapped = parseJsonReply(reply)?.statements;
+/** The list a reply wraps under a key, or that it is. */
+function listOf(reply: string, key: string): unknown[] | null {
+  const wrapped = parseJsonReply(reply)?.[key];
   return Array.isArray(wrapped) ? (wrapped as unknown[]) : leadingJsonList(reply);
 }
 
 /**
- * The answer's statements: how many it gave, how it judged them, and all it calls contradicted or
- * not found, a field that is missing or far too long left empty. Null for an answer without a list,
- * or with none that holds a verdict: a summary always states something, so that one was not checked.
+ * What `read` finds in the items of a list, by their number from 1 to `count`; the first to a number
+ * counts. Null when it finds nothing, or when the list counts from 0: all in it would then fall on
+ * the wrong number.
+ */
+function byNumber<T>(list: readonly unknown[] | null, count: number, read: (item: Record<string, unknown>) => T | null): Map<number, T> | null {
+  const found = new Map<number, T>();
+  for (const item of list ?? []) {
+    if (item === null || typeof item !== 'object') continue;
+    const { number: given } = item as Record<string, unknown>;
+    const number = typeof given === 'string' ? Number(/^\s*(\d+)\.?\s*$/u.exec(given)?.[1] ?? NaN) : given;
+    if (number === 0) return null;
+    if (typeof number !== 'number' || !Number.isInteger(number) || number < 1 || number > count || found.has(number)) continue;
+    const value = read(item as Record<string, unknown>);
+    if (value !== null) found.set(number, value);
+  }
+  return found.size > 0 ? found : null;
+}
+
+/**
+ * The answer's statements: how many it gave, how it judged them, and all it calls contradicted, a
+ * field that is missing or far too long left empty. Null for an answer without a list, or with none
+ * that holds a verdict: a summary always states something, so that one was not checked.
  */
 export function readSummaryObjections(reply: string): { given: number; verdicts: SummaryVerdicts; objections: SummaryObjection[] } | null {
-  const list = statementsOf(reply);
+  const list = listOf(reply, 'statements');
   if (!list) return null;
   const verdicts: SummaryVerdicts = { supported: 0, contradicted: 0, notFound: 0 };
   const objections: SummaryObjection[] = [];
@@ -583,30 +669,26 @@ export function readSummaryObjections(reply: string): { given: number; verdicts:
     const verdict = verdictOf(field('verdict'));
     if (!verdict) continue;
     verdicts[verdict === 'not found' ? 'notFound' : verdict]++;
-    if (verdict === 'supported') continue;
-    objections.push({ verdict, clause: field('clause'), statement: field('statement'), quote: field('quote'), correction: field('correction') });
+    if (verdict !== 'contradicted') continue;
+    objections.push({ clause: field('clause'), statement: field('statement'), quote: field('quote'), correction: field('correction') });
   }
   const judged = verdicts.supported + verdicts.contradicted + verdicts.notFound;
   return judged > 0 ? { given: list.length, verdicts, objections } : null;
 }
 
-/**
- * What a second look says of each statement, by its number from 1 to `count`; the first answer to a
- * number counts. Null when no number has a verdict, or when it counts from 0: its verdicts would
- * fall on the wrong statements.
- */
+/** What a look says of each statement, by its number. */
 export function readSummaryLook(reply: string, count: number): Map<number, { verdict: SummaryVerdict; correction: string }> | null {
-  const judged = new Map<number, { verdict: SummaryVerdict; correction: string }>();
-  for (const item of statementsOf(reply) ?? []) {
-    if (item === null || typeof item !== 'object') continue;
-    const { number: given, verdict: word, correction } = item as Record<string, unknown>;
-    const number = typeof given === 'string' ? Number(/^\s*(\d+)\.?\s*$/u.exec(given)?.[1] ?? NaN) : given;
-    const verdict = verdictOf(word);
-    if (number === 0) return null;
-    if (typeof number !== 'number' || !Number.isInteger(number) || number < 1 || number > count || !verdict || judged.has(number)) continue;
-    judged.set(number, { verdict, correction: textField(correction) });
-  }
-  return judged.size > 0 ? judged : null;
+  return byNumber(listOf(reply, 'statements'), count, (item) => {
+    const verdict = verdictOf(item.verdict);
+    return verdict && { verdict, correction: textField(item.correction) };
+  });
+}
+
+/** The sentences written again, each on one line and with its no-break spaces, by their number. */
+export function readSummaryCorrections(reply: string, count: number): Map<number, string> | null {
+  return byNumber(listOf(reply, 'sentences'), count, ({ sentence }) =>
+    typeof sentence === 'string' ? sentence.replace(/[^\S\u00A0\u202F]+/gu, ' ').trim() || null : null,
+  );
 }
 
 const WORD_BEFORE = new RegExp(`${WORD_CHAR}$`, 'u');
@@ -663,77 +745,160 @@ function corrects(item: SummaryObjection, correction: string, lexicon: StoryLexi
 }
 
 /**
- * The objections worth a second look: quote and clause found, and one called contradicted with a
- * correction. Those come first when there are too many, but the list is in the order of the
- * summary, so that it does not tell what the first verdict was.
+ * The objections worth a second look: quote and clause found, and with a correction. The list is in
+ * the order of the summary.
  */
 export function objectionsToLookAt<T extends CheckedObjection>(
   checked: readonly T[],
   summary: string,
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
 ): T[] {
-  const found = checked.filter((item) => item.quoteFound && item.clauseFound);
-  const wrong = found.filter((item) => item.verdict === 'contradicted' && corrects(item, item.correction, lexicon));
-  const chosen = [...wrong, ...found.filter((item) => item.verdict === 'not found')].slice(0, SUMMARY_OBJECTIONS);
-  const at = new Map(chosen.map((item) => [item, wordsAt(item.clause, summary, lexicon)?.[0] ?? 0]));
-  return checked.filter((item) => at.has(item)).sort((a, b) => at.get(a)! - at.get(b)!);
+  const place = (item: T) => wordsAt(item.clause, summary, lexicon)?.[0] ?? 0;
+  return checked
+    .filter((item) => item.quoteFound && item.clauseFound && corrects(item, item.correction, lexicon))
+    .slice(0, SUMMARY_OBJECTIONS)
+    .sort((a, b) => place(a) - place(b));
+}
+
+/** A piece of a summary that is put right or taken out whole: a clause of a sentence, cut at its semicolons. */
+export interface SummaryUnit extends Piece {
+  part: 'claim' | 'support';
+  /** Whether a sentence begins with it. */
+  opens: boolean;
+}
+
+/** The units of a summary in their order, each with its place in its part. */
+export function summaryUnits(parts: NonFictionSummaryParts, lexicon: StoryLexicon = ENGLISH_STORY_LEXICON): SummaryUnit[] {
+  return (['claim', 'support'] as const).flatMap((part) =>
+    sentencePieces(parts[part], lexicon).flatMap(({ text, at }) =>
+      sentenceClauses(text).map((clause, index) => ({ part, opens: index === 0, text: clause.text, at: at + clause.at })),
+    ),
+  );
+}
+
+/** Which units a clause of the summary touches, by index, those that hold its words again included. */
+export function unitsWith(
+  clause: string,
+  parts: NonFictionSummaryParts,
+  units: readonly SummaryUnit[],
+  lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
+): number[] {
+  const span = wordsAt(clause, parts.text, lexicon);
+  const supportAt = parts.text.length - parts.support.length;
+  return units.flatMap(({ part, text, at }, index) => {
+    const start = part === 'claim' ? at : supportAt + at;
+    const touched = span !== null && span[0] < start + text.length && span[1] > start;
+    return touched || wordsAt(clause, text, lexicon) !== null ? [index] : [];
+  });
 }
 
 /**
- * The summary without the clauses of its support, cut at semicolons, that hold a wrong one, nor
- * those right after that lean on it. `claimWrong` says that a wrong clause lies in the claim, which
- * stays as it is: a claim is one sentence, and nothing else of the summary can stand in its place.
+ * The summary with the units in `fixed` replaced and those of the support in `cut` taken out, with
+ * the ones right after that lean on them. A unit of the claim is never taken out: nothing else of the
+ * summary can stand in its place. All else stays as it was, letter for letter.
  */
-export function cutWrongStatements(
+export function summaryOfUnits(
   parts: NonFictionSummaryParts,
-  wrongClauses: readonly string[],
-  lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
+  units: readonly SummaryUnit[],
+  fixed: ReadonlyMap<number, string>,
+  cut: ReadonlySet<number>,
   language: string | null = null,
-): { parts: NonFictionSummaryParts; claimWrong: boolean } {
-  const spans = wrongClauses.flatMap((clause) => {
-    const span = wordsAt(clause, parts.text, lexicon);
-    return span ? [span] : [];
-  });
-  const wrong = (text: string, start: number) =>
-    spans.some(([from, to]) => from < start + text.length && to > start) || wrongClauses.some((clause) => wordsAt(clause, text, lexicon) !== null);
+): NonFictionSummaryParts {
   const { supported: english } = nonFictionLexicon(language);
-  const kept: string[] = [];
-  let at = parts.claim.length;
-  let cut = false;
-  for (const sentence of summarySentences(parts.support, lexicon)) {
-    at = parts.text.indexOf(sentence, at);
-    const start = at;
-    const leans = cut && english && EN_LEANS_BACK.test(sentence);
-    const whole = !leans && !wrong(sentence, start);
-    if (whole) kept.push(sentence);
-    const left = whole || leans ? null : standingClauses(sentenceClauses(sentence), (clause) => wrong(clause.text, start + clause.at), english);
-    if (left && left.kept.length > 0) kept.push(clausesAsSentence(sentence, left.kept));
-    cut = leans || (left?.endsCut ?? false);
-    at += sentence.length;
-  }
-  return {
-    parts: { claim: parts.claim, support: kept.join(' '), text: [parts.claim, ...kept].join(' ') },
-    claimWrong: wrong(parts.claim, 0),
+  const textOf = (index: number) => fixed.get(index) ?? units[index].text;
+  const endOf = (index: number) => units[index].at + units[index].text.length;
+  /** The part from one place to another, with its units as they are now. */
+  const now = (part: SummaryUnit['part'], own: readonly number[], from: number, to: number) => {
+    let [text, at] = ['', from];
+    for (const index of own) {
+      text += parts[part].slice(at, units[index].at) + textOf(index);
+      at = endOf(index);
+    }
+    return text + parts[part].slice(at, to);
   };
+  const of = (part: SummaryUnit['part']) => units.flatMap((unit, index) => (unit.part === part ? [index] : []));
+  const claim = now('claim', of('claim'), 0, parts.claim.length);
+  const own = of('support');
+  let support = now('support', own, 0, parts.support.length);
+  if (own.some((index) => cut.has(index))) {
+    const sentences: number[][] = [];
+    for (const index of own) {
+      if (units[index].opens) sentences.push([index]);
+      else sentences.at(-1)!.push(index);
+    }
+    const kept: string[] = [];
+    let gone = false;
+    for (const sentence of sentences) {
+      const [from, to] = [units[sentence[0]].at, endOf(sentence.at(-1)!)];
+      const clauses = sentence.map((index): Piece => ({ text: textOf(index), at: index }));
+      const leans = gone && english && EN_LEANS_BACK.test(clauses[0].text);
+      const whole = !leans && !sentence.some((index) => cut.has(index));
+      if (whole) kept.push(now('support', sentence, from, to));
+      const left = whole || leans ? null : standingClauses(clauses, (clause) => cut.has(clause.at), english);
+      if (left && left.kept.length > 0) kept.push(clausesAsSentence(parts.support.slice(from, to), left.kept));
+      gone = leans || (left?.endsCut ?? false);
+    }
+    support = kept.join(' ');
+  }
+  return { claim, support, text: [claim, support].filter(Boolean).join(' ') };
 }
 
-/** What stands before a wrong clause in its clause of the summary; null when the text does not hold it. */
+const SEPARATOR = /\s*[;,\uFF1B\u061B]$/u;
+/** With the space French puts before some of them. */
+const STOPS = /\s*[.!?\u2026\u3002\uFF01\uFF1F]+$/u;
+/** The full stop of an initial or of "B.C." is no end of a clause. */
+const CLAUSE_STOPS = /(?<!(?<![\p{L}\p{N}])\p{L})\s*[.!?\u2026\u3002\uFF01\uFF1F]+$/u;
+
+/** A unit without the mark it ends with; one inside a closing quotation mark or bracket belongs to its words. */
+const unitWords = (text: string) => (SEPARATOR.test(text) ? text.replace(SEPARATOR, '') : text.replace(STOPS, ''));
+
+/** Words closed by a quotation mark after their stop, or in brackets as a whole, take no other stop. */
+const CLOSED_WITH_STOP = /^[([].*[.!?\u2026\u3002\uFF01\uFF1F][)\]]+$|[.!?\u2026\u3002\uFF01\uFF1F](?:["'\u201D\u2019]+|\s*\u00BB)$/u;
+/** Neither an initial nor letters that stand for a name. */
+const CAPITAL_WORD = /^\p{Lu}[\p{Ll}\p{M}]*(?![\p{L}\p{M}\p{N}.])/u;
+/** Common words that are names too, and "I". */
+const KEEPS_CAPITAL = /^(?:I|May|Will)$/u;
+
+/** Words within a sentence without the capital of a sentence they were answered with; that of a name stays. */
+function uncapitalised(text: string, unit: string, functionWords: ReadonlySet<string>): string {
+  const word = CAPITAL_WORD.exec(text)?.[0] ?? '';
+  const lower = word.toLowerCase();
+  const stands = new Set(unit.match(/[\p{L}\p{M}]+/gu));
+  if (KEEPS_CAPITAL.test(word) || stands.has(word) || !(stands.has(lower) || functionWords.has(lower))) return text;
+  return lower + text.slice(word.length);
+}
+
+/** Words that take the place of a unit, with its end mark, and with a capital where it opens a sentence. */
+function inPlaceOf({ text: unit, opens }: SummaryUnit, words: string, language: string | null): string {
+  const bare = words.replace(SEPARATOR, '');
+  const separator = SEPARATOR.exec(unit)?.[0];
+  const stop = STOPS.exec(unit)?.[0];
+  const last = (text: string) => splitWords(text).at(-1);
+  let text: string;
+  if (separator) text = (last(bare) === last(unitWords(unit)) ? bare : bare.replace(CLAUSE_STOPS, '')) + separator;
+  else if (CLOSED_WITH_STOP.test(bare)) text = bare;
+  else if (stop) text = bare.replace(STOPS, '') + stop;
+  else if (!END_MARK.test(unit) && !CLOSED_WITH_STOP.test(unit)) text = bare.replace(STOPS, '');
+  else text = STOPS.test(bare) ? bare : bare + (FULL_WIDTH_END.test(unit) ? '\u3002' : '.');
+  if (!opens) return uncapitalised(text, unit, nonFictionCastLexicon(language).functionWords);
+  return /^\p{Ll}/u.test(unit) ? text : capitalised(text);
+}
+
+/** What stands before a wrong clause in its clause of the text; null when the text does not hold it. */
 function wordsBefore(words: string, text: string, lexicon: StoryLexicon): string | null {
   const span = wordsAt(words, text, lexicon);
-  let at = 0;
-  for (const sentence of span ? summarySentences(text, lexicon) : []) {
-    const start = text.indexOf(sentence, at);
-    for (const clause of sentenceClauses(sentence)) {
-      const from = start + clause.at;
-      if (span && from <= span[0] && span[1] <= from + clause.text.length) return text.slice(from, span[0]);
+  if (!span) return null;
+  for (const sentence of sentencePieces(text, lexicon)) {
+    for (const clause of sentenceClauses(sentence.text)) {
+      const from = sentence.at + clause.at;
+      if (from <= span[0] && span[1] <= from + clause.text.length) return text.slice(from, span[0]);
     }
-    at = start + sentence.length;
   }
-  return span ? '' : null;
+  return '';
 }
 
 /**
- * Whether a rewrite put a wrong clause right: it no longer holds it, or, where only the subject was
+ * Whether a correction put a wrong clause right: it no longer holds it, or, where only the subject was
  * wrong, the words before it have changed and now hold one that only the correction has.
  */
 function putRight(item: SummaryObjection, before: string, after: string, lexicon: StoryLexicon, language: string | null): boolean {
@@ -746,112 +911,38 @@ function putRight(item: SummaryObjection, before: string, after: string, lexicon
   return wordsOf(now).some((word) => told.has(word));
 }
 
-/** The rewrite, but with the claim or the support as it was where no objection touches it. */
-function onlyWhatIsWrong(
+/**
+ * Those corrections of units that can stand together: each, added to the ones before it, leaves the
+ * summary within its length and brings in nothing met later. The units of `wrong` with no correction
+ * are measured as they will be, taken out of the support.
+ */
+function fittingCorrections(
   parts: NonFictionSummaryParts,
-  rewritten: NonFictionSummaryParts,
-  used: readonly SummaryObjection[],
-  lexicon: StoryLexicon,
-): NonFictionSummaryParts {
-  const within = (text: string) => used.map((item) => wordsAt(item.clause, text, lexicon) !== null);
-  const [inClaim, inSupport] = [within(parts.claim), within(parts.support)];
-  const across = used.some((_, index) => !inClaim[index] && !inSupport[index]);
-  const claim = across || inClaim.includes(true) ? rewritten.claim : parts.claim;
-  const support = across || inSupport.includes(true) ? rewritten.support : parts.support;
-  return { claim, support, text: claim ? [claim, support].filter(Boolean).join(' ') : '' };
-}
-
-interface Word {
-  key: string;
-  start: number;
-  end: number;
-}
-
-function wordsIn(text: string): Word[] {
-  return Array.from(text.matchAll(/[\p{L}\p{M}\p{N}]+/gu), ({ 0: word, index }) => ({ key: nameKey(word), start: index, end: index + word.length }));
-}
-
-/** For each word of a text, its place in another with as many kept in order as can be, each as early as can be; -1 for one that is gone. */
-function keptWords(before: readonly Word[], after: readonly Word[]): number[] {
-  const most = Array.from({ length: before.length + 1 }, () => new Array<number>(after.length + 1).fill(0));
-  for (let i = before.length - 1; i >= 0; i--) {
-    for (let j = after.length - 1; j >= 0; j--) {
-      most[i][j] = before[i].key === after[j].key ? most[i + 1][j + 1] + 1 : Math.max(most[i + 1][j], most[i][j + 1]);
-    }
-  }
-  const kept = new Array<number>(before.length).fill(-1);
-  for (let i = 0, j = 0; i < before.length && j < after.length;) {
-    if (before[i].key === after[j].key) kept[i++] = j++;
-    else if (most[i + 1][j] >= most[i][j + 1]) i++;
-    else j++;
+  units: readonly SummaryUnit[],
+  fixed: readonly (readonly [number, string])[],
+  wrong: ReadonlySet<number>,
+  later: LineNames,
+  language: string | null,
+): Map<number, string> {
+  const most = Math.max(NON_FICTION_SUMMARY_MAX_WORDS, splitWords(parts.text).length + SUMMARY_CORRECTION_MORE_WORDS);
+  const known = new Set(namedLater(parts.text, later));
+  const cut = new Set(wrong);
+  for (const [index] of fixed) cut.delete(index);
+  let kept = new Map<number, string>();
+  for (const one of fixed) {
+    const longer = new Map([...kept, one]);
+    const { text } = summaryOfUnits(parts, units, longer, cut, language);
+    if (splitWords(text).length <= most && namedLater(text, later).every((name) => known.has(name))) kept = longer;
+    else cut.add(one[0]);
   }
   return kept;
 }
 
 /**
- * What each clause of a summary became in its rewrite: the words between those kept before it and
- * after it, as many as can be meant when a word comes twice. For a clause that is gone, the new
- * words no other clause accounts for, since it may have been put elsewhere; null when there are none.
- */
-export function rewrittenClauses(
-  clauses: readonly string[],
-  before: string,
-  after: string,
-  lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
-): (string | null)[] {
-  const [old, now] = [wordsIn(before), wordsIn(after)];
-  const early = keptWords(old, now);
-  const late = keptWords([...old].reverse(), [...now].reverse())
-    .map((place) => (place < 0 ? -1 : now.length - 1 - place))
-    .reverse();
-  const ranges = clauses.map((clause): [number, number] => {
-    const span = wordsAt(clause, before, lexicon);
-    if (!span) return [0, now.length];
-    const from = Math.max(-1, ...early.filter((_, index) => old[index].end <= span[0])) + 1;
-    const to = late.find((place, index) => place >= 0 && old[index].start >= span[1]) ?? now.length;
-    return [from, to];
-  });
-  const known = new Set([...early, ...late]);
-  const added = now.flatMap((_, index) => (known.has(index) || ranges.some(([from, to]) => from <= index && index < to) ? [] : [index]));
-  return ranges.map(([from, to]) => {
-    if (from < to) return after.slice(now[from].start, now[to - 1].end);
-    return added.length > 0 ? after.slice(now[added[0]].start, now[added.at(-1)!].end) : null;
-  });
-}
-
-/** The part of a summary a clause stands in, the claim before the support; the whole text when it runs across both. */
-function partOf(clause: string, parts: NonFictionSummaryParts, lexicon: StoryLexicon): keyof NonFictionSummaryParts {
-  return (['claim', 'support'] as const).find((part) => wordsAt(clause, parts[part], lexicon) !== null) ?? 'text';
-}
-
-/** `rewrittenClauses` within the part each clause stands in, so that no word of the support is judged with the claim; in the whole for one that left its part. */
-function rewrittenInParts(
-  clauses: readonly string[],
-  before: NonFictionSummaryParts,
-  after: NonFictionSummaryParts,
-  lexicon: StoryLexicon,
-): (string | null)[] {
-  const whole = rewrittenClauses(clauses, before.text, after.text, lexicon);
-  const places = clauses.map((clause) => partOf(clause, before, lexicon));
-  const became = [...whole];
-  for (const part of ['claim', 'support'] as const) {
-    const own = clauses.flatMap((_, index) => (places[index] === part ? [index] : []));
-    const within = rewrittenClauses(
-      own.map((index) => clauses[index]),
-      before[part],
-      after[part],
-      lexicon,
-    );
-    own.forEach((index, at) => (became[index] = within[at] ?? whole[index]));
-  }
-  return became;
-}
-
-/**
  * What the check of a summary against its stretch came to. `unreadable`: no judged statement came
- * back. `unchanged`: no objection held. `rewritten`: every wrong statement was put right. `cut`: the
- * rewrite failed, or could not be judged, and the wrong clauses of the support were taken out.
- * `unresolved`: the rewrite failed and the claim still holds a statement the stretch contradicts.
+ * back. `unchanged`: no objection held. `rewritten`: every wrong sentence was put right. `cut`: one of
+ * the support could not be, and was taken out. `unresolved`: one of the claim could not be, and the
+ * claim still holds a statement the stretch contradicts.
  */
 export type NonFictionSummaryCheckOutcome = 'unreadable' | 'unchanged' | 'rewritten' | 'cut' | 'unresolved';
 
@@ -860,11 +951,11 @@ export interface NonFictionSummaryCheck {
   /** How many statements the answer held, those of another shape included. */
   given: number;
   verdicts: SummaryVerdicts;
-  /** What the check called contradicted, acted on or not, and what it did not find and was looked at again. */
+  /** What the check called contradicted, acted on or not. */
   objections: CheckedObjection[];
   /** Whether the second look could be read; null when there was nothing to look at. */
   second: 'read' | 'unreadable' | null;
-  /** What the look at the rewrite came to; null when there was no usable rewrite, or no words of it to judge. */
+  /** What the look at the corrections came to, rejected when one of them was; null when there was no usable one. */
   rewrite: 'passed' | 'rejected' | 'unreadable' | null;
   /** The text before the check changed it; null when it did not. */
   before: string | null;
@@ -886,17 +977,91 @@ export interface NonFictionSummaryBook {
   language?: string | null;
 }
 
+/** Whether a corrected unit also holds another unit whole, which would then stand twice. */
+function repeatsAnother(index: number, now: string, units: readonly SummaryUnit[], lexicon: StoryLexicon): boolean {
+  return units.some(({ text }, other) => {
+    const words = unitWords(text);
+    if (other === index || splitWords(words).length < CLAUSE_FOUND_MIN_WORDS) return false;
+    return wordsAt(words, now, lexicon) !== null && wordsAt(words, units[index].text, lexicon) === null;
+  });
+}
+
+/** An objection acted on, with its passage and the units its clause touches. */
+interface Fault {
+  item: CheckedObjection;
+  passage: string;
+  places: readonly number[];
+}
+
+/**
+ * The units put right, by index, with one request for all of them and one that judges what came
+ * back, each once per fault. `judged` is what the second came to; null when it was not sent. Not
+ * asked for: a unit with a fault that lies in no one unit, which goes whatever else is wrong in it.
+ */
+async function correctUnits(
+  ctx: Pick<AiStepContext, 'complete'>,
+  parts: NonFictionSummaryParts,
+  units: readonly SummaryUnit[],
+  found: readonly Fault[],
+  later: LineNames,
+  { authors = [], language = null }: NonFictionSummaryBook,
+): Promise<{ fixed: Map<number, string>; judged: NonFictionSummaryCheck['rewrite'] }> {
+  const lexicon = later.lexicon ?? ENGLISH_STORY_LEXICON;
+  const touched = new Set(found.flatMap(({ places }) => places));
+  const scattered = new Set(found.flatMap(({ places }) => (places.length === 1 ? [] : places)));
+  const wrong = units.flatMap((unit, index) => {
+    const faults = found.filter(({ places }) => places.includes(index));
+    if (faults.length === 0 || scattered.has(index)) return [];
+    const words = unitWords(unit.text);
+    return [{ index, unit, words, maxWords: splitWords(words).length + SUMMARY_CORRECTION_MORE_WORDS, faults }];
+  });
+  if (wrong.length === 0) return { fixed: new Map(), judged: null };
+
+  const items = wrong.map(({ words, maxWords, faults }) => ({
+    text: words,
+    maxWords,
+    faults: faults.map(({ item, passage }) => ({ statement: item.statement || item.clause, correction: item.correction, passage })),
+  }));
+  const reply = await rewriteReply(ctx, nonFictionSummaryCorrectionRequest(parts, items, lexicon, authors));
+  const written = readSummaryCorrections(reply, wrong.length);
+  const usable = wrong.flatMap(({ index, unit, maxWords, faults }, at): [number, string][] => {
+    const words = written?.get(at + 1);
+    if (!words || !/[\p{L}\p{N}]/u.test(words) || isPlaceholder(words, lexicon) || splitWords(words).length > maxWords) return [];
+    const now = inPlaceOf(unit, words, language);
+    if (repeatsAnother(index, now, units, lexicon)) return [];
+    return faults.every(({ item }) => putRight(item, unit.text, now, lexicon, language)) ? [[index, now]] : [];
+  });
+  const fixed = fittingCorrections(parts, units, usable, touched, later, language);
+  const looks = wrong.flatMap(({ index, faults }) => {
+    const text = fixed.get(index);
+    return text ? faults.map(({ item, passage }) => ({ index, item, look: { text: unitWords(text), passage } })) : [];
+  });
+  if (looks.length === 0) return { fixed, judged: null };
+
+  const cut = new Set([...touched].filter((index) => !fixed.has(index)));
+  const { text } = summaryOfUnits(parts, units, fixed, cut, language);
+  const asked = looks.map((one) => one.look);
+  const verdicts = readSummaryLook(await rewriteReply(ctx, nonFictionSummaryJudgeRequest(text, asked, lexicon, authors)), looks.length);
+  looks.forEach(({ item }, index) => (item.rewrite = verdicts?.get(index + 1)?.verdict ?? 'missing'));
+  const refused = new Set(looks.flatMap(({ index, item }) => (item.rewrite === 'contradicted' ? [index] : [])));
+  const unjudged = new Set(looks.flatMap(({ index, item }) => (item.rewrite === 'missing' ? [index] : [])));
+  const standing = [...fixed].filter(([index]) => !refused.has(index) && (units[index].part === 'claim' || !unjudged.has(index)));
+  // Once more for the length: a claim longer than its refused correction is back.
+  return {
+    fixed: fittingCorrections(parts, units, standing, touched, later, language),
+    judged: !verdicts ? 'unreadable' : refused.size > 0 ? 'rejected' : 'passed',
+  };
+}
+
 /**
  * Checks a summary against its stretch with one request, and looks again, each beside its passage,
- * at the statements it calls contradicted or not found; only those whose quote is in the stretch and
- * whose clause is in the summary count. A contradicted one is acted on unless the second look
- * supports it or leaves it out, one not found only when the second look contradicts it. One rewrite
- * puts them right and is then judged in the same way. A rewrite that fails the summary's own checks,
- * loses the support, still holds a wrong clause or is contradicted is not used: the wrong clauses of
- * the support are taken out instead. A wrong claim that could not be rewritten stays and is recorded
- * as `unresolved`: the unit would have no summary without it, and a sentence of its support is not
- * the stretch's main point. For that reason too a rewritten claim is kept when it could not be
- * judged, or when only what became of the support is contradicted.
+ * at the statements it calls contradicted; only those whose quote is in the stretch and whose clause
+ * is in the summary count. One is acted on unless the second look supports it or leaves it out. One
+ * request then puts right the units these stand in, each whole, and every correction that passes the
+ * checks is judged beside the passages of its faults. A unit with none, or with one that is
+ * contradicted, is taken out of the support; in the claim it stays and is recorded as `unresolved`:
+ * the stretch would have no summary without its claim, and a sentence of its support is not its main
+ * point. For that reason too a corrected claim is kept when it could not be judged.
  */
 export async function checkNonFictionSummary(
   ctx: Pick<AiStepContext, 'complete'>,
@@ -918,68 +1083,35 @@ export async function checkNonFictionSummary(
   let rewrite: NonFictionSummaryCheck['rewrite'] = null;
   const done = (outcome: NonFictionSummaryCheckOutcome, now: NonFictionSummaryParts) => {
     const rank = (item: CheckedObjection) => (item.used ? 0 : item.second ? 1 : 2);
-    const objections = checked
-      .filter((item) => item.verdict === 'contradicted' || item.second)
-      .sort((a, b) => rank(a) - rank(b))
-      .slice(0, SUMMARY_OBJECTIONS_STORED);
+    const objections = [...checked].sort((a, b) => rank(a) - rank(b)).slice(0, SUMMARY_OBJECTIONS_STORED);
     return { parts: now, check: { outcome, given, verdicts, objections, second, rewrite, before: now.text === parts.text ? null : parts.text } };
   };
-  const look = async (summary: string, looks: readonly SummaryLook[]) =>
-    readSummaryLook(await rewriteReply(ctx, nonFictionSummaryLookRequest(summary, looks, lexicon, authors)), looks.length);
-
   const looked = objectionsToLookAt(checked, parts.text, lexicon).map((item) => ({
     item,
     passage: passageRound(item.quote, chapter, lexicon, language) ?? item.quote,
   }));
   if (looked.length === 0) return done('unchanged', parts);
-  const judged = await look(
-    parts.text,
-    looked.map(({ item, passage }) => ({ text: item.statement || item.clause, passage })),
-  );
+  const looks = looked.map(({ item, passage }) => ({ text: item.statement || item.clause, passage }));
+  const judged = readSummaryLook(await rewriteReply(ctx, nonFictionSummaryLookRequest(parts.text, looks, lexicon, authors)), looks.length);
   second = judged ? 'read' : 'unreadable';
   looked.forEach(({ item }, index) => {
     const again = judged?.get(index + 1);
     item.second = again?.verdict ?? 'missing';
-    const corrected = again?.verdict === 'contradicted' && corrects(item, again.correction, lexicon);
-    if (corrected) item.correction = again.correction;
-    item.used = corrected || (item.verdict === 'contradicted' && (again?.verdict === 'contradicted' || again?.verdict === 'not found'));
+    if (again?.verdict === 'contradicted' && corrects(item, again.correction, lexicon)) item.correction = again.correction;
+    item.used = item.second === 'contradicted' || item.second === 'not found';
   });
-  const acted = looked.filter(({ item }) => item.used);
-  const used = acted.map(({ item }) => item);
-  if (used.length === 0) return done('unchanged', parts);
+  const units = summaryUnits(parts, lexicon);
+  const acted = looked.filter(({ item }) => item.used).map((one) => ({ ...one, places: unitsWith(one.item.clause, parts, units, lexicon) }));
+  if (acted.length === 0) return done('unchanged', parts);
 
-  const wrong = acted.map(({ item, passage }) => ({ ...item, passage }));
-  const reply = parseJsonReply(await rewriteReply(ctx, nonFictionSummaryCorrectionRequest(parts, wrong, lexicon, authors)));
-  const answered = reply && readNonFictionSummaryAnswer(reply);
-  const rewritten = answered && onlyWhatIsWrong(parts, answered, used, lexicon);
-  const sound =
-    rewritten &&
-    rewritten.claim &&
-    (rewritten.support || !parts.support) &&
-    !isPlaceholder(rewritten.claim, lexicon) &&
-    !nonFictionSummaryProblem(rewritten.text, later) &&
-    used.every((item) => putRight(item, parts.text, rewritten.text, lexicon, language));
-  const wrongClauses = used.map((item) => item.clause);
-  const left = cutWrongStatements(parts, wrongClauses, lexicon, language);
-  if (sound) {
-    const became = rewrittenInParts(wrongClauses, parts, rewritten, lexicon);
-    const changed = acted.flatMap(({ item, passage }, index) => (became[index] ? [{ item, look: { text: became[index], passage } }] : []));
-    if (changed.length === 0) return done('rewritten', rewritten);
-    const verdict = await look(
-      rewritten.text,
-      changed.map((one) => one.look),
-    );
-    changed.forEach(({ item }, index) => (item.rewrite = verdict?.get(index + 1)?.verdict ?? 'missing'));
-    rewrite = !verdict ? 'unreadable' : used.some((item) => item.rewrite === 'contradicted') ? 'rejected' : 'passed';
-    if (rewrite === 'passed') return done('rewritten', rewritten);
-    const claimRejected = used.some((item) => item.rewrite === 'contradicted' && partOf(item.clause, parts, lexicon) !== 'support');
-    if (!claimRejected) {
-      const { support } = left.parts;
-      const kept = { claim: rewritten.claim, support, text: [rewritten.claim, support].filter(Boolean).join(' ') };
-      if (!nonFictionSummaryProblem(kept.text, later)) return done(support === parts.support ? 'rewritten' : 'cut', kept);
-    }
-  }
-  return done(left.claimWrong ? 'unresolved' : 'cut', left.parts);
+  const wrong = acted.flatMap(({ places }) => places);
+  const corrected = await correctUnits(ctx, parts, units, acted, later, book);
+  rewrite = corrected.judged;
+  const { fixed } = corrected;
+  const claimWrong = wrong.some((index) => units[index].part === 'claim' && !fixed.has(index));
+  const cut = new Set(wrong.filter((index) => units[index].part === 'support' && !fixed.has(index)));
+  const outcome = claimWrong ? 'unresolved' : cut.size > 0 ? 'cut' : 'rewritten';
+  return done(outcome, summaryOfUnits(parts, units, fixed, cut, language));
 }
 
 /**
@@ -1041,7 +1173,7 @@ export function nonFictionSummariesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'summaries',
-    version: 6,
+    version: 7,
     slot: 'fast',
     dependsOn: ['text', 'merge'],
     sequential: true,
@@ -1053,6 +1185,7 @@ export function nonFictionSummariesAiStep(): AiStep<StoryGuideSubject> {
       const authors = ctx.subject.authors;
       const request = nonFictionSummariesRequest(chapter, previous, lexicon, authors);
       const check = nonFictionSummaryCheckRequest('', '', lexicon, authors);
+      const correction = nonFictionSummaryCorrectionRequest({ claim: '', support: '' }, [], lexicon, authors);
       const look = nonFictionSummaryLookRequest('', [], lexicon, authors);
       return hashOf(
         'nonfiction-summaries',
@@ -1064,9 +1197,11 @@ export function nonFictionSummariesAiStep(): AiStep<StoryGuideSubject> {
         NON_FICTION_SUMMARIES_EMPTY_RETRY,
         check.system,
         check.schema,
-        nonFictionSummaryCorrectionRequest({ claim: '', support: '' }, [], lexicon, authors).system,
+        correction.system,
+        correction.schema,
         look.system,
         look.schema,
+        nonFictionSummaryJudgeRequest('', [], lexicon, authors).system,
       );
     },
     async run(ctx, unit) {

@@ -17,15 +17,17 @@ import {
   NON_FICTION_SUMMARIES_SYSTEM,
   NON_FICTION_SUMMARY_CHECK_SCHEMA,
   NON_FICTION_SUMMARY_CHECK_SYSTEM,
+  NON_FICTION_SUMMARY_CORRECTION_SCHEMA,
   NON_FICTION_SUMMARY_CORRECTION_SYSTEM,
+  NON_FICTION_SUMMARY_JUDGE_RULE,
   NON_FICTION_SUMMARY_LOOK_SCHEMA,
   NON_FICTION_SUMMARY_LOOK_SYSTEM,
   NON_FICTION_SUMMARY_MAX_WORDS,
+  SUMMARY_CORRECTION_MORE_WORDS,
   SUMMARY_OBJECTIONS,
   SUMMARY_OBJECTIONS_STORED,
   authorNames,
   checkSummaryObjections,
-  cutWrongStatements,
   fitNonFictionSummary,
   knowingAuthors,
   nonFictionSummariesAiStep,
@@ -33,17 +35,21 @@ import {
   nonFictionSummariesRewriteRequest,
   nonFictionSummaryCheckRequest,
   nonFictionSummaryCorrectionRequest,
+  nonFictionSummaryJudgeRequest,
   nonFictionSummaryLookRequest,
   nonFictionSummaryProblem,
   objectionsToLookAt,
   passageRound,
   readNonFictionSummaryAnswer,
+  readSummaryCorrections,
   readSummaryLook,
   readSummaryObjections,
-  rewrittenClauses,
+  summaryOfUnits,
   summarySentences,
+  summaryUnits,
+  unitsWith,
   writeNonFictionSummary,
-  type CheckedObjection,
+  type NonFictionSummaryParts,
   type NonFictionSummaryStepResult,
 } from './nonfiction-summaries-step';
 
@@ -72,16 +78,22 @@ describe('non-fiction summaries prompt', () => {
       createHash('sha256')
         .update(NON_FICTION_SUMMARIES_SYSTEM + NON_FICTION_SUMMARIES_REWRITE_SYSTEM + BY_ONE + NON_FICTION_SUMMARY_CHECK_SYSTEM)
         .update(NON_FICTION_SUMMARY_CORRECTION_SYSTEM)
-        .update(NON_FICTION_SUMMARY_LOOK_SYSTEM)
+        .update(NON_FICTION_SUMMARY_LOOK_SYSTEM + NON_FICTION_SUMMARY_JUDGE_RULE)
         .digest('hex')
         .slice(0, 16),
-    ).toBe('eea5b1a95494cf14');
+    ).toBe('9ee5168029234767');
     expect(
       createHash('sha256')
         .update(JSON.stringify(nonFictionSummaryCheckRequest('x', 'y')))
         .digest('hex')
         .slice(0, 16),
     ).toBe('3abe9683a3d2904a');
+    expect(
+      createHash('sha256')
+        .update(JSON.stringify(nonFictionSummaryLookRequest('x', [{ text: 'y', passage: 'z' }])))
+        .digest('hex')
+        .slice(0, 16),
+    ).toBe('be3b979e0f25830d');
   });
 
   it('is not the story prompt, and asks for a claim and its support only, for argument and for narrative', () => {
@@ -340,10 +352,11 @@ describe('the author line', () => {
   });
 
   it('is in the check and its rewrite too', () => {
-    const objection = { clause: 'a', statement: 'a', passage: 'b', correction: 'c' };
+    const wrong = { text: 'a', maxWords: 9, faults: [{ statement: 'a', passage: 'b', correction: 'c' }] };
     expect(nonFictionSummaryCheckRequest('x', 'y', undefined, ['Edith Marsh']).system).toContain('The book is by Edith Marsh.');
-    expect(nonFictionSummaryCorrectionRequest(GOOD, [objection], undefined, ['Edith Marsh']).system).toContain('The book is by Edith Marsh.');
-    expect(nonFictionSummaryLookRequest('x', [], undefined, ['Edith Marsh']).system).toContain('Whoever speaks in it as "I" or "we" is the author');
+    expect(nonFictionSummaryCorrectionRequest(GOOD, [wrong], undefined, ['Edith Marsh']).system).toContain('The book is by Edith Marsh.');
+    for (const request of [nonFictionSummaryLookRequest, nonFictionSummaryJudgeRequest])
+      expect(request('x', [], undefined, ['Edith Marsh']).system).toContain('Whoever speaks in it as "I" or "we" is the author');
     expect(nonFictionSummaryCheckRequest('x', 'y').system).toBe(NON_FICTION_SUMMARY_CHECK_SYSTEM);
   });
 
@@ -367,18 +380,17 @@ describe('readSummaryObjections', () => {
   const one = { clause: 'a b', statement: 'a', quote: 'c d', correction: 'e' };
   const wrong = { ...one, verdict: 'contradicted' };
   const right = { ...one, verdict: 'supported', correction: '' };
-  const lost = { ...right, verdict: 'not found' };
 
-  it('counts the statements by verdict and keeps those contradicted or not found, from a list wrapped or bare', () => {
+  it('counts the statements by verdict and keeps those contradicted, from a list wrapped or bare', () => {
     const list = [right, wrong, { ...right, verdict: 'not found' }, { ...right, verdict: 'Not_Found' }];
-    const read = { given: 4, verdicts: { supported: 1, contradicted: 1, notFound: 2 }, objections: [wrong, lost, lost] };
+    const read = { given: 4, verdicts: { supported: 1, contradicted: 1, notFound: 2 }, objections: [one] };
     expect(readSummaryObjections(JSON.stringify({ statements: list }))).toEqual(read);
     expect(readSummaryObjections(JSON.stringify(list))).toEqual(read);
   });
 
   it('reads the whole list before it looks for what is wrong, however late that comes', () => {
     const many = [...Array.from({ length: 20 }, () => right), wrong];
-    expect(readSummaryObjections(JSON.stringify({ statements: many }))).toMatchObject({ given: 21, objections: [wrong] });
+    expect(readSummaryObjections(JSON.stringify({ statements: many }))).toMatchObject({ given: 21, objections: [one] });
   });
 
   it('counts nothing for an item of another shape, and leaves a field empty that is missing or far too long', () => {
@@ -386,7 +398,7 @@ describe('readSummaryObjections', () => {
     expect(readSummaryObjections(JSON.stringify({ statements: mixed }))).toEqual({
       given: 6,
       verdicts: { supported: 0, contradicted: 3, notFound: 0 },
-      objections: [wrong, { ...wrong, quote: '' }, { ...wrong, correction: '' }],
+      objections: [one, { ...one, quote: '' }, { ...one, correction: '' }],
     });
   });
 
@@ -408,7 +420,6 @@ describe('the check of a summary against its stretch', () => {
   const right = 'Iron rusts because of damp air.';
   const support = 'The bar gained nine grains in a week. It was weighed on scales Alder lent. Oil keeps the damp away.';
   const objection = {
-    verdict: 'contradicted' as const,
     clause: 'Rust comes from the iron itself',
     statement: 'Iron makes rust.',
     quote: 'The rust comes from the damp air, and not from the iron itself.',
@@ -416,7 +427,6 @@ describe('the check of a summary against its stretch', () => {
   };
   const ninety = { claim: right, support: support.replace('nine', 'ninety') };
   const grains = {
-    verdict: 'contradicted' as const,
     clause: 'gained ninety grains',
     statement: 'The bar gained ninety grains.',
     quote: 'The bar gained nine grains in a week',
@@ -429,7 +439,7 @@ describe('the check of a summary against its stretch', () => {
   const isLook = (request: { user: string }) => request.user.startsWith('<summary>');
   const looksOf = (ctx: ReturnType<typeof fakeStepContext>) => ctx.requests.filter(isLook);
   const statementsIn = (user: string) => Array.from(user.matchAll(/^\d+\. statement: (.*)$/gmu), (match) => match[1]);
-  /** The answers in turn, with each look answered from its own list: at the statements, then at the rewrite. */
+  /** The answers in turn, with each look answered from its own list: at the statements, then at the corrections. */
   const looking = (looks: Look[], ...answers: unknown[]) => {
     const inOrder = inTurn(...answers);
     let [asked, looked] = [0, 0];
@@ -448,6 +458,8 @@ describe('the check of a summary against its stretch', () => {
     return { ctx, result: writeNonFictionSummary(ctx, through, chapter, null, later, { authors: ['Ann Writer'], language }) };
   };
   const objections = (...list: object[]) => ({ statements: list.map((item) => ({ ...item, verdict: 'contradicted' })) });
+  /** An answer to the request for corrections, by number. */
+  const again = (...sentences: string[]) => ({ sentences: sentences.map((sentence, index) => ({ number: index + 1, sentence })) });
   const contradicted = (count: number) => ({ supported: 0, contradicted: count, notFound: 0 });
 
   it('asks for every statement with its quote before its verdict, and no longer says that an empty list is normal', () => {
@@ -528,13 +540,15 @@ describe('the check of a summary against its stretch', () => {
     }
   });
 
-  it('lets a provider error through, from the check as from its rewrite', async () => {
+  it('lets a provider error through, from the check, the corrections and what judges them', async () => {
     await expect(write(turns({ claim, support }, new Error('offline'))).result).rejects.toThrow('offline');
     await expect(write(turns({ claim, support }, objections(objection), new Error('offline'))).result).rejects.toThrow('offline');
+    const judge = looking([confirm, new Error('offline')], { claim, support }, objections(objection), again(right));
+    await expect(write(judge).result).rejects.toThrow('offline');
   });
 
-  it('puts a wrong claim right with one rewrite, told the clause, what is wrong in it, its passage and the correction', async () => {
-    const { ctx, result } = write(turns({ claim, support }, objections(objection), { claim: right, support }));
+  it('puts a wrong claim right with one request, told its words, their limit, what is wrong in it, what is so and its passage', async () => {
+    const { ctx, result } = write(turns({ claim, support }, objections(objection), again(right)));
     expect(await result).toEqual({
       through,
       text: `${right} ${support}`,
@@ -552,20 +566,20 @@ describe('the check of a summary against its stretch', () => {
       },
     });
     expect(ctx.requests).toHaveLength(5);
-    expect(ctx.requests[3].system).toContain('with each wrong statement put right');
     expect(ctx.requests[3].user).toBe(
-      `claim: "${claim}"\nsupport: "${support}"\n\n- clause: "${objection.clause}"\n` +
-        `  wrong in it: ${objection.statement}\n  passage of the stretch: I set the kettle on the stove. ${objection.quote} Mr. Alder lent me his scales.\n` +
-        `  what it says instead: ${objection.correction}`,
+      `claim: "${claim}"\nsupport: "${support}"\n\n1. sentence: Rust comes from the iron itself\n   at most 21 words\n` +
+        `   wrong in it: ${objection.statement}\n   what is so: ${objection.correction}\n` +
+        `   passage: I set the kettle on the stove. ${objection.quote} Mr. Alder lent me his scales.`,
     );
+    expect(ctx.requests[3].schema).toBe(NON_FICTION_SUMMARY_CORRECTION_SCHEMA);
   });
 
-  it('does not take a rewrite that leaves the wrong clause as it was, whatever words the statement is in', async () => {
-    const { result } = write(turns(ninety, objections(grains), { ...ninety, support: `${ninety.support} It is iron.` }));
+  it('does not take a correction that leaves the wrong clause as it was, whatever words the statement is in', async () => {
+    const { result } = write(turns(ninety, objections(grains), again('The bar gained ninety grains in a week, and it is iron.')));
     expect(await result).toMatchObject({ text: `${right} Oil keeps the damp away.`, check: { outcome: 'cut' } });
   });
 
-  it('takes a rewrite that puts right only who did it, though the words after the name stay', async () => {
+  it('takes a correction that puts right only who did it, though the words after the name stay', async () => {
     const lent = { claim: right, support: 'Alder set the kettle on the stove and weighed the bar. Oil keeps the damp away.' };
     const who = {
       clause: 'weighed the bar',
@@ -573,12 +587,12 @@ describe('the check of a summary against its stretch', () => {
       quote: 'I set the kettle on the stove',
       correction: 'Ann Writer did.',
     };
-    const fixed = { claim: right, support: lent.support.replace('Alder', 'Ann Writer') };
-    expect(await write(turns(lent, objections(who), fixed)).result).toMatchObject({
-      text: `${right} ${fixed.support}`,
+    const same = 'Alder set the kettle on the stove and weighed the bar.';
+    expect(await write(turns(lent, objections(who), again(same.replace('Alder', 'Ann Writer')))).result).toMatchObject({
+      text: `${right} ${lent.support.replace('Alder', 'Ann Writer')}`,
       check: { outcome: 'rewritten' },
     });
-    expect(await write(turns(lent, objections(who), lent)).result).toMatchObject({
+    expect(await write(turns(lent, objections(who), again(same))).result).toMatchObject({
       text: `${right} Oil keeps the damp away.`,
       check: { outcome: 'cut' },
     });
@@ -586,12 +600,12 @@ describe('the check of a summary against its stretch', () => {
 
   it('does not take other words before a wrong clause for its correction', async () => {
     const lent = { claim: right, support: 'In that week the bar gained ninety grains. Oil keeps the damp away.' };
-    for (const support of [
+    for (const sentence of [
       'Over those days the bar gained ninety grains.',
       'Then the bar gained ninety grains.',
       'It is said the bar gained ninety grains.',
     ]) {
-      const { result } = write(turns(lent, objections(grains), { claim: right, support: `${support} Oil keeps the damp away.` }));
+      const { result } = write(turns(lent, objections(grains), again(sentence)));
       expect(await result).toMatchObject({ text: `${right} Oil keeps the damp away.`, check: { outcome: 'cut' } });
     }
   });
@@ -604,7 +618,7 @@ describe('the check of a summary against its stretch', () => {
       { ...half, verdict: 'contradicted' },
     ];
     const fixed = { claim: right, support: 'Damp air rusts iron. Oil keeps the damp away.' };
-    const { ctx, result } = write(turns(both, { statements: items }, fixed));
+    const { ctx, result } = write(turns(both, { statements: items }, again('Damp air rusts iron.')));
     expect(await result).toMatchObject({
       text: `${right} ${fixed.support}`,
       check: {
@@ -630,37 +644,33 @@ describe('the check of a summary against its stretch', () => {
     expect(check!.objections.map((item) => item.used)).toEqual(
       Array.from({ length: SUMMARY_OBJECTIONS_STORED }, (_, index) => index < SUMMARY_OBJECTIONS),
     );
-    expect(ctx.requests[3].user.match(/- clause: /gu)).toHaveLength(SUMMARY_OBJECTIONS);
+    expect(ctx.requests[3].user.match(/ wrong in it: /gu)).toHaveLength(SUMMARY_OBJECTIONS);
+    expect(ctx.requests[3].user.match(/^\d+\. sentence: /gmu)).toHaveLength(1);
   });
 
-  it('takes from the rewrite only the part an objection touches', async () => {
-    const after = async (parts: { claim: string; support: string }, objected: object[], answer: object) =>
-      (await write(turns(parts, objections(...objected), answer)).result).text;
-    const other = { claim: 'Iron never rusts.', support: 'Alder sold his scales.' };
-    expect(await after({ claim, support }, [objection], { ...other, claim: right })).toBe(`${right} ${support}`);
-    expect(await after({ claim, support }, [objection], { claim: right })).toBe(`${right} ${support}`);
-    expect(await after(ninety, [grains], { ...other, support })).toBe(`${right} ${support}`);
-    expect(await after({ claim, support: ninety.support }, [objection, grains], { claim: right, support })).toBe(`${right} ${support}`);
-    const across = { ...objection, clause: 'the iron itself. The bar gained' };
-    expect(await after({ claim, support }, [across], { claim: right, support: 'The bar grew heavier.' })).toBe(`${right} The bar grew heavier.`);
-  });
-
-  it('keeps and records a wrong claim no rewrite put right: too long, unreadable, empty, naming a later term or still wrong', async () => {
+  it('keeps and records a wrong claim that was not put right: too long, unreadable, empty, a placeholder, naming a later term or still wrong', async () => {
     const failing = [
-      { claim: `${words(NON_FICTION_SUMMARY_MAX_WORDS)}.`, support },
+      again(`${words(6 + SUMMARY_CORRECTION_MORE_WORDS + 1)}.`),
       'no json',
-      { claim: '', support },
-      { claim: 'Rust is a keystone habit.', support },
-      { claim, support },
+      { claim: right, support },
+      again(''),
+      again('...'),
+      again('None'),
+      again('Rust is a keystone habit.'),
+      again(claim),
     ];
     for (const answer of failing) {
       const { ctx, result } = write(turns({ claim, support }, objections(objection), answer));
-      expect(await result).toMatchObject({ text: `${claim} ${support}`, claim, check: { outcome: 'unresolved', rewrite: null, before: null } });
+      expect(await result, JSON.stringify(answer)).toMatchObject({
+        text: `${claim} ${support}`,
+        claim,
+        check: { outcome: 'unresolved', rewrite: null, before: null },
+      });
       expect(ctx.requests).toHaveLength(4);
     }
   });
 
-  it('takes the wrong sentence out of the support when the rewrite fails, with one after it that leans on it', async () => {
+  it('takes the wrong sentence out of the support when it is not put right, with one after it that leans on it', async () => {
     const reply = () => turns(ninety, objections(grains), 'no json');
     const { ctx, result } = write(reply());
     expect(await result).toMatchObject({
@@ -679,10 +689,10 @@ describe('the check of a summary against its stretch', () => {
 
   it('checks what a form rewrite and a cut to length leave, once', async () => {
     const long = { claim, support: `${words(NON_FICTION_SUMMARY_MAX_WORDS)}.` };
-    const rewritten = write(turns(long, { claim, support }, objections(objection), { claim: right, support }));
+    const rewritten = write(turns(long, { claim, support }, objections(objection), again(right)));
     expect(await rewritten.result).toMatchObject({ text: `${right} ${support}`, rewritten: true, dropped: null, check: { outcome: 'rewritten' } });
     expect(rewritten.ctx.requests).toHaveLength(6);
-    const fitted = write(turns(long, long, objections(objection), { claim: right, support: '' }));
+    const fitted = write(turns(long, long, objections(objection), again(right)));
     expect(await fitted.result).toMatchObject({
       text: right,
       claim: right,
@@ -691,7 +701,356 @@ describe('the check of a summary against its stretch', () => {
     });
   });
 
-  describe('and the second look at what it does not support', () => {
+  describe('and the correction of single sentences', () => {
+    const oil = 'Oil keeps the damp away.';
+    const both = { claim, support: ninety.support };
+    const nine = 'The bar gained nine grains in a week';
+    const rejecting =
+      (word: string): Judge =>
+      (text) => ({ verdict: text.includes(word) ? 'contradicted' : 'supported', correction: '' });
+    const run = (parts: object, faults: object[], judge: Look, ...answers: unknown[]) =>
+      write(looking([confirm, judge], parts, objections(...faults), ...answers));
+
+    it('gives a short clause of a full summary room for its correction, and no more than that', async () => {
+      const short = { ...grains, clause: 'the bar gained ninety grains', correction: 'The bar gained nine grains.' };
+      const full = { claim: `${words(39)} end.`, support: `Weighed at last, the bar gained ninety grains; ${words(87)} end.` };
+      const of = (count: number) => `Weighed at last on the scales, the bar gained nine grains ${words(count - 11)}`;
+      const size = (text: string) => text.split(' ').length;
+      expect([size(`${full.claim} ${full.support}`), size(of(20))]).toEqual([136, 20]);
+      const taken = await run(full, [short], pass, again(`${of(20)}.`)).result;
+      expect(taken).toMatchObject({ text: `${full.claim} ${of(20)}; ${words(87)} end.`, dropped: null, check: { outcome: 'rewritten' } });
+      expect(size(taken.text!)).toBe(148);
+      expect((await run(full, [short], pass, again(of(23))).result).check!.outcome).toBe('rewritten');
+      expect(await run(full, [short], pass, again(of(24))).result).toMatchObject({
+        text: `${full.claim} W${words(87).slice(1)} end.`,
+        check: { outcome: 'cut', rewrite: null },
+      });
+    });
+
+    it('refuses only the correction that makes the whole too long', async () => {
+      const long = { claim: `${words(99)} end.`, support: `Rust comes from the iron itself. The bar gained ninety grains. Water ${words(23)} end.` };
+      const first = `Damp air makes the rust ${words(15)}`;
+      const { result } = run(long, [objection, grains], pass, again(first, `${nine} by the scales`));
+      expect(await result).toMatchObject({ text: `${long.claim} ${first}. Water ${words(23)} end.`, check: { outcome: 'cut', rewrite: 'passed' } });
+      const short = run(long, [objection, grains], pass, again(first, 'It gained nine grains'));
+      expect(await short.result).toMatchObject({ check: { outcome: 'rewritten' } });
+      const small = [`Damp air makes the rust ${words(14)}`, `${nine} ${words(14)}`];
+      expect(await run(both, [objection, grains], pass, again(...small)).result).toMatchObject({
+        claim: `${small[0]}.`,
+        check: { outcome: 'rewritten' },
+      });
+    });
+
+    it('counts no sentence that is to be cut when it measures a correction', async () => {
+      const water = { ...objection, clause: 'Water makes no rust', statement: 'Water makes none.' };
+      const tin = { ...objection, clause: 'Tin rusts in a day', statement: 'Tin rusts so.' };
+      const long = {
+        claim: `${words(110)}.`,
+        support: `Water makes no rust ${words(6)}. The bar gained ninety grains. Tin rusts in a day. Oil ${words(7)}.`,
+      };
+      const grown = [`${nine} ${words(9)}`, `Iron rusts in damp air ${words(10)}`];
+      for (const failed of ['', 'The keystone habit makes no rust']) {
+        const { result } = run(long, [water, grains, tin], pass, again(failed, ...grown));
+        expect(await result).toMatchObject({
+          text: `${long.claim} ${grown[0]}. ${grown[1]}. Oil ${words(7)}.`,
+          check: { outcome: 'cut', rewrite: 'passed' },
+        });
+      }
+    });
+
+    it('charges a later name to the correction that brings it in', async () => {
+      const { result } = run(both, [objection, grains], pass, again(right, 'The keystone habit gained nine grains'));
+      expect(await result).toMatchObject({ text: `${right} ${oil}`, claim: right, check: { outcome: 'cut' } });
+    });
+
+    it('takes a correction of two sentences and one longer than a field of the check may be', async () => {
+      const two = 'The bar gained nine grains. That took a week';
+      expect((await run(ninety, [grains], pass, again(two)).result).text).toBe(`${right} ${two}. It was weighed on scales Alder lent. ${oil}`);
+      const wide = `Rust comes from the iron itself, ${'extraordinarily '.repeat(40)}so.`;
+      const fixed = wide.replace('the iron itself', 'the damp air');
+      expect(fixed.length).toBeGreaterThan(500);
+      expect(await run({ claim: wide, support: oil }, [objection], pass, again(fixed)).result).toMatchObject({ claim: fixed });
+    });
+
+    it('keeps a good correction beside a failed one, in the claim and in the support', async () => {
+      const three = { claim: right, support: `The bar gained ninety grains; the kettle weighed the bar; oil keeps the damp away.` };
+      const kettle = { ...grains, clause: 'the kettle weighed the bar', statement: 'The kettle weighed it.', correction: 'The scales did.' };
+      const { ctx, result } = run(three, [grains, kettle], pass, again('It gained nine grains', 'the kettle weighed the bar again'));
+      expect(await result).toMatchObject({
+        text: `${right} It gained nine grains; oil keeps the damp away.`,
+        check: { outcome: 'cut', rewrite: 'passed', objections: [{ rewrite: 'supported' }, { rewrite: null }] },
+      });
+      const [, judged] = looksOf(ctx);
+      expect(judged.user.startsWith(`<summary>\n${right} It gained nine grains; oil keeps the damp away.\n</summary>`)).toBe(true);
+      expect(statementsIn(judged.user)).toEqual(['It gained nine grains']);
+
+      const failedClaim = await run(both, [objection, grains], pass, again(claim, nine)).result;
+      expect(failedClaim).toMatchObject({
+        text: `${claim} ${support}`,
+        claim,
+        check: { outcome: 'unresolved', before: `${claim} ${ninety.support}` },
+      });
+      const failedSupport = await run(both, [objection, grains], pass, again(right, '')).result;
+      expect(failedSupport).toMatchObject({ text: `${right} ${oil}`, claim: right, check: { outcome: 'cut' } });
+      const refusedClaim = await run(both, [objection, grains], rejecting('damp'), again(right, nine)).result;
+      expect(refusedClaim).toMatchObject({ text: `${claim} ${support}`, claim, check: { outcome: 'unresolved', rewrite: 'rejected' } });
+      const refusedSupport = await run(both, [objection, grains], rejecting('nine'), again(right, nine)).result;
+      expect(refusedSupport).toMatchObject({ text: `${right} ${oil}`, claim: right, check: { outcome: 'cut', rewrite: 'rejected' } });
+    });
+
+    it('does not cut a corrected sentence for the words it rightly keeps', async () => {
+      const parts = { claim: right, support: `Alder set the kettle on the stove and weighed the bar; the bar gained ninety grains. ${oil}` };
+      const who = { ...grains, clause: 'weighed the bar', statement: 'Alder weighed the bar.', correction: 'Ann Writer did.' };
+      const fixed = 'Ann Writer set the kettle on the stove and weighed the bar';
+      expect(await run(parts, [who, grains], pass, again(fixed, '')).result).toMatchObject({
+        text: `${right} ${fixed}. ${oil}`,
+        check: { outcome: 'cut' },
+      });
+    });
+
+    it('asks once for a sentence with two faults, judges it by both passages, and drops it when either is against it', async () => {
+      const parts = { claim: right, support: `The bar gained ninety grains on the scales of Osric. ${oil}` };
+      const scales = {
+        clause: 'the scales of Osric',
+        statement: 'The scales were those of Osric.',
+        quote: 'Mr. Alder lent me his scales',
+        correction: 'The scales were those of Alder.',
+      };
+      const fixed = 'The bar gained nine grains on the scales of Alder';
+      const { ctx, result } = run(parts, [scales, grains], pass, again(fixed));
+      expect(await result).toMatchObject({ text: `${right} ${fixed}. ${oil}`, check: { outcome: 'rewritten', rewrite: 'passed' } });
+      const asked = ctx.requests[3].user;
+      expect(asked.match(/^\d+\. sentence: /gmu)).toHaveLength(1);
+      for (const words of [grains.correction, scales.correction]) expect(asked).toContain(`   what is so: ${words}\n`);
+      const [, judged] = looksOf(ctx);
+      const passage = (quote: string) => passageRound(quote, CHAPTER)!;
+      expect(judged.user).toBe(
+        `<summary>\n${right} ${fixed}. ${oil}\n</summary>\n\n1. statement: ${fixed}\n   passage: ${passage(grains.quote)}\n\n` +
+          `2. statement: ${fixed}\n   passage: ${passage(scales.quote)}`,
+      );
+      for (const bad of [1, 2]) {
+        const statements = [1, 2].map((number) => ({
+          number,
+          statement: 'x',
+          says: 'x',
+          verdict: number === bad ? 'contradicted' : 'supported',
+          correction: '',
+        }));
+        expect(await run(parts, [scales, grains], JSON.stringify({ statements }), again(fixed)).result).toMatchObject({
+          text: `${right} ${oil}`,
+          check: { outcome: 'cut', rewrite: 'rejected' },
+        });
+      }
+      const half = 'The bar gained nine grains on the scales of Osric';
+      expect(await run(parts, [scales, grains], pass, again(half)).result).toMatchObject({ text: `${right} ${oil}`, check: { outcome: 'cut' } });
+    });
+
+    it('judges a correction that only leaves words out, since one of them may be a "not"', async () => {
+      const parts = { claim: right, support: `The rust does not come from the iron and gained ninety grains. ${oil}` };
+      const { ctx, result } = run(
+        parts,
+        [{ ...grains, clause: 'and gained ninety grains' }],
+        rejecting('does come'),
+        again('The rust does come from the iron'),
+      );
+      expect(await result).toMatchObject({ text: `${right} ${oil}`, check: { outcome: 'cut', rewrite: 'rejected' } });
+      expect(statementsIn(looksOf(ctx)[1].user)).toEqual(['The rust does come from the iron']);
+    });
+
+    it('tells only the judge that a sentence may say more than its passage', async () => {
+      const { ctx, result } = run(both, [objection, grains], pass, again(right, nine));
+      await result;
+      const [second, judged] = looksOf(ctx);
+      expect(second.system).not.toContain(NON_FICTION_SUMMARY_JUDGE_RULE);
+      expect(judged.system).toBe(second.system!.replace('The book is by', `${NON_FICTION_SUMMARY_JUDGE_RULE}The book is by`));
+      expect(judged.schema).toBe(NON_FICTION_SUMMARY_LOOK_SCHEMA);
+      expect(NON_FICTION_SUMMARY_JUDGE_RULE).toContain('contradicted if any part of it conflicts with the passage');
+    });
+
+    it('cuts the support but keeps a corrected claim when the judgement cannot be read', async () => {
+      for (const unread of ['Fine.', '', new AiUnitSkipped('refused')]) {
+        expect(await run(both, [objection, grains], unread, again(right, nine)).result).toMatchObject({
+          text: `${right} ${oil}`,
+          claim: right,
+          check: { outcome: 'cut', rewrite: 'unreadable', objections: [{ rewrite: 'missing' }, { rewrite: 'missing' }] },
+        });
+        expect(await run({ claim, support }, [objection], unread, again(right)).result).toMatchObject({
+          text: `${right} ${support}`,
+          check: { outcome: 'rewritten', rewrite: 'unreadable' },
+        });
+      }
+    });
+
+    it('takes a verdict other than contradicted as no refusal, and none as one only for the support', async () => {
+      const of = (...given: number[]) =>
+        JSON.stringify({ statements: given.map((number) => ({ number, statement: 'x', says: 'x', verdict: 'not found', correction: '' })) });
+      const noClaim = await run(both, [objection, grains], of(2), again(right, nine)).result;
+      expect(noClaim).toMatchObject({
+        text: `${right} ${support}`,
+        check: { outcome: 'rewritten', rewrite: 'passed', objections: [{ rewrite: 'missing' }, { rewrite: 'not found' }] },
+      });
+      const noSupport = await run(both, [objection, grains], of(1), again(right, nine)).result;
+      expect(noSupport).toMatchObject({
+        text: `${right} ${oil}`,
+        check: { outcome: 'cut', rewrite: 'passed', objections: [{ rewrite: 'not found' }, { rewrite: 'missing' }] },
+      });
+      const twice = { ...grains, statement: 'It took a week.', correction: 'It took nine days.' };
+      const oneOfTwo = await run({ claim: right, support: both.support }, [grains, twice], of(1), again(nine)).result;
+      expect(oneOfTwo).toMatchObject({ text: `${right} ${oil}`, check: { outcome: 'cut' } });
+    });
+
+    it('refuses a correction that also holds a sentence beside it', async () => {
+      const doubled = await run(both, [grains], pass, again(`${nine}. ${oil}`)).result;
+      expect(doubled).toMatchObject({ text: `${claim} ${oil}`, check: { outcome: 'cut', rewrite: null } });
+      const claimToo = await run(both, [objection, grains], pass, again(`${right} ${oil}`, nine)).result;
+      expect(claimToo).toMatchObject({ text: `${claim} ${support}`, check: { outcome: 'unresolved' } });
+      const already = { claim: right, support: 'The bar gained ninety grains and the oil was dry. The oil was dry.' };
+      const kept = await run(already, [grains], pass, again('The bar gained nine grains and the oil was dry')).result;
+      expect(kept).toMatchObject({
+        text: `${right} The bar gained nine grains and the oil was dry. The oil was dry.`,
+        check: { outcome: 'rewritten' },
+      });
+    });
+
+    it('counts the length again when a long claim comes back beside a support that grew', async () => {
+      const long = {
+        claim: `Rust comes from the iron itself ${words(30)}.`,
+        support: `The bar gained ninety grains. Alder made the scales. Water ${words(89)}.`,
+      };
+      const made = {
+        ...grains,
+        clause: 'Alder made the scales',
+        statement: 'Alder made them.',
+        quote: 'Mr. Alder lent me his scales',
+        correction: 'He lent them.',
+      };
+      const grown = [`The bar gained nine grains ${words(15)}`, `Alder lent the scales ${words(15)}`];
+      const { result } = run(long, [objection, grains, made], rejecting('damp'), again(right, ...grown));
+      const { text, check } = await result;
+      expect(text).toBe(`${long.claim} ${grown[0]}. Water ${words(89)}.`);
+      expect(check).toMatchObject({ outcome: 'unresolved', rewrite: 'rejected' });
+    });
+
+    it('asks for no correction of a clause that runs across the claim and the support, or that two sentences hold', async () => {
+      const across = { ...objection, clause: 'the iron itself. The bar gained' };
+      const one = run({ claim, support }, [across], pass, again(right));
+      expect(await one.result).toMatchObject({ text: `${claim} ${oil}`, check: { outcome: 'unresolved', rewrite: null } });
+      expect(one.ctx.requests).toHaveLength(3);
+      const twice = { claim: right, support: `The bar gained ninety grains at first. The kettle boiled. In all it gained ninety grains. ${oil}` };
+      const two = run(twice, [grains], pass, again(nine));
+      expect(await two.result).toMatchObject({ text: `${right} The kettle boiled. ${oil}`, check: { outcome: 'cut' } });
+      expect(two.ctx.requests).toHaveLength(3);
+      const beside = run(
+        { claim, support: `Weighed twice, the bar gained ninety grains. ${oil}` },
+        [{ ...across, clause: 'iron itself. Weighed twice' }, grains],
+        pass,
+        again(nine),
+      );
+      expect(await beside.result).toMatchObject({ text: `${claim} ${oil}`, check: { outcome: 'unresolved' } });
+      expect(beside.ctx.requests).toHaveLength(3);
+    });
+
+    it('leaves every other sentence letter for letter, odd spacing, abbreviations and semicolons included', async () => {
+      const odd = (change: string) => ({
+        claim: 'Dr. Hale  saw rust ;  it came with damp air .',
+        support: `J. Hale  weighed it , "slowly; twice" ;${change};  Mr. Alder  watched;\u00A0 no. 7 shone .   ${oil}  It smells (of fish; not of rust)!`,
+      });
+      const wrong = odd('  the bar gained ninety grains ');
+      const fixed = odd('  the bar gained nine grains ');
+      const { result } = run(wrong, [grains], pass, again('the bar gained nine grains;'));
+      expect(await result).toMatchObject({ text: `${fixed.claim} ${fixed.support}`, claim: fixed.claim, check: { outcome: 'rewritten' } });
+    });
+
+    it('keeps the end mark of what it replaces and its capital, whatever mark the answer has', async () => {
+      const after = async (before: string, sentence: string) => {
+        const { text } = await run({ claim: right, support: before }, [grains], pass, again(sentence)).result;
+        return text!.slice(right.length + 1);
+      };
+      expect(await after(`It gained ninety grains; ${oil}`, 'it gained nine grains.')).toBe(`It gained nine grains; ${oil}`);
+      expect(await after('Hale left; it gained ninety grains by 40 B.C.; Alder came.', 'it gained nine grains by 44 A.D.')).toBe(
+        'Hale left; it gained nine grains by 44 A.D.; Alder came.',
+      );
+      expect(await after('Hale left; Alder gained ninety grains; Osric came.', 'by him it gained nine grains')).toBe(
+        'Hale left; by him it gained nine grains; Osric came.',
+      );
+      expect(await after('How it gained ninety grains! Alder came.', 'how it gained nine grains')).toBe('How it gained nine grains! Alder came.');
+      expect(await after('He said "it gained ninety grains." Alder came.', 'He said "it gained nine grains."')).toBe(
+        'He said "it gained nine grains." Alder came.',
+      );
+      expect(await after('He said "it gained ninety grains." Alder came.', 'By him it gained nine grains')).toBe(
+        'By him it gained nine grains. Alder came.',
+      );
+      expect(await after('It gained ninety grains. Alder came.', 'He said "it gained nine grains."')).toBe(
+        'He said "it gained nine grains." Alder came.',
+      );
+    });
+
+    it('ends and opens a corrected clause as its sentence asks, though the answer ends in an abbreviation or opens with a capital', async () => {
+      const after = async (before: string, sentence: string, language = 'en', bad = grains) => {
+        const { text } = await write(looking([confirm, pass], { claim: right, support: before }, objections(bad), again(sentence)), language).result;
+        return text!.slice(right.length + 1);
+      };
+      expect(await after('It gained ninety grains. Alder came.', 'It gained nine grains (in 44 B.C.)')).toBe(
+        'It gained nine grains (in 44 B.C.). Alder came.',
+      );
+      expect(await after('It gained ninety grains. Alder came.', '(It gained nine grains.)')).toBe('(It gained nine grains.) Alder came.');
+      const firm = 'it gained ninety grains at Alder & Co.; Osric came.';
+      expect(await after(`Hale left; ${firm}`, 'it gained nine grains at Alder & Co.')).toBe(`Hale left; ${firm.replace('ninety', 'nine')}`);
+      const tell = async (sentence: string) => after('Hale left; the bar gained ninety grains; Osric came.', sentence);
+      expect(await tell('The bar gained nine grains')).toBe('Hale left; the bar gained nine grains; Osric came.');
+      expect(await tell('He gave it nine grains')).toBe('Hale left; he gave it nine grains; Osric came.');
+      for (const who of ['Alder', 'I', 'Will Fenn', 'A. Fenn', 'US scales']) {
+        const kept = `${who} gave it nine grains`;
+        expect(await tell(kept)).toBe(`Hale left; ${kept}; Osric came.`);
+      }
+      expect(await after('Hale left; by his will the bar gained ninety grains.', 'Will Fenn gave it nine grains')).toBe(
+        'Hale left; Will Fenn gave it nine grains.',
+      );
+      expect(await after('Hale left; The Lark gained ninety grains.', 'The Lark gained nine grains')).toBe('Hale left; The Lark gained nine grains.');
+
+      const barre = { ...grains, clause: 'a pris dix grains' };
+      expect(await after('La barre a pris dix grains\u00A0! Alder vint.', 'La barre a pris neuf grains.', 'fr', barre)).toBe(
+        'La barre a pris neuf grains\u00A0! Alder vint.',
+      );
+      expect(await after('Alder dit \u00AB\u00A0elle a pris dix grains.\u00A0\u00BB', 'Elle a pris neuf grains', 'fr', barre)).toBe(
+        'Elle a pris neuf grains.',
+      );
+      const cite = 'Alder dit \u00AB\u00A0elle a pris neuf grains.\u00A0\u00BB';
+      expect(await after('Elle a pris dix grains.', cite, 'fr', barre)).toBe(cite);
+    });
+
+    it('ends a clause left by a cut in one full stop after an abbreviation', async () => {
+      for (const [left, sentence] of [
+        ['Hale left in 44 B.C.', 'Hale left in 44 B.C.'],
+        ['Hale left (in 44 B.C.)', 'Hale left (in 44 B.C.).'],
+      ]) {
+        const support = `${left}; the bar gained ninety grains.`;
+        expect((await run({ claim: right, support }, [grains], pass, again('')).result).text).toBe(`${right} ${sentence}`);
+      }
+    });
+
+    it('reads the sentences by their number, and loses only the one that is missing', async () => {
+      const list = (...items: object[]) => ({ sentences: items });
+      const text = async (answer: object) => (await run(both, [objection, grains], pass, answer).result).text;
+      const good = `${right} ${support}`;
+      expect(await text(list({ number: 2, sentence: nine }, { number: '1.', sentence: right }))).toBe(good);
+      expect(await text(list({ number: 1, sentence: right }, { number: 2, sentence: nine }, { number: 1, sentence: 'Rust is a fish' }))).toBe(good);
+      expect(await text(list({ number: 2, sentence: nine }))).toBe(`${claim} ${support}`);
+      expect(await text(list({ number: 1, sentence: right }, { sentence: nine }))).toBe(`${right} ${oil}`);
+      expect(await text(list({ number: 0, sentence: right }, { number: 1, sentence: nine }))).toBe(`${claim} ${oil}`);
+    });
+
+    it('has a prompt and a schema for sentences alone', () => {
+      const { system } = nonFictionSummaryCorrectionRequest(GOOD, [], SPANISH_STORY_LEXICON);
+      expect(system).toContain('Write every sentence in Spanish.');
+      expect(NON_FICTION_SUMMARY_CORRECTION_SYSTEM).toContain('Do not copy its wording at length');
+      expect(NON_FICTION_SUMMARY_CORRECTION_SYSTEM).toContain('Keep every other name, date, number and fact');
+      expect(validateJson(again('a'), NON_FICTION_SUMMARY_CORRECTION_SCHEMA)).toBeNull();
+      expect(isStrictCompatible(NON_FICTION_SUMMARY_CORRECTION_SCHEMA)).toBe(true);
+    });
+  });
+
+  describe('and the second look at what it calls contradicted', () => {
     const DYE = {
       chapter:
         'The two dyers quarrelled for years. Not that the older vat was slower than the new one; it was quicker, and cost less to heat. ' +
@@ -718,10 +1077,12 @@ describe('the check of a summary against its stretch', () => {
       clause: 'Madder and weld give lasting colours',
       statement: 'Weld gives a lasting colour.',
       quote: 'Weld gives a yellow, and it',
-      verdict: 'not found',
-      correction: '',
+      verdict: 'contradicted',
+      correction: 'Weld fades within the year.',
     };
     const parts = { claim: DYE.claim, support: DYE.support };
+    const taught = 'Hanna asked Osric to teach her the knots after supper.';
+    const stored = ({ clause, statement, quote, correction }: typeof vat) => ({ clause, statement, quote, correction });
     const before = `${DYE.claim} ${DYE.support}`;
     const swapped = { claim: DYE.claim, support: DYE.support.replace('Hanna asked Osric to teach her', 'Osric asked Hanna to teach him') };
     const dye = (looks: Look[], summary: object, statements: object[], ...rewrite: unknown[]) =>
@@ -751,12 +1112,15 @@ describe('the check of a summary against its stretch', () => {
       );
       expect(text).toBe(before);
       expect(check).toMatchObject({ outcome: 'unchanged', second: 'read', rewrite: null, before: null });
-      expect(check!.objections).toEqual([{ ...vat, quoteFound: true, clauseFound: true, second: 'supported', rewrite: null, used: false }]);
+      expect(check!.objections).toEqual([{ ...stored(vat), quoteFound: true, clauseFound: true, second: 'supported', rewrite: null, used: false }]);
       expect(ctx.requests).toHaveLength(3);
     });
 
     it('tells the second look neither the first verdict nor its correction', async () => {
-      const { ctx, result } = dye([as('supported')], swapped, [weld, { ...knots, correction: 'An odd marker.' }]);
+      const { ctx, result } = dye([as('supported')], swapped, [
+        { ...weld, correction: 'A marker too.' },
+        { ...knots, correction: 'An odd marker.' },
+      ]);
       await result;
       const [look] = looksOf(ctx);
       expect(look.user).toBe(
@@ -770,53 +1134,44 @@ describe('the check of a summary against its stretch', () => {
     });
 
     it('still acts on a contradicted statement that the second look does not find, with the first correction', async () => {
-      const { ctx, result } = dye([as('not found', 'Not to be used.')], swapped, [knots], parts);
+      const { ctx, result } = dye([as('not found', 'Not to be used.')], swapped, [knots], again(taught));
       expect(await result).toMatchObject({
         text: before,
         check: { outcome: 'rewritten', objections: [{ second: 'not found', correction: knots.correction, used: true }] },
       });
-      expect(ctx.requests[3].user).toContain(`what it says instead: ${knots.correction}`);
+      expect(ctx.requests[3].user).toContain(`what is so: ${knots.correction}`);
     });
 
-    it('acts on a statement not found only when the second look contradicts it and says what is so', async () => {
-      const fixed = { ...parts, support: DYE.support.replace('Madder and weld give lasting colours', 'Madder gives a lasting colour') };
-      const told = 'Weld gives a yellow that fades within the year.';
-      const found = dye([as('contradicted', told)], parts, [weld], fixed);
-      expect(await found.result).toMatchObject({
-        text: `${fixed.claim} ${fixed.support}`,
-        check: { outcome: 'rewritten', objections: [{ verdict: 'not found', second: 'contradicted', correction: told, used: true }] },
+    it('only counts a statement not found, and never looks at it again', async () => {
+      const lost = { ...weld, verdict: 'not found' };
+      const alone = dye([confirm], parts, [lost]);
+      expect(await alone.result).toMatchObject({
+        text: before,
+        check: { outcome: 'unchanged', given: 1, verdicts: { supported: 0, contradicted: 0, notFound: 1 }, objections: [], second: null },
       });
-      expect(found.ctx.requests[3].user).toContain(`what it says instead: ${told}`);
-      for (const look of [
-        as('not found', told),
-        as('supported', told),
-        as('contradicted'),
-        as('contradicted', 'None'),
-        as('contradicted', weld.statement),
-      ]) {
-        const { ctx, result } = dye([look], parts, [weld], fixed);
-        expect(await result).toMatchObject({ text: before, check: { outcome: 'unchanged', second: 'read', objections: [{ used: false }] } });
-        expect(ctx.requests).toHaveLength(3);
-      }
+      expect(alone.ctx.requests).toHaveLength(2);
+      const beside = dye([confirm], swapped, [lost, knots], again(taught));
+      expect((await beside.result).check!.objections.map((item) => item.statement)).toEqual([knots.statement]);
+      expect(statementsIn(looksOf(beside.ctx)[0].user)).toEqual([knots.statement]);
     });
 
     it('prefers the second correction of a contradicted statement, and keeps the first when the second says nothing', async () => {
-      const told = 'Hanna asked Osric to teach her the knots after supper.';
+      const told = taught;
       for (const [given, kept] of [
         [told, told],
         ['', knots.correction],
         ['None', knots.correction],
       ]) {
-        const { ctx, result } = dye([as('contradicted', given)], swapped, [knots], parts);
+        const { ctx, result } = dye([as('contradicted', given)], swapped, [knots], again(taught));
         expect((await result).check!.objections[0].correction).toBe(kept);
-        expect(ctx.requests[3].user).toContain(`what it says instead: ${kept}`);
+        expect(ctx.requests[3].user).toContain(`what is so: ${kept}`);
       }
     });
 
     it('changes nothing when the second look cannot be read, and records it', async () => {
       const unread = ['Fine.', '', '{"statements": []}', '{"statements": [{"number": 9, "verdict": "contradicted"}]}', new AiUnitSkipped('refused')];
       for (const look of unread) {
-        const { ctx, result } = dye([look], swapped, [knots, weld], parts);
+        const { ctx, result } = dye([look], swapped, [knots, weld], again(taught));
         expect(await result).toMatchObject({
           text: `${swapped.claim} ${swapped.support}`,
           check: {
@@ -836,7 +1191,7 @@ describe('the check of a summary against its stretch', () => {
 
     it('does not act on a contradicted statement that the second look leaves out', async () => {
       const only = JSON.stringify({ statements: [{ number: 2, statement: 'x', says: 'x', verdict: 'supported', correction: '' }] });
-      const { result } = dye([only], swapped, [knots, weld], parts);
+      const { result } = dye([only], swapped, [knots, weld], again(taught));
       expect((await result).check).toMatchObject({
         outcome: 'unchanged',
         second: 'read',
@@ -856,112 +1211,41 @@ describe('the check of a summary against its stretch', () => {
       const { check } = await result;
       expect(ctx.requests).toHaveLength(2);
       expect(check).toMatchObject({ outcome: 'unchanged', second: null });
-      expect(check!.objections.map((item) => item.verdict)).toEqual(['contradicted']);
+      expect(check!.objections.map((item) => item.used)).toEqual(gone.map(() => false));
     });
 
-    it('takes the contradicted ones first when there are too many, and lists all in the order of the summary', () => {
+    it('looks at the first ones when there are too many, in the order of the summary', () => {
       const letters = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
       const summary = letters.map((letter) => `Vat ${letter} holds dye.`).join(' ');
-      const item = (letter: string, verdict: 'contradicted' | 'not found') => ({
-        ...{ clause: `Vat ${letter} holds dye`, statement: letter, quote: 'x', correction: 'It holds water.' },
-        ...{ verdict, quoteFound: true, clauseFound: true, second: null, rewrite: null, used: false },
-      });
-      const list = letters.map((letter): CheckedObjection => item(letter, 'ef'.includes(letter) ? 'contradicted' : 'not found')).reverse();
-      const looked = objectionsToLookAt([...list.slice(4), ...list.slice(0, 4)], summary).map((one) => one.statement);
-      expect(looked).toHaveLength(SUMMARY_OBJECTIONS);
-      expect(looked).toContain('e');
-      expect(looked).toContain('f');
-      expect(looked).toEqual([...looked].sort());
+      const list = letters
+        .map((letter) => ({ clause: `Vat ${letter} holds dye`, statement: letter, quote: 'x', correction: 'It holds water.' }))
+        .reverse();
+      const checked = checkSummaryObjections(list, 'x', summary).map((item) => ({ ...item, quoteFound: true }));
+      expect(objectionsToLookAt(checked, summary).map((one) => one.statement)).toEqual(letters.slice(-SUMMARY_OBJECTIONS));
     });
 
-    it('cuts a rewrite that swaps the persons, and leaves the rest of the summary', async () => {
+    it('cuts a correction that swaps the persons, and leaves the rest of the summary', async () => {
       const wrong = { ...parts, support: DYE.support.replace('Hanna asked Osric to teach her', 'Osric asked Hanna to teach her') };
       const first = { ...knots, clause: 'Osric asked Hanna to teach her the knots', statement: 'Osric asked Hanna to teach Hanna the knots.' };
       const judge: Judge = (text) => ({ verdict: text.startsWith('Osric asked Hanna') ? 'contradicted' : 'supported', correction: '' });
-      const { ctx, result } = dye([confirm, judge], wrong, [first], swapped);
+      const swap = 'Osric asked Hanna to teach him the knots after supper';
+      const { ctx, result } = dye([confirm, judge], wrong, [first], again(`${swap}.`));
       expect(await result).toMatchObject({
         text: `${DYE.claim} Madder and weld give lasting colours.`,
         check: { outcome: 'cut', rewrite: 'rejected', objections: [{ second: 'contradicted', rewrite: 'contradicted', used: true }] },
       });
       const [, look] = looksOf(ctx);
       expect(look.user).toBe(
-        `<summary>\n${swapped.claim} ${swapped.support}\n</summary>\n\n` +
-          `1. statement: Osric asked Hanna to teach him the knots\n   passage: ${passageRound(knots.quote, DYE.chapter)}`,
+        `<summary>\n${swapped.claim} ${swapped.support}\n</summary>\n\n1. statement: ${swap}\n   passage: ${passageRound(knots.quote, DYE.chapter)}`,
       );
-      expect(look.system).toBe(looksOf(ctx)[0].system);
       expect(ctx.requests).toHaveLength(5);
       for (const verdict of ['supported', 'not found']) {
-        const kept = dye([confirm, as(verdict)], wrong, [first], parts);
+        const kept = dye([confirm, as(verdict)], wrong, [first], again(taught));
         expect(await kept.result).toMatchObject({
           text: before,
           check: { outcome: 'rewritten', rewrite: 'passed', objections: [{ rewrite: verdict }] },
         });
       }
-    });
-
-    it('cuts every clause acted on when one is rejected, and takes back the rewritten claim only when that is the one', async () => {
-      const slow = { claim: 'The older vat was slower than the new one.', support: swapped.support };
-      const wrongVat = {
-        ...vat,
-        clause: 'The older vat was slower than the new one',
-        statement: 'The older vat was slower.',
-        correction: 'It was quicker.',
-      };
-      const fixed = { claim: 'The older vat was quicker and cheaper.', support: DYE.support };
-      const about =
-        (word: string): Judge =>
-        (text) => ({ verdict: text.includes(word) ? 'contradicted' : 'supported', correction: '' });
-      const run = (look: Look) => dye([confirm, look], slow, [wrongVat, knots], fixed).result;
-      const left = `${slow.claim} Madder and weld give lasting colours.`;
-      expect(await run(about('cheaper'))).toMatchObject({ text: left, claim: slow.claim, check: { outcome: 'unresolved', rewrite: 'rejected' } });
-      const right = `${fixed.claim} Madder and weld give lasting colours.`;
-      expect(await run(about('Hanna'))).toMatchObject({ text: right, claim: fixed.claim, check: { outcome: 'cut', rewrite: 'rejected' } });
-      expect(await run(pass)).toMatchObject({ text: `${fixed.claim} ${fixed.support}`, check: { outcome: 'rewritten' } });
-      expect(await run('Fine.')).toMatchObject({ text: right, claim: fixed.claim, check: { outcome: 'cut', rewrite: 'unreadable' } });
-    });
-
-    it('cuts the support but keeps the rewritten claim when the look at the rewrite cannot be read', async () => {
-      const inSupport = dye([confirm, ''], swapped, [knots], parts);
-      expect(await inSupport.result).toMatchObject({
-        text: `${DYE.claim} Madder and weld give lasting colours.`,
-        check: { outcome: 'cut', rewrite: 'unreadable', objections: [{ rewrite: 'missing' }] },
-      });
-      const slow = { ...parts, claim: 'The older vat was slower than the new one.' };
-      const wrongVat = {
-        ...vat,
-        clause: 'The older vat was slower than the new one',
-        statement: 'The older vat was slower.',
-        correction: 'It was quicker.',
-      };
-      expect(await dye([confirm, 'Fine.'], slow, [wrongVat], parts).result).toMatchObject({
-        text: before,
-        claim: DYE.claim,
-        check: { outcome: 'rewritten', rewrite: 'unreadable', before: `${slow.claim} ${slow.support}` },
-      });
-    });
-
-    it('does not keep a claim it could not judge when that and what is left of the support are too long together', async () => {
-      const slow = { claim: 'The older vat was slower than the new one.', support: `Hanna dyed ${words(90)}. ${swapped.support}` };
-      const wrongVat = {
-        ...vat,
-        clause: 'The older vat was slower than the new one',
-        statement: 'The older vat was slower.',
-        correction: 'It was quicker.',
-      };
-      const long = { claim: `The older vat was quicker ${words(60)}.`, support: 'Hanna asked Osric to teach her.' };
-      const left = `${slow.claim} Hanna dyed ${words(90)}. Madder and weld give lasting colours.`;
-      expect(await dye([confirm, 'Fine.'], slow, [wrongVat, knots], long).result).toMatchObject({
-        text: left,
-        check: { outcome: 'unresolved', rewrite: 'unreadable' },
-      });
-    });
-
-    it('does not judge a rewrite that only leaves the wrong words out', async () => {
-      const both = { ...parts, support: 'Madder gives a red that lasts and never fades.' };
-      const never = { ...weld, clause: 'and never fades', statement: 'Madder never fades.', quote: 'Madder gives a red that lasts' };
-      const { ctx, result } = dye([as('contradicted', 'It lasts.')], both, [never], { ...both, support: 'Madder gives a red that lasts.' });
-      expect(await result).toMatchObject({ text: `${DYE.claim} Madder gives a red that lasts.`, check: { outcome: 'rewritten', rewrite: null } });
-      expect(ctx.requests).toHaveLength(4);
     });
 
     it('works in another language, and asks for its words in it', async () => {
@@ -986,7 +1270,7 @@ describe('the check of a summary against its stretch', () => {
         correction: 'Marta compr\u00F3 el horno.',
       });
       const fixed = { ...summary, support: 'Marta lo compr\u00F3 en Le\u00F3n.' };
-      const ctx = fakeStepContext({}, looking([look], summary, { statements: items }, fixed));
+      const ctx = fakeStepContext({}, looking([look], summary, { statements: items }, again('Marta lo compr\u00F3 en Le\u00F3n.')));
       const spanish = { ...later, lexicon: SPANISH_STORY_LEXICON };
       const { text, check } = await writeNonFictionSummary(ctx, through, chapter, null, spanish, { language: 'es' });
       expect(text).toBe(`${fixed.claim} ${fixed.support}`);
@@ -1044,30 +1328,37 @@ describe('readSummaryLook', () => {
   });
 });
 
-describe('rewrittenClauses', () => {
-  const became = (clauses: string[], before: string, after: string) => rewrittenClauses(clauses, before, after);
-
-  it('gives the words that stand where a clause stood, and the clause itself when only its subject changed', () => {
-    const before = 'Ann boils the madder and stirs the vat, while Ben sells cloth.';
-    expect(became(['stirs the vat'], before, before.replace('Ann', 'Ben'))).toEqual(['stirs the vat']);
-    expect(became(['Ann boils the madder'], before, before.replace('Ann boils the madder', 'Old Ben boils weld'))).toEqual(['Old Ben boils weld']);
-    expect(became(['while Ben sells cloth'], before, before.replace('Ben sells cloth', 'Ann sells it'))).toEqual(['while Ann sells it']);
-  });
-
-  it('takes in all the new words when one of them comes again after the clause', () => {
-    const before = 'Ann stirs the vat. Water from the pond is clean.';
-    const after = 'Ann stirs the vat with cold water and salt. Water from the pond is clean.';
-    expect(became(['Ann stirs the vat'], before, after)).toEqual(['Ann stirs the vat with cold water and salt']);
-  });
-
-  it('is null for a clause that is only gone, and finds one that was put elsewhere', () => {
-    const before = 'Ann stirs the vat; Ben pays the rent of the yard by the river.';
-    expect(became(['Ann stirs the vat'], before, 'Ben pays the rent of the yard by the river.')).toEqual([null]);
-    expect(became(['Ann stirs the vat'], before, 'Ben pays the rent of the yard by the river; Clara stirs a pot.')).toEqual(['Clara stirs a pot']);
+describe('readSummaryCorrections', () => {
+  it('reads a sentence by its number, on one line, and nothing from a list that counts from 0 or has none', () => {
+    const list = [
+      { number: 2, sentence: ' It  is\nso. ' },
+      { number: '1.', sentence: 'First.' },
+      { number: 1, sentence: 'Second.' },
+      { number: 3, sentence: '  ' },
+      { number: 3, sentence: 7 },
+      { number: 4, sentence: 'Too many.' },
+      null,
+    ];
+    const read = new Map([
+      [2, 'It is so.'],
+      [1, 'First.'],
+    ]);
+    expect(readSummaryCorrections(JSON.stringify({ sentences: list }), 3)).toEqual(read);
+    expect(readSummaryCorrections(JSON.stringify(list), 3)).toEqual(read);
+    expect(readSummaryCorrections(JSON.stringify({ sentences: [{ number: 0, sentence: 'First.' }, ...list] }), 3)).toBeNull();
+    for (const reply of ['', 'Fine.', '{"sentences": []}', '{"statements": [{"number": 1, "sentence": "First."}]}'])
+      expect(readSummaryCorrections(reply, 3)).toBeNull();
   });
 });
 
-describe('cutWrongStatements', () => {
+/** A summary without the units that hold wrong clauses, and whether one of them is in the claim. */
+function cutWrongStatements(parts: NonFictionSummaryParts, clauses: readonly string[], language: string | null = null) {
+  const units = summaryUnits(parts);
+  const wrong = new Set(clauses.flatMap((clause) => unitsWith(clause, parts, units)));
+  return { parts: summaryOfUnits(parts, units, new Map(), wrong, language), claimWrong: [...wrong].some((index) => units[index].part === 'claim') };
+}
+
+describe('summaryOfUnits', () => {
   const parts = (claim: string, support: string) => ({ claim, support, text: `${claim} ${support}` });
 
   it('leaves the claim alone when the whole support is wrong, and tells a statement that lies in the claim', () => {
@@ -1089,7 +1380,7 @@ describe('cutWrongStatements', () => {
 describe('the clauses of a sentence', () => {
   const claim = 'Salt keeps meat.';
   const cut = (support: string, wrong: string[], language = 'en') =>
-    cutWrongStatements({ claim, support, text: `${claim} ${support}` }, wrong, undefined, language).parts.support;
+    cutWrongStatements({ claim, support, text: `${claim} ${support}` }, wrong, language).parts.support;
 
   it('loses only the wrong clause of a sentence cut at its semicolons, and still reads as a sentence', () => {
     const support = 'Smoke dries it; ice spoils it; vinegar keeps fish. Honey keeps fruit.';
@@ -1155,7 +1446,7 @@ describe('nonFictionSummariesAiStep', () => {
   });
 
   it('is the summaries step of the story pipeline in id, slot, order, flags and what it reads', () => {
-    expect(step).toMatchObject({ id: 'summaries', version: 6, slot: 'fast', dependsOn: ['text', 'merge'], sequential: true, optional: true });
+    expect(step).toMatchObject({ id: 'summaries', version: 7, slot: 'fast', dependsOn: ['text', 'merge'], sequential: true, optional: true });
     expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
   });
 
@@ -1194,13 +1485,19 @@ describe('nonFictionSummariesAiStep', () => {
     expect(print([])).not.toBe(print(['Ann Writer']));
   });
 
-  it('counts the schema of the second look in the fingerprint', () => {
+  it('counts the schemas of the check, the corrections and the looks in the fingerprint', () => {
     const print = () => step.fingerprint(fakeStepContext(results()), { id: 'c1' });
-    const schema = NON_FICTION_SUMMARY_LOOK_SCHEMA as Record<string, unknown>;
     const before = print();
-    schema.title = 'look';
-    const after = print();
-    delete schema.title;
-    expect(after).not.toBe(before);
+    for (const one of [NON_FICTION_SUMMARY_CHECK_SCHEMA, NON_FICTION_SUMMARY_CORRECTION_SCHEMA, NON_FICTION_SUMMARY_LOOK_SCHEMA]) {
+      const schema = one as Record<string, unknown>;
+      schema.title = 'another';
+      const after = print();
+      delete schema.title;
+      expect(after).not.toBe(before);
+    }
+  });
+
+  it('has a pinned fingerprint, in which every prompt counts', () => {
+    expect(step.fingerprint(fakeStepContext(results()), { id: 'c1' }).slice(0, 16)).toBe('2625b563cb0ce870');
   });
 });
