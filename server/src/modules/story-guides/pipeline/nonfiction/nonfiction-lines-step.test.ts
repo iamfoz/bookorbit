@@ -19,6 +19,7 @@ import {
   nonFictionLinesRows,
   salvageNonFictionLine,
   trimNonFictionLine,
+  trimUpdatedNonFictionLine,
   unquotedLine,
   vagueLineWords,
   writeNonFictionLines,
@@ -152,6 +153,109 @@ describe('nonFictionLaterNames and nonFictionLineProblem', () => {
     expect(names.later.map((name) => name.text)).toEqual(['Leeds']);
     expect(nonFictionLineProblem('What the Stoics taught: willpower without effort.', names)).toBeNull();
     expect(nonFictionLineProblem('A town like Leeds.', names)).toMatchObject({ reason: 'names-later-entity' });
+  });
+
+  const met = (read: string, entries: [name: string, subkind: string][], language?: string) => {
+    const { text, merge } = essayCast({ c1p1: [], c2p1: entries.map(([name, subkind]) => ({ name, subkind })) }, undefined, [
+      [read],
+      [`${entries.map(([name]) => `He wrote of ${name} there.`).join(' ')}`],
+    ]);
+    return nonFictionLaterNames(0, text, merge, ENGLISH_STORY_LEXICON, language);
+  };
+  const caught = (names: ReturnType<typeof met>, line: string) => namedLater(line, names);
+
+  it('takes a later term for known when the text read has its regular singular or plural, in English only', () => {
+    const read = 'One loom stood by a dye vat. The boxes, two batches and the spinning factories were his; the oak chest was hers.';
+    const terms: [string, string][] = ['looms', 'dye vats', 'box', 'batch', 'spinning factory', 'oak chests'].map((name) => [name, 'concept']);
+    expect(met(read, terms).later).toEqual([]);
+    expect(met(read, terms, 'de').later.map((name) => name.text)).toEqual(terms.map(([name]) => name));
+    const others: [string, string][] = ['loomers', 'dye', 'glass', 'gloss', 'basis', 'vat dyes'].map((name) => [name, 'concept']);
+    expect(met('One loom, a dyer, a glas and a glos, two bases, a vat.', others).later.map((name) => name.text)).toEqual(
+      others.map(([name]) => name),
+    );
+  });
+
+  it('never takes one person, place or work for known by another number, nor a body by a common word', () => {
+    const names = met('A well by the mill, a sketch of a stoic. Well, he wrote. Mill agreed. Sketch it.', [
+      ['Wells', 'place'],
+      ['Mills', 'person'],
+      ['Sketches', 'work'],
+      ['Stoics', 'school'],
+    ]);
+    expect(names.later.map((name) => name.text)).toEqual(['Wells', 'Mills', 'Sketches', 'Stoics']);
+    expect(met('He was a Stoic.', [['Stoics', 'school']]).later).toEqual([]);
+  });
+
+  it('does not excuse a later name because another name of its entity has been read', () => {
+    const { text, merge } = essayCast(
+      { c1p1: [{ name: 'pastel', subkind: 'substance' }], c2p1: [{ name: 'woad', aliases: ['pastel'], subkind: 'substance' }] },
+      undefined,
+      [['The pastel was sold.'], ['This pastel is woad.']],
+    );
+    const names = nonFictionLaterNames(0, { ...text }, { ...merge, entities: merge.entities.map((entity) => ({ ...entity, first: 'c2p1' })) });
+    expect(caught(names, 'A blue dye, a kind of woad.')).toEqual(['woad']);
+  });
+
+  it('catches a proper name only as it is printed, and a term or a thing in any case', () => {
+    const names = met('Nothing yet.', [
+      ['Convent', 'place'],
+      ['Reeve', 'person'],
+      ['Assembly', 'organisation'],
+      ['Diggers', 'school'],
+      ['Commentaries', 'work'],
+      ['Settlement', 'law'],
+      ['Rising', 'event'],
+      ['Thrift', 'concept'],
+      ['Madder', 'substance'],
+      ['Shuttle', 'apparatus'],
+    ]);
+    const proper = ['Convent', 'Reeve', 'Assembly', 'Diggers', 'Commentaries', 'Settlement', 'Rising'];
+    for (const name of proper) {
+      expect(caught(names, `Known before the ${name} was.`), name).toEqual([name]);
+      expect(caught(names, `Known before the ${name.toLowerCase()} was.`), name).toEqual([]);
+    }
+    for (const name of ['Thrift', 'Madder', 'Shuttle']) expect(caught(names, `Made with ${name.toLowerCase()}.`), name).toEqual([name]);
+  });
+
+  it('catches a proper name with its article in either case, in capitals throughout, and one printed without a capital', () => {
+    const names = met('Nothing yet.', [
+      ['The Long Parley', 'event'],
+      ['HARBOTTLE', 'person'],
+      ['weavers', 'organisation'],
+      ['Common law', 'law'],
+    ]);
+    expect(caught(names, 'What ended with the Long Parley.')).toEqual(['The Long Parley']);
+    expect(caught(names, 'Ended by a long parley, the longest.')).toEqual([]);
+    expect(caught(names, 'A pupil of Harbottle.')).toEqual(['HARBOTTLE']);
+    expect(caught(names, 'Weavers held it.')).toEqual(['weavers']);
+    expect(caught(names, 'A rule of the common law.')).toEqual(['Common law']);
+  });
+
+  it('catches a proper name of several words in lower case, but not one common word after an article', () => {
+    const names = met('Nothing yet.', [
+      ['Great Frost', 'event'],
+      ['Statute of Weights', 'law'],
+      ['The Assembly', 'organisation'],
+    ]);
+    expect(caught(names, 'What the great frost undid.')).toEqual(['Great Frost']);
+    expect(caught(names, 'Bound by the statute of weights.')).toEqual(['Statute of Weights']);
+    expect(caught(names, 'Called before the assembly.')).toEqual([]);
+    expect(caught(names, 'Called before the Assembly.')).toEqual(['The Assembly']);
+  });
+
+  it('compares a name that is a term in one place and a body in another in any case', () => {
+    const names = met('Nothing yet.', [
+      ['Guildhall', 'organisation'],
+      ['Commons', 'organisation'],
+    ]);
+    expect(caught(names, 'Land held as commons.')).toEqual([]);
+    const { text, merge } = essayCast(
+      { c1p1: [], c2p1: [{ name: 'Commons', subkind: 'organisation' }], c3p1: [{ name: 'commons', subkind: 'concept' }] },
+      undefined,
+      [['Nothing yet.'], ['The Commons met.'], ['The commons fed them.']],
+    );
+    const apart = { ...merge, subkinds: Object.fromEntries(merge.entities.map((entity, at) => [entity.id, at === 0 ? 'concept' : 'organisation'])) };
+    expect(caught(nonFictionLaterNames(0, text, apart as typeof merge), 'Land held as commons.')).toEqual(['Commons']);
   });
 
   it('asks for sixteen words and fails only a line over the slack, telling the model its length', () => {
@@ -458,6 +562,63 @@ describe('trimNonFictionLine and salvageNonFictionLine', () => {
     expect(trimNonFictionLine(`A school of ancient thought: ${tail}.`, later)).toBe('A school of ancient thought.');
   });
 
+  describe('of a line that updates another', () => {
+    const update = (line: string, current: string) => trimUpdatedNonFictionLine(line, current, later);
+    const first = 'A red dye drawn from the madder root';
+    const vats = 'steeped for days in the great copper vats of the yard';
+    const price = 'taxed by weight from the time of the second charter';
+
+    it('keeps what the entry is and the newest clause, not the opening ones the entry already had', () => {
+      const line = `${first}; ${vats}; ${price}.`;
+      expect(trimNonFictionLine(line, later)).toBe(`${first}; ${vats}.`);
+      expect(update(line, `${first}; ${vats}.`)).toBe(`${first}; ${price}.`);
+    });
+
+    it('fills the room left with older clauses, in the order of the line', () => {
+      expect(update(`${first}; sold by weight; ${vats}; fixed with alum and tartar.`, `${first}; sold by weight; ${vats}.`)).toBe(
+        `${first}; sold by weight; fixed with alum and tartar.`,
+      );
+    });
+
+    it('takes the clause that is new for the newest, not one that only repeats the current line', () => {
+      expect(update(`${first}; ${price}; steeped in copper vats for many days in the yard.`, `${first}; ${vats}.`)).toBe(`${first}; ${price}.`);
+    });
+
+    it('lets the current line stand when nothing new fits', () => {
+      const long = 'bought by the drapers of the northern towns in such amounts that the growers left off sowing any other crop';
+      expect(update(`${first}; ${vats}; ${long}.`, `${first}; ${vats}.`)).toBeNull();
+      expect(update(`A dye of red; ${long}.`, `${first}; ${vats}.`)).toBeNull();
+      expect(update(`${first}, mordanted; ${long}.`, `${first}.`)).toBe(`${first}, mordanted.`);
+      const row = { entity: 1, name: 'madder', current: `${first}; ${vats}.`, notes: [], definitions: [] };
+      expect(salvageNonFictionLine(`${first}; ${vats}; ${long}.`, 'too-long', row, later)).toBeNull();
+    });
+
+    it('never cuts at a comma, nor keeps a lead-in, or what follows a colon, without the other', () => {
+      const long = 'bought by the drapers of the northern towns in such amounts that the growers left off sowing any other crop';
+      expect(update(`${first}, ${long}.`, 'A dye.')).toBeNull();
+      expect(update(`${first}; the trade did two things: ${long}.`, `${first}.`)).toBeNull();
+      expect(update(`Used thus: every year ${long}; ${price}.`, 'A dye.')).toBeNull();
+      expect(update(`${first}: ${long}; fixed with alum.`, `${first}.`)).toBe(`${first}; fixed with alum.`);
+      expect(update(`${first}; ${vats}; its rule: taxed by weight.`, `${first}; ${vats}.`)).toBe(`${first}; its rule: taxed by weight.`);
+    });
+
+    it('leaves out a clause that names something met later, and gives up a line whose first clause does', () => {
+      const line = `${first}; ${vats}; fixed with alum and tartar; dear to a keystone habit.`;
+      expect(update(line, `${first}; ${vats}.`)).toBe(`${first}; fixed with alum and tartar.`);
+      expect(update(`A keystone habit; ${vats}; fixed with alum.`, `${first}.`)).toBeNull();
+    });
+
+    it('is checked again like any line, the definition included', () => {
+      const definitions = ['colour that will not leave the cloth in washing'];
+      const row = { entity: 1, name: 'madder', current: `${first}; ${vats}.`, notes: [], definitions };
+      const line = `${first}; ${vats}; ${price}.`;
+      expect(salvageNonFictionLine(line, 'too-long', row, later)).toBeNull();
+      expect(salvageNonFictionLine(line, 'too-long', { ...row, definitions: [] }, later)).toBe(`${first}; ${price}.`);
+      const vague = `${first}; ${vats}; taxed already by weight.`;
+      expect(salvageNonFictionLine(vague, 'too-long', { ...row, definitions: [] }, later, { vague: vagueLineWords('en') })).toBeNull();
+    });
+  });
+
   it('shows nothing of a line that only repeats the name or breaks off, unless the book defines the entry', () => {
     expect(salvageNonFictionLine('Stoics.', 'malformed', row, later)).toBeNull();
     expect(salvageNonFictionLine('Stoics.', 'malformed', { ...row, definitions: ['a school of ancient thought'] }, later)).toBe(
@@ -481,7 +642,7 @@ describe('nonFictionLinesAiStep', () => {
   });
 
   it('is the lines step of the story pipeline in id, slot, order and what it reads', () => {
-    expect(step).toMatchObject({ id: 'lines', version: 3, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
+    expect(step).toMatchObject({ id: 'lines', version: 4, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
     expect(step.optional).toBeUndefined();
     expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
   });

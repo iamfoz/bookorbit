@@ -823,6 +823,17 @@ describe('On Liberty, the first three sections, with hand-written answers', () =
       c2p2: [
         { claim: 'Truth does not always survive persecution, as Rousseau would later show.', support: '', link: '' },
         { claim: 'Truth does not always survive persecution.', support: 'The Reformation broke out many times before Luther.', link: '' },
+        {
+          statements: [
+            {
+              clause: 'The Reformation broke out many times before Luther',
+              statement: 'The Reformation broke out many times before Luther.',
+              quote: 'The Reformation broke out at least twenty times before Luther',
+              verdict: 'supported',
+              correction: '',
+            },
+          ],
+        },
       ],
       c3p1: { claim: '', support: 'Opposing parties each hold part of the truth.', link: '' },
       c3p2: [

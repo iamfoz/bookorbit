@@ -51,6 +51,7 @@ export type NonFictionLinkRule =
   | 'written by someone else'
   | 'a fight and no argument'
   | 'a contrast of two others'
+  | 'a kind of a and not of b'
   | 'put together with the other, no part of it'
   | 'no part stated of the two'
   | 'already kept from the same words';
@@ -497,6 +498,10 @@ function misread(
     if ([said, marked].some((text) => words.warfare.test(text)) && ![said, marked].some((text) => words.argument.test(text)))
       return 'a fight and no argument';
   }
+  if (type === 'example_of') {
+    const text = marked || said;
+    if (words.kindOf.a.test(text) && !words.kindOf.b.test(text)) return 'a kind of a and not of b';
+  }
   if (type === 'contrasts_with') {
     const match = words.contrastOf.exec(said);
     const pair = match?.groups?.pair ?? '';
@@ -534,7 +539,8 @@ function overlapsAny(start: number, end: number, ranges: readonly { start: numbe
  * notes, inside one paragraph and no longer than `LINK_QUOTE_MAX_WORDS`, both ends named in the
  * quote's sentence, ends of the subkinds the type allows, the type shown by its words, and ends
  * that count in the book. A link, which no client shows as a fact, may have its ends in the quote's
- * block instead, and one given the wrong way round is turned when its type reads only one way.
+ * block instead, unless it sets a substance or an apparatus against something, and one given the
+ * wrong way round is turned when its type reads only one way.
  *
  * An end suits a type when what the passage calls it and what the whole book calls it both do.
  * The type is shown by a cue word in the quote, names left out; for a link also by one in its
@@ -617,8 +623,10 @@ export function checkNonFictionLinks(
       const block = text.slice(blockStart, blockEnd);
       const family = FAMILY.has(type);
       const cue = tie ? lexicon.tieCues[type as StoryGuideNonFictionTieType] : lexicon.linkCues[type as StoryGuideLinkType];
+      const is = (name: string, subkind: StoryGuideSubkind) => cast.subkindOf.get(name) === subkind || cast.bookSubkindOf.get(name) === subkind;
+      const material = [a, b].some((name) => [...MATERIAL].some((subkind) => is(name, subkind)));
       if (inA(sentence) && inB(sentence)) evidence = 'quote';
-      else if (!tie && inA(block) && inB(block)) evidence = 'paragraph';
+      else if (!tie && !(type === 'contrasts_with' && material) && inA(block) && inB(block)) evidence = 'paragraph';
       else reason = 'a side is not named near the quote';
       let stated = false;
       if (family && fits(a, b)) {
@@ -659,7 +667,6 @@ export function checkNonFictionLinks(
       } else if (!reason) {
         const marked = evidence === 'quote' ? markEnds(sentence, endA, endB, lexicon) : '';
         const said = text.slice(span[0], span[1]);
-        const is = (name: string, subkind: StoryGuideSubkind) => cast.subkindOf.get(name) === subkind || cast.bookSubkindOf.get(name) === subkind;
         /** A vessel contains what is no part of it. */
         const holds = (part: string, whole: string) => is(whole, 'apparatus') && !is(part, 'apparatus');
         /** The sentence with longer names of other entries left whole: "oil of cloves" is no oil, and no cloves. */
@@ -697,7 +704,9 @@ export function checkNonFictionLinks(
         } else if (!tie) {
           const target = cast.bookSubkindOf.get(b) ?? cast.subkindOf.get(b)!;
           rule =
-            structure && type === 'contrasts_with' ? undefined : misread(type, markEnds(said, endA, endB, lexicon), marked, target, cue!, lexicon);
+            structure && (type === 'contrasts_with' || type === 'example_of')
+              ? undefined
+              : misread(type, markEnds(said, endA, endB, lexicon), marked, target, cue!, lexicon);
           if (rule) reason = 'type not shown by the quote';
         }
         if (!reason && !structure) {
@@ -705,7 +714,6 @@ export function checkNonFictionLinks(
             withoutNames(part, [...endA.names, ...endB.names], lexicon),
           );
           const quoted = { text: head + words + tail, start: head.length, end: head.length + words.length };
-          const material = [a, b].some((name) => [...MATERIAL].some((subkind) => is(name, subkind)));
           const sure = (type === 'contrasts_with' && material && lexicon.linkMisread?.contrastSure) || cue!;
           const stretches = [quoted, betweenEnds(marked)];
           const [inQuote, beside] = stretches.map((stretch) => readCue(stretch, sure, lexicon.cueDenied));
@@ -831,7 +839,7 @@ export function nonFictionLinksAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'ties',
-    version: 5,
+    version: 6,
     slot: 'fast',
     dependsOn: ['text', 'names', 'merge', 'review'],
     units: (ctx) => passagesWithCast(textResult(ctx), namesResults(ctx)).map((passage) => ({ id: passage.id })),

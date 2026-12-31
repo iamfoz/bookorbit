@@ -18,7 +18,7 @@ import {
   type LinesUnit,
 } from '../lines-step';
 import { entityKind } from '../merge-step';
-import { nameKey, splitWords } from '../name-text';
+import { nameKey, namePattern, splitWords } from '../name-text';
 import { mergeResult, reviewResult, textResult } from '../step-context';
 import { ENGLISH_STORY_LEXICON, storyLexicon, writingIn, type StoryLexicon } from '../story-lexicon';
 import type { StoryGuideSubject } from '../story-guide-subject';
@@ -31,6 +31,7 @@ import type {
   StoryReviewResult,
 } from '../story-guide.types';
 import type { TextStepResult } from '../text-step';
+import { nonFictionCastLexicon } from './nonfiction-cast-lexicon';
 import { nonFictionLexicon } from './nonfiction-lexicon';
 import type { NonFictionTextResult } from './nonfiction-text-step';
 import type { NonFictionMergeResult } from './nonfiction.types';
@@ -169,21 +170,90 @@ export function nonFictionLinesRewriteRequest(
   return { system: system(lexicon), user, schema: LINES_SCHEMA, maxOutputTokens: LINES_MAX_OUTPUT_TOKENS, effort: 'medium' };
 }
 
+/** What is known by a name of its own, printed with a capital, and not by a common word. */
+const PROPER_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['person', 'place', 'organisation', 'school', 'work', 'law', 'event']);
+/** One person, place or work has no plural: "Wells" is no more than one "well". */
+const SINGLE_SUBKINDS: ReadonlySet<StoryGuideSubkind> = new Set(['person', 'place', 'work']);
+
+/** An English name in the other number, by the regular endings of its last word: every form it may have, right or not. */
+function otherNumber(name: string): string[] {
+  const [, before, word] = /^(.*?)(\p{L}{3,})$/u.exec(name) ?? [];
+  if (!word) return [];
+  const forms = /(?:s|x|z|ch|sh)$/iu.test(word) ? [`${word}es`] : /[^aeiou]y$/iu.test(word) ? [`${word.slice(0, -1)}ies`] : [`${word}s`];
+  if (/o$/iu.test(word)) forms.push(`${word}es`);
+  if (/[^aeiou]ies$/iu.test(word)) forms.push(`${word.slice(0, -3)}y`);
+  if (/(?:s|x|z|ch|sh|o)es$/iu.test(word)) forms.push(word.slice(0, -2));
+  if (/[^sui]s$/iu.test(word)) forms.push(word.slice(0, -1));
+  return forms.filter((form) => form.length > 2).map((form) => before + form);
+}
+
+function anyCase(name: LineName): LineName {
+  return { text: name.text, pattern: new RegExp(name.pattern.source, 'giu') };
+}
+
+/**
+ * A proper name as it is printed, so that "the continent" is not "the Continent". The first word of
+ * a longer name may stand in either case ("The Hague Peace"), and a name in capitals throughout may
+ * be a heading's. Where the print shows no capital that tells the name from common words, any case counts.
+ */
+function asPrinted(name: LineName, lexicon: StoryLexicon): LineName {
+  const { text } = name;
+  const [first = '', ...rest] = splitWords(text);
+  const lowerCase = /\p{Ll}/u.test(text);
+  if (!/\p{Lu}/u.test(rest.length > 0 ? rest.join(' ') : first) || (!lowerCase && rest.length > 0)) return anyCase(name);
+  const forms = new Set([text, capitalised(text)]);
+  if (rest.length > 0) forms.add(first.toLowerCase() + text.trimStart().slice(first.length));
+  else if (!lowerCase) forms.add(capitalised(text.toLowerCase()));
+  const sources = [...forms].map((form) => namePattern(form, lexicon.nameInflection, 'gu', lexicon.canonicalNameMatches).source);
+  return { text, pattern: new RegExp(sources.join('|'), 'gu') };
+}
+
+/** Whether a name has two words or more after an article: no common word is mistaken for it, in whatever case. */
+function ofSeveralWords(name: string, language: string | null | undefined): boolean {
+  const words = splitWords(name);
+  const article = words.length > 1 && nonFictionCastLexicon(language).functionWords.has(words[0].toLowerCase());
+  return words.length - (article ? 1 : 0) > 1;
+}
+
 /**
  * What a line, profile or summary written at the end of unit `index` must not name, as the story
- * steps work it out, but compared in any case: a term is written with and without a capital, so a
- * later name the text read so far holds in either case is no secret.
+ * steps work it out, with two differences. A term is written with and without a capital, so names
+ * are compared in any case, but for a proper name of one word, which is caught only as it is printed. And a
+ * later name the text read so far holds in either case, or in English in its regular singular or
+ * plural, is no secret. That another name of its entity has been read does not excuse it.
  */
 export function nonFictionLaterNames(
   index: number,
   text: Pick<TextStepResult, 'chapters' | 'passages'>,
   merge: StoryMergeResult,
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
+  language: string | null | undefined = lexicon.language,
 ): LineNames {
   const names = laterNames(index, text, merge, lexicon, false);
   const read = names.read ?? '';
-  const anyCase = (name: LineName): LineName => ({ text: name.text, pattern: new RegExp(name.pattern.source, 'giu') });
-  const later = names.later.map(anyCase).filter((name) => !new RegExp(name.pattern.source, 'iu').test(read));
+  const numbers = nonFictionLexicon(language).supported;
+  const subkinds = new Map<string, StoryGuideSubkind[]>();
+  for (const entity of merge.entities) {
+    const subkind = promptSubkind(merge, entity.id, entityKind(entity));
+    for (const name of entity.names) {
+      const key = lineKey(name.text, lexicon);
+      subkinds.set(key, [...(subkinds.get(key) ?? []), subkind]);
+    }
+  }
+  const later = names.later.flatMap((name) => {
+    if (new RegExp(name.pattern.source, 'iu').test(read)) return [];
+    const owners = subkinds.get(lineKey(name.text, lexicon)) ?? [];
+    const proper = owners.length > 0 && owners.every((subkind) => PROPER_SUBKINDS.has(subkind));
+    const matching = (item: LineName) => (proper ? asPrinted(item, lexicon) : anyCase(item));
+    const known =
+      numbers &&
+      !owners.some((subkind) => SINGLE_SUBKINDS.has(subkind)) &&
+      otherNumber(name.text).some((form) => {
+        const { pattern } = matching({ text: form, pattern: namePattern(form, lexicon.nameInflection, 'gu', lexicon.canonicalNameMatches) });
+        return read.search(pattern) >= 0;
+      });
+    return known ? [] : [ofSeveralWords(name.text, language) ? anyCase(name) : matching(name)];
+  });
   return { ...names, later, visible: names.visible.map(anyCase) };
 }
 
@@ -320,23 +390,38 @@ export function nonFictionLineProblem(
   return null;
 }
 
-/**
- * The clauses of a line that name nothing met later, from the first, as many as fit the length, or
- * null when not even one does. A clause ends at a semicolon, a colon or a dash, never at a comma. A
- * few words before a colon only lead into the next clause, and are not kept without it.
- */
-export function trimNonFictionLine(line: string, names: LineNames): string | null {
+interface LineClause {
+  text: string;
+  /** The mark that parts it from the next clause, with its spaces; empty for the last. */
+  join: string;
+}
+
+/** A line's clauses and its closing stop. A clause ends at a semicolon, a colon or a dash, never at a comma. */
+function lineClauses(line: string): { clauses: LineClause[]; stop: string } {
   const whole = line.trim();
   const stop = /[.\u3002]$/u.exec(whole)?.[0] ?? '';
   const body = stop ? whole.slice(0, -stop.length) : whole;
-  const clauses: { text: string; join: string }[] = [];
+  const clauses: LineClause[] = [];
   let from = 0;
   for (const match of body.matchAll(CLAUSE_END)) {
     clauses.push({ text: body.slice(from, match.index).trim(), join: `${match[0].trimEnd()} `.replace(/^\s+/u, ' ') });
     from = match.index + match[0].length;
   }
   clauses.push({ text: body.slice(from).trim(), join: '' });
-  const leadsIn = (clause: (typeof clauses)[number]) => clause.join.trim() === ':' && splitWords(clause.text).length < LEAD_IN_WORDS;
+  return { clauses, stop };
+}
+
+/** A few words before a colon only lead into the next clause, and are not kept without it. */
+function leadsIn(clause: LineClause): boolean {
+  return clause.join.trim() === ':' && splitWords(clause.text).length < LEAD_IN_WORDS;
+}
+
+/**
+ * The clauses of a line that name nothing met later, from the first, as many as fit the length, or
+ * null when not even one does.
+ */
+export function trimNonFictionLine(line: string, names: LineNames): string | null {
+  const { clauses, stop } = lineClauses(line);
   let kept: number[] = [];
   for (const [at, clause] of clauses.entries()) {
     if (!clause.text || namedLater(clause.text, names).length > 0) continue;
@@ -349,6 +434,56 @@ export function trimNonFictionLine(line: string, names: LineNames): string | nul
   }
   if (kept.length === 0) return null;
   return capitalised(kept.map((at, index) => clauses[at].text + (index < kept.length - 1 ? clauses[at].join || '; ' : '')).join('')) + stop;
+}
+
+/** A clause of an updated line is new when at least this share of its longer words are not in the current line; less is a rewording. */
+const NEW_CLAUSE_SHARE = 0.5;
+
+/**
+ * An updated line cut to length: its first clause, which says what the entry is, and the newest
+ * clause that tells something the current line does not, then whatever else still fits, the newest
+ * first. Clauses that name something met later are left out, and a clause and what follows its colon
+ * stay together, except that a first clause that is no mere lead-in may stand without. The first
+ * clause alone will do only when it is what is new and the current line holds nothing beyond it.
+ * Null when nothing new fits, so that the current line stands.
+ */
+export function trimUpdatedNonFictionLine(line: string, current: string, names: LineNames): string | null {
+  const { clauses, stop } = lineClauses(line);
+  const known = stems(current);
+  const text = (group: readonly number[]) => group.map((at, index) => clauses[at].text + (index < group.length - 1 ? clauses[at].join : '')).join('');
+  const unknown = (group: readonly number[]) => [...stems(text(group))].filter((stem) => !known.has(stem)).length;
+  const isNew = (group: readonly number[]) => unknown(group) > 0 && unknown(group) >= stems(text(group)).size * NEW_CLAUSE_SHARE;
+  const groups: number[][] = [];
+  for (const at of clauses.keys()) {
+    if (at > 0 && clauses[at - 1].join.trim() === ':') groups.at(-1)!.push(at);
+    else groups.push([at]);
+  }
+  const [first, ...others] = groups;
+  const rest = others.filter((group) => group.every((at) => clauses[at].text) && namedLater(text(group), names).length === 0).reverse();
+  const candidates = [...rest.filter(isNew), ...rest.filter((group) => !isNew(group))];
+  const openings = first.length > 1 && !leadsIn(clauses[first[0]]) ? [first, first.slice(0, 1)] : [first];
+  for (const opening of openings) {
+    if (!clauses[opening[0]].text || namedLater(text(opening), names).length > 0) continue;
+    let words = splitWords(text(opening)).length;
+    if (words > NON_FICTION_LINE_MAX_WORDS) continue;
+    const kept = [opening];
+    for (const group of candidates) {
+      if (kept.length === 1 && !isNew(group)) break;
+      const more = splitWords(text(group)).length;
+      if (words + more > NON_FICTION_LINE_MAX_WORDS) continue;
+      kept.push(group);
+      words += more;
+    }
+    if (kept.length === 1 && !(unknown(opening) > 0 && [...known].every((stem) => stems(text(opening)).has(stem)))) continue;
+    kept.sort((a, b) => a[0] - b[0]);
+    const parts = kept.map((group, index) => {
+      const next = kept[index + 1];
+      const last = group.at(-1)!;
+      return text(group) + (next ? (next[0] === last + 1 ? clauses[last].join : '; ') : '');
+    });
+    return capitalised(parts.join('')) + stop;
+  }
+  return null;
 }
 
 /** The book's newest definition of an entry as a line of its own, or null when it has none that passes the checks. */
@@ -386,10 +521,11 @@ export function fallbackNonFictionLine(
 
 /**
  * What is shown for a line that still fails a check after its rewrite. One too long or naming
- * something met later keeps its clauses that pass. A quotation alone is kept without its marks. One
- * that holds no word of the entry's definition gives way to the definition itself; one that holds
- * some stands. A vague one stands only where the entry has no line yet. An entry left with no line
- * at all takes its definition or a note. Null when nothing can be shown.
+ * something met later keeps its clauses that pass; where it updates a line, its first clause and the
+ * newest one that fits, and only when the result passes every check. A quotation alone is kept
+ * without its marks. One that holds no word of the entry's definition gives way to the definition
+ * itself; one that holds some stands. A vague one stands only where the entry has no line yet. An
+ * entry left with no line at all takes its definition or a note. Null when nothing can be shown.
  */
 export function salvageNonFictionLine(
   line: string,
@@ -402,11 +538,15 @@ export function salvageNonFictionLine(
     text && !nonFictionLineProblem(text, names, { vague: check.vague, row: { name: row.name } }) ? text : null;
   if (reason === 'not-the-definition') return (definitionWordsHeld(line, row.definitions ?? []) === 0 && definitionLine(row, names)) || line;
   if (reason === 'vague') return row.current === null ? line : null;
+  if (row.current !== null && reason !== 'malformed') {
+    const updated = trimUpdatedNonFictionLine(line, row.current, names);
+    return updated && !nonFictionLineProblem(updated, names, { row, vague: check.vague }) ? updated : null;
+  }
   const kept = reason === 'malformed' ? passes(unquotedLine(line)) : passes(trimNonFictionLine(line, names));
   return kept ?? (row.current === null ? fallbackNonFictionLine(row, names, check) : null);
 }
 
-function lineKey(name: string, lexicon: StoryLexicon): string {
+export function lineKey(name: string, lexicon: StoryLexicon): string {
   const key = nameKey(name);
   return lexicon.canonicalNameMatches ? lexicon.nameFold(key) : key;
 }
@@ -512,7 +652,7 @@ export function nonFictionLinesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'lines',
-    version: 3,
+    version: 4,
     slot: 'fast',
     dependsOn: ['text', 'merge', 'review'],
     sequential: true,
@@ -525,7 +665,13 @@ export function nonFictionLinesAiStep(): AiStep<StoryGuideSubject> {
     async run(ctx, unit) {
       const { unit: linesUnit, text, merge, rows } = prepare(ctx, unit.id);
       const language = ctx.subject.text.language;
-      return writeNonFictionLines(ctx, linesUnit.through, rows, nonFictionLaterNames(linesUnit.index, text, merge, storyLexicon(language)), language);
+      return writeNonFictionLines(
+        ctx,
+        linesUnit.through,
+        rows,
+        nonFictionLaterNames(linesUnit.index, text, merge, storyLexicon(language), language),
+        language,
+      );
     },
   };
 }

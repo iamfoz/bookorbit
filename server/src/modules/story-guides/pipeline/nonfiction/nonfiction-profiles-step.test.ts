@@ -10,11 +10,13 @@ import { essayCast } from './nonfiction-book.testing';
 import { nonFictionLaterNames } from './nonfiction-lines-step';
 import type { NonFictionLink } from './nonfiction.types';
 import {
+  NON_FICTION_PROFILES_AGAIN,
   NON_FICTION_PROFILES_BATCH,
   NON_FICTION_PROFILES_REWRITE_SYSTEM,
   NON_FICTION_PROFILES_SYSTEM,
   PROFILE_LIST_ENTRIES,
   PROFILE_LIST_GAP,
+  PROFILE_MUCH_MENTIONS,
   listedOnly,
   nonFictionProfileProblem,
   nonFictionProfilesAiStep,
@@ -34,10 +36,10 @@ describe('non-fiction profiles prompt', () => {
   it('is the pinned prompt: a change to it bumps the step version', () => {
     expect(
       createHash('sha256')
-        .update(NON_FICTION_PROFILES_SYSTEM + NON_FICTION_PROFILES_REWRITE_SYSTEM)
+        .update(NON_FICTION_PROFILES_SYSTEM + NON_FICTION_PROFILES_REWRITE_SYSTEM + NON_FICTION_PROFILES_AGAIN)
         .digest('hex')
         .slice(0, 16),
-    ).toBe('e10de395bea99755');
+    ).toBe('cd74b9eb36bc365e');
   });
 
   it('is not the story prompt, and asks for the definition as refined and its part in the argument', () => {
@@ -46,6 +48,12 @@ describe('non-fiction profiles prompt', () => {
     expect(NON_FICTION_PROFILES_SYSTEM).toContain('at most 80 words');
     expect(NON_FICTION_PROFILES_SYSTEM).toContain('never as what "the chapter" says or adds');
     expect(NON_FICTION_PROFILES_SYSTEM).not.toContain('novel');
+  });
+
+  it('asks for a profile again when the chapter only adds to it, and never says that most entries need none', () => {
+    expect(NON_FICTION_PROFILES_SYSTEM).toContain('a profile that is still true may well need writing again');
+    expect(NON_FICTION_PROFILES_SYSTEM).toContain('never answer with a current profile unchanged');
+    expect(NON_FICTION_PROFILES_SYSTEM).not.toContain('most entries in most chapters');
   });
 
   it('sends the chapter and each entry with its subkind, other names and current profile, under the story schema', () => {
@@ -267,6 +275,90 @@ describe('writeNonFictionProfiles', () => {
     expect(result).toMatchObject({ through, dropped: [], rewritten: 0 });
   });
 
+  describe('for entries the unit is much about', () => {
+    const row = (entity: number, name: string, mentions: number | undefined, current: string | null = `Old ${name}.`) => ({
+      entity,
+      name,
+      aliases: [],
+      current,
+      joined: [] as { name: string; profile: string }[],
+      mentions,
+    });
+    const texts = (result: StoryProfilesResult) => result.profiles.map((item) => [item.name, item.text]);
+    const much = PROFILE_MUCH_MENTIONS;
+
+    it('asks once more for those left out or repeated, the most named first, and for no others', async () => {
+      const asked = [
+        row(1, 'alum', much),
+        row(2, 'madder', much + 5),
+        row(3, 'weld', much - 1),
+        row(4, 'woad', much + 9),
+        row(5, 'teasel', undefined),
+      ];
+      const answers = [reply({ madder: 'Old madder.', woad: 'New woad.' }), reply({ alum: 'New alum.', madder: 'New madder.', weld: 'New weld.' })];
+      const ctx = fakeStepContext({}, (_request, index) => answers[index]);
+      const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', asked, later);
+      expect(ctx.requests).toHaveLength(2);
+      expect(ctx.requests[1].system).toBe(NON_FICTION_PROFILES_SYSTEM);
+      expect(ctx.requests[1].user).toBe(
+        '<chapter>\nThe chapter.\n</chapter>\n\nEntries:\n' +
+          `- madder | term | current: Old madder.\n- alum | term | current: Old alum.\n\n${NON_FICTION_PROFILES_AGAIN}`,
+      );
+      expect(texts(result)).toEqual([
+        ['woad', 'New woad.'],
+        ['madder', 'New madder.'],
+        ['alum', 'New alum.'],
+      ]);
+    });
+
+    it('leaves a profile that comes back unchanged again, and asks no third time', async () => {
+      const ctx = fakeStepContext({}, () => reply({ madder: 'Old madder.' }));
+      const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', [row(1, 'madder', much), row(2, 'alum', much)], later);
+      expect(ctx.requests).toHaveLength(2);
+      expect(result).toEqual({ through, profiles: [], dropped: [], rewritten: 0 });
+    });
+
+    it('sends one such request for a unit of several batches, after them all', async () => {
+      const many = Array.from({ length: NON_FICTION_PROFILES_BATCH * 2 + 1 }, (_, at) => row(at, `Entry ${at}`, much + at));
+      const ctx = fakeStepContext({}, () => reply({}));
+      await writeNonFictionProfiles(ctx, through, 'The chapter.', many, later);
+      expect(ctx.requests).toHaveLength(4);
+      expect(ctx.requests[3].user.match(/^- Entry/gmu)).toHaveLength(NON_FICTION_PROFILES_BATCH);
+      expect(ctx.requests[3].user).toContain(`Entries:\n- Entry ${NON_FICTION_PROFILES_BATCH * 2} |`);
+    });
+
+    it('keeps the profiles it has when the further reply cannot be read, and takes none that fails a check', async () => {
+      const asked = [row(1, 'madder', much), row(2, 'woad', much), row(3, 'alum', much)];
+      const first = reply({ woad: 'New woad.' });
+      const unread = fakeStepContext({}, (_request, index) => (index === 0 ? first : 'no json'));
+      expect(texts(await writeNonFictionProfiles(unread, through, 'The chapter.', asked, later))).toEqual([['woad', 'New woad.']]);
+      expect(unread.requests).toHaveLength(2);
+      const second = reply({ madder: 'What a keystone habit needs.', alum: 'None given.' });
+      const failing = fakeStepContext({}, (_request, index) => (index === 0 ? first : second));
+      const result = await writeNonFictionProfiles(failing, through, 'The chapter.', asked, later, 'en');
+      expect(texts(result)).toEqual([['woad', 'New woad.']]);
+      expect(result.dropped.map((item) => [item.name, item.reason])).toEqual([['madder', 'names-later-entity']]);
+      expect(failing.requests).toHaveLength(2);
+    });
+
+    it('does not ask again for a profile a check dropped, but does for one only carried over from a joined entry', async () => {
+      const long = words(PROFILE_MAX_WORDS + 1);
+      const joined = { ...row(2, 'woad', much, null), joined: [{ name: 'pastel', profile: 'A blue dye.' }] };
+      const answers = [reply({ madder: long }), reply({ madder: long }), reply({ woad: 'A blue dye, fermented in vats.' })];
+      const ctx = fakeStepContext({}, (_request, index) => answers[index]);
+      const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', [row(1, 'madder', much), joined], later);
+      expect(ctx.requests).toHaveLength(3);
+      expect(ctx.requests[2].user).not.toContain('- madder');
+      expect(texts(result)).toEqual([['woad', 'A blue dye, fermented in vats.']]);
+    });
+
+    it('counts every mention of the unit for a row', () => {
+      const text = Array.from({ length: much + 2 }, () => 'The madder was sold.').join(' ');
+      const dyed = essayCast({ c1p1: [{ name: 'madder', subkind: 'substance' }] }, undefined, [[text]]);
+      expect(nonFictionProfilesRows(0, dyed.text, dyed.merge, dyed.review, new Map(), 'en')[0].mentions).toBe(much + 2);
+    });
+  });
+
   it('asks nothing when no entry gets a profile', async () => {
     const ctx = fakeStepContext({});
     expect(await writeNonFictionProfiles(ctx, through, '', [], later)).toEqual({ through, profiles: [], dropped: [], rewritten: 0 });
@@ -415,7 +507,7 @@ describe('nonFictionProfilesAiStep', () => {
   });
 
   it('is the profiles step of the story pipeline in id, slot, order and what it reads', () => {
-    expect(step).toMatchObject({ id: 'profiles', version: 3, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
+    expect(step).toMatchObject({ id: 'profiles', version: 4, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
     expect(step.optional).toBeUndefined();
     expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
   });

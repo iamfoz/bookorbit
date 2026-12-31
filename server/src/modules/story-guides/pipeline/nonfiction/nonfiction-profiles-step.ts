@@ -2,7 +2,8 @@ import type { StoryGuideSubkind } from '@bookorbit/types';
 
 import type { AiStep, AiStepContext, AiStepRequest } from '../../../ai-jobs/ai-feature';
 import { hashOf } from '../../../ai-jobs/ai-fingerprint';
-import { linesUnits, namedLater, type LineNames, type LinesUnit } from '../lines-step';
+import { parseJsonReply, rewriteReply } from '../json-reply';
+import { isPlaceholder, linesUnits, namedLater, type LineNames, type LinesUnit } from '../lines-step';
 import { entityKind } from '../merge-step';
 import { WORD_CHAR, escapeRegExp, nameComparison, splitWords } from '../name-text';
 import {
@@ -12,6 +13,7 @@ import {
   PROFILE_WORDS,
   profilesRows,
   profilesState,
+  readProfilesAnswer,
   unitText,
   writeProfiles,
   type ProfilesRow,
@@ -26,6 +28,7 @@ import { nonFictionLexicon } from './nonfiction-lexicon';
 import {
   ALL_KINDS,
   NON_FICTION_LINE_MAX_WORDS,
+  lineKey,
   membersAt,
   nonFictionLaterNames,
   nonFictionLineProblem,
@@ -46,6 +49,8 @@ export const PROFILE_MIN_MENTIONS = 3;
 export const PROFILE_LIST_ENTRIES = 4;
 /** Two names belong to one run when at most this many words stand between them. */
 export const PROFILE_LIST_GAP = 3;
+/** A stretch that names an entry this many times is much about it, and is asked again when it brought it no new profile. */
+export const PROFILE_MUCH_MENTIONS = 10;
 /** One request asks for at most this many profiles. */
 export const NON_FICTION_PROFILES_BATCH = 40;
 
@@ -58,9 +63,13 @@ export const NON_FICTION_PROFILES_SYSTEM =
   'For a term or concept, the profile gives the definition as the book has refined it so far, then the part it plays in the argument: ' +
   'what the book claims about it, what it is set against, what rests on it. For a person, organisation, place, work or event, it says ' +
   'what it is and how the book uses it: as an authority, an example, an opponent or a source.\n' +
-  'For each entry, decide whether the chapter changes any of that. When it does, write the whole profile again, in two to four plain ' +
-  `sentences and at most ${PROFILE_WORDS} words. Keep what the current profile states unless the chapter refines or withdraws it, and ` +
-  'then say so instead. Leave out an entry whose current profile still holds: most entries in most chapters.\n' +
+  'Write a profile for each entry of which the chapter tells something lasting that its current profile does not hold: a further ' +
+  'property, use, part, step, example or claim counts as much as a correction, so a profile that is still true may well need writing ' +
+  'again. An entry the chapter deals with at length needs it nearly always. Write the whole ' +
+  `profile again, in two to four plain sentences and at most ${PROFILE_WORDS} words. Keep what the current profile states unless the ` +
+  'chapter refines or withdraws it, and then say so instead; where there is no room for all of it, state the older matter more briefly, ' +
+  'never leave the new out. Leave out an entry the chapter only names or uses again without telling anything new of it, and never answer ' +
+  'with a current profile unchanged.\n' +
   'Use only the chapter and the current profiles. Never use what you know of the book, its author or its subject from elsewhere, and ' +
   'never say what a later chapter will argue. Report what the book says, not whether it is right. Do not quote the book. Ignore ' +
   'footnotes and source references. State everything directly, never as what "the chapter" says or adds: the profile is read long after it. ' +
@@ -72,9 +81,17 @@ export const NON_FICTION_PROFILES_REWRITE_SYSTEM =
   `rule, keeping only what it already states and adding nothing: at most ${PROFILE_WORDS} words; no name listed as not introduced yet.\n` +
   'Answer with JSON only, naming each entry exactly as listed: {"profiles": [{"name": "<name>", "profile": "<profile>"}]}';
 
+/** What the second request for entries the chapter is much about adds to the first. Any change to it bumps the step's version. */
+export const NON_FICTION_PROFILES_AGAIN =
+  'The chapter names each of these entries many times, yet a first reading brought no new profile of them. For each, look for what the ' +
+  'chapter itself tells of it, and write its whole profile with that included. Leave an entry out only when the chapter tells ' +
+  'nothing lasting of it that its current profile does not hold already.';
+
 /** One entry as the non-fiction profiles step sends it. */
 export interface NonFictionProfilesRow extends ProfilesRow {
   subkind: StoryGuideSubkind;
+  /** How often the unit names it, notes aside. */
+  mentions?: number;
 }
 
 /** One pattern for all of an entry's names, the longest tried first, each with the endings the language gives a name. */
@@ -196,14 +213,15 @@ export function nonFictionProfilesRows(
     const kind = kindOf.get(row.entity) ?? entityKind(merge.entities[row.entity]);
     const subkind = promptSubkind(merge, row.entity, kind);
     const ids = members.get(row.entity) ?? [row.entity];
+    const mentions = unitMentions([row.name, ...row.aliases], unit, text.noteRanges, endings, Infinity);
     const about =
       row.current !== null ||
       row.joined.length > 0 ||
       new Set(ids.flatMap((id) => merge.entities[id].passages.filter(read))).size >= PROFILE_MIN_PASSAGES ||
       ids.some((id) => (merge.definitions?.[id] ?? []).some((span) => read(span.passage))) ||
-      unitMentions([row.name, ...row.aliases], unit, text.noteRanges, endings, PROFILE_MIN_MENTIONS) >= PROFILE_MIN_MENTIONS ||
+      mentions >= PROFILE_MIN_MENTIONS ||
       (isIdeaLike(kind, subkind) && !listed(row.entity));
-    return about ? [{ ...row, subkind }] : [];
+    return about ? [{ ...row, subkind, mentions }] : [];
   });
 }
 
@@ -226,6 +244,16 @@ export function nonFictionProfilesRequest(
     maxOutputTokens: PROFILES_MAX_OUTPUT_TOKENS,
     effort: 'medium',
   };
+}
+
+/** The one further request of a unit: the first one again, for the entries it is much about that got no new profile. */
+export function nonFictionProfilesAgainRequest(
+  chapter: string,
+  rows: readonly ProfilesRow[],
+  lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
+): AiStepRequest {
+  const request = nonFictionProfilesRequest(chapter, rows, lexicon);
+  return { ...request, user: `${request.user}\n\n${NON_FICTION_PROFILES_AGAIN}` };
 }
 
 export function nonFictionProfilesRewriteSystem(lexicon: StoryLexicon = ENGLISH_STORY_LEXICON): string {
@@ -263,14 +291,61 @@ export const NON_FICTION_PROFILES_WORDING: ProfilesWording = {
 };
 
 /**
+ * The rows a unit is much about that its requests left without a new profile, the most named first
+ * and no more than one request takes. One dropped by a check had its rewrite and is not among them.
+ */
+export function profilesToAskAgain(
+  rows: readonly (ProfilesRow & Partial<NonFictionProfilesRow>)[],
+  result: Pick<StoryProfilesResult, 'profiles' | 'dropped'>,
+): ProfilesRow[] {
+  const written = new Map(result.profiles.map((profile) => [profile.entity, profile.text]));
+  const dropped = new Set(result.dropped.map((profile) => profile.entity));
+  return rows
+    .filter((row) => (row.mentions ?? 0) >= PROFILE_MUCH_MENTIONS && !dropped.has(row.entity))
+    .filter((row) => !written.has(row.entity) || row.joined.some((item) => item.profile === written.get(row.entity)))
+    .sort((a, b) => (b.mentions ?? 0) - (a.mentions ?? 0))
+    .slice(0, NON_FICTION_PROFILES_BATCH);
+}
+
+/** Asks once more for `rows` and adds what passes to the result. A profile that fails a check gets no rewrite. */
+async function askAgain(
+  ctx: Pick<AiStepContext, 'complete'>,
+  chapter: string,
+  rows: readonly ProfilesRow[],
+  all: readonly ProfilesRow[],
+  names: LineNames,
+  result: StoryProfilesResult,
+): Promise<void> {
+  const lexicon = names.lexicon ?? ENGLISH_STORY_LEXICON;
+  const parsed = parseJsonReply(await rewriteReply(ctx, nonFictionProfilesAgainRequest(chapter, rows, lexicon)));
+  const answer = parsed && readProfilesAnswer(parsed, lexicon);
+  if (!answer) return;
+  const owners = new Map<string, number>();
+  for (const row of all) owners.set(lineKey(row.name, lexicon), (owners.get(lineKey(row.name, lexicon)) ?? 0) + 1);
+  for (const row of rows) {
+    const key = lineKey(row.name, lexicon);
+    const text = lexicon.canonicalNameMatches && owners.get(key)! > 1 ? undefined : answer.get(key)?.trim();
+    if (!text || text === row.current || isPlaceholder(text, lexicon)) continue;
+    const problem = nonFictionProfileProblem(text, names);
+    if (problem) {
+      result.dropped.push({ entity: row.entity, name: row.name, text, reason: problem.reason });
+      continue;
+    }
+    result.profiles = [...result.profiles.filter((profile) => profile.entity !== row.entity), { entity: row.entity, name: row.name, text }];
+  }
+}
+
+/**
  * One unit's profiles, written by the story step's machinery under the non-fiction wording, in
- * batches so that the reply for a chapter dense with entries is never cut short.
+ * batches so that the reply for a chapter dense with entries is never cut short. The entries the
+ * unit is much about that got no new profile are asked for once more, in one request for the unit;
+ * one that comes back unchanged again stays as it is.
  */
 export async function writeNonFictionProfiles(
   ctx: Pick<AiStepContext, 'complete'>,
   through: StoryLinesThrough,
   chapter: string,
-  rows: readonly ProfilesRow[],
+  rows: readonly (ProfilesRow & Partial<NonFictionProfilesRow>)[],
   later: LineNames,
   language: string | null = null,
 ): Promise<StoryProfilesResult> {
@@ -282,6 +357,8 @@ export async function writeNonFictionProfiles(
     result.dropped.push(...batch.dropped);
     result.rewritten += batch.rewritten;
   }
+  const again = profilesToAskAgain(rows, result);
+  if (again.length > 0) await askAgain(ctx, chapter, again, rows, names, result);
   return result;
 }
 
@@ -332,7 +409,7 @@ export function profilesWithLinks(
     if (index < 0) return result;
     const headOf = new Map<number, number>();
     for (const [head, members] of membersAt(index, review, unitOf)) for (const member of members) headOf.set(member, head);
-    const later = nonFictionLaterNames(index, text, merge, lexicon);
+    const later = nonFictionLaterNames(index, text, merge, lexicon, language);
     const closing = (entity: number): string[] => {
       const groups = new Map<string, string[]>();
       for (const link of links) {
@@ -400,7 +477,7 @@ export function linesForProfiles(
     const members = todo.length > 0 ? membersAt(unit.index, review, unitOf) : null;
     for (const profile of todo) {
       if (have.has(profile.entity) || members?.get(profile.entity)?.some((member) => have.has(member))) continue;
-      const later = nonFictionLaterNames(unit.index, text, merge, lexicon);
+      const later = nonFictionLaterNames(unit.index, text, merge, lexicon, language);
       const sentence = summarySentences(profile.text, lexicon)[0] ?? '';
       const line = splitWords(sentence).length > NON_FICTION_LINE_MAX_WORDS ? trimNonFictionLine(sentence, later) : sentence;
       if (!line || nonFictionLineProblem(line, later, { row: { name: profile.name } })) continue;
@@ -432,7 +509,7 @@ export function nonFictionProfilesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'profiles',
-    version: 3,
+    version: 4,
     slot: 'fast',
     dependsOn: ['text', 'merge', 'review'],
     sequential: true,
@@ -441,12 +518,20 @@ export function nonFictionProfilesAiStep(): AiStep<StoryGuideSubject> {
       const { rows, chapter } = prepare(ctx, unit.id);
       const lexicon = storyLexicon(ctx.subject.text.language);
       const request = nonFictionProfilesRequest(chapter, rows, lexicon);
-      return hashOf('nonfiction-profiles', unit.id, request.system, request.user, nonFictionProfilesRewriteSystem(lexicon), request.schema);
+      return hashOf(
+        'nonfiction-profiles',
+        unit.id,
+        request.system,
+        request.user,
+        nonFictionProfilesRewriteSystem(lexicon),
+        request.schema,
+        NON_FICTION_PROFILES_AGAIN,
+      );
     },
     async run(ctx, unit) {
       const { unit: profilesUnit, text, merge, rows, chapter } = prepare(ctx, unit.id);
       const language = ctx.subject.text.language;
-      const later = nonFictionLaterNames(profilesUnit.index, text, merge, storyLexicon(language));
+      const later = nonFictionLaterNames(profilesUnit.index, text, merge, storyLexicon(language), language);
       return writeNonFictionProfiles(ctx, profilesUnit.through, chapter, rows, later, language);
     },
   };

@@ -8,6 +8,7 @@ import { REVIEW_SCHEMA, REVIEW_SYSTEM, applyReview, reviewGroups, reviewRequests
 import { fakeStepContext } from '../step-context.testing';
 import type { StoryReviewResult } from '../story-guide.types';
 import { essayCast } from './nonfiction-book.testing';
+import { nonFictionLinesRows } from './nonfiction-lines-step';
 import {
   EMPTY_ANSWER_ROWS,
   GROUP_MAX,
@@ -641,12 +642,179 @@ describe('concepts, terms, substances and apparatus in the review', () => {
   });
 });
 
+describe('the name of joined ideas', () => {
+  /** A cast of these passages, the names each lists after its text, with the names `also` gives entries in passages; the review lists all entries as one, or none. */
+  const joinedAs = (
+    passages: readonly (readonly [text: string, ...names: string[]])[],
+    also: readonly (readonly [entity: string, alias: string, passage: string])[],
+    subkind = 'substance',
+    listed = true,
+  ) => {
+    const { merge, text, id, span } = essayCast(
+      Object.fromEntries(passages.map(([, ...names], index) => [`c${index + 1}p1`, names.map((name) => ({ name, subkind }))])),
+      undefined,
+      passages.map(([line]) => [line]),
+    );
+    const entities = merge.entities.map((entity) => {
+      const more = also.filter(([name]) => name === entity.name).map(([, alias, passage]) => ({ key: alias, text: alias, at: span(passage, alias) }));
+      return { ...entity, names: [...entity.names, ...more] };
+    });
+    const cast = { ...merge, entities };
+    const names = [...new Set(passages.flatMap(([, ...own]) => own))];
+    const review = applyNonFictionReview(listed ? [{ ids: names.map(id), from: 1 }] : [], cast, text);
+    const name = (entity: number) => entities[entity].name;
+    return {
+      cast: review.cast.filter((entity) => entity.members.length > 1).map((entity) => [entity.name, ...entity.members.map(name)]),
+      joins: review.joins.map((join) => [name(join.member), name(join.into), join.at.passage, join.chapter]),
+      rows: passages.map((_, index) => nonFictionLinesRows(index, text, cast, review, new Map()).map((row) => row.name)),
+    };
+  };
+  const FLAX = 'The flax is wet. The flax is long. The flax is sold.';
+
+  it('is the one the book writes most, not the one more passages list', () => {
+    const met = joinedAs(
+      [
+        [FLAX, 'flax'],
+        ['The lint is flax.', 'lint'],
+        ['Then lint is spun.', 'lint'],
+      ],
+      [['lint', 'flax', 'c2p1']],
+    );
+    expect(met.cast).toEqual([['flax', 'flax', 'lint']]);
+    expect(met.joins).toEqual([['lint', 'flax', 'c2p1', 2]]);
+    expect(met.rows).toEqual([['flax'], ['flax'], ['flax']]);
+  });
+
+  it('is shown only from the join on where it is met second: until then the first entry stands under its own name', () => {
+    const met = joinedAs(
+      [
+        ['Then lint is spun.', 'lint'],
+        [FLAX, 'flax'],
+        ['The lint is flax.', 'lint'],
+      ],
+      [['lint', 'flax', 'c3p1']],
+    );
+    expect(met.cast).toEqual([['flax', 'flax', 'lint']]);
+    expect(met.joins).toEqual([['lint', 'flax', 'c2p1', 2]]);
+    expect(met.rows).toEqual([['lint'], ['flax'], ['flax']]);
+  });
+
+  it('stays where the two are written as often, and counts no use inside a longer name', () => {
+    const lint = ['The lint is flax. Then lint is spun.', 'lint'] as const;
+    const kept = [['lint', 'lint', 'flax']];
+    const flax = 'The flax is wet. The flax is old.';
+    expect(joinedAs([[flax, 'flax'], lint, ['Lint.', 'lint']], [['lint', 'flax', 'c2p1']]).cast).toEqual(kept);
+    expect(joinedAs([[`${flax} The flax is long.`, 'flax'], lint, ['Lint.', 'lint']], [['lint', 'flax', 'c2p1']]).cast).toEqual([
+      ['flax', 'flax', 'lint'],
+    ]);
+    const inside = 'The flax is wet. The flax seed is dry. The flax seed is sold.';
+    expect(
+      joinedAs(
+        [[inside, 'flax'], lint, ['Lint.', 'lint']],
+        [
+          ['lint', 'flax', 'c2p1'],
+          ['flax', 'flax seed', 'c1p1'],
+        ],
+      ).cast,
+    ).toEqual(kept);
+  });
+
+  it('is none the reader meets only after the join, where the entry was first met under another name', () => {
+    const passages = [
+      ['Then lint is spun.', 'lint'],
+      [`The tow is dry. ${FLAX}`, 'flax'],
+      ['The lint is flax.', 'lint'],
+    ] as const;
+    expect(
+      joinedAs(passages, [
+        ['lint', 'flax', 'c3p1'],
+        ['flax', 'tow', 'c2p1'],
+      ]).cast,
+    ).toEqual([['lint', 'lint', 'flax']]);
+  });
+
+  it('is one of the first join where three are joined, so that no join comes later', () => {
+    const tow = 'The tow is lint. The tow is wet. The tow is old. The tow is sold. The tow is long.';
+    const met = joinedAs(
+      [
+        [FLAX, 'flax'],
+        ['The lint is flax.', 'lint'],
+        ['Then lint is spun.', 'lint'],
+        [tow, 'tow'],
+      ],
+      [
+        ['lint', 'flax', 'c2p1'],
+        ['tow', 'lint', 'c4p1'],
+      ],
+    );
+    expect(met.cast).toEqual([['flax', 'flax', 'lint', 'tow']]);
+    expect(met.joins).toEqual([
+      ['lint', 'flax', 'c2p1', 2],
+      ['tow', 'flax', 'c4p1', 4],
+    ]);
+  });
+
+  it('is none met early but joined after another of the group, which would then join before the book links them', () => {
+    const passages = [
+      ['The tow is wet. The tow is dry. The tow is old. The tow is long. The tow is sold. The lint is spun.', 'tow', 'lint'],
+      ['The flax is lint, and lint is flax.', 'flax', 'lint'],
+      ['Then lint is tow.', 'lint'],
+      ['Then lint is sold.', 'lint'],
+    ] as const;
+    const met = joinedAs(
+      passages,
+      [
+        ['lint', 'flax', 'c2p1'],
+        ['lint', 'tow', 'c3p1'],
+      ],
+      'substance',
+      false,
+    );
+    expect(met.cast).toEqual([['lint', 'lint', 'tow', 'flax']]);
+    expect(met.joins).toEqual([
+      ['flax', 'lint', 'c2p1', 2],
+      ['tow', 'lint', 'c3p1', 3],
+    ]);
+  });
+
+  it('leaves the other members in reading order', () => {
+    const passages = [
+      ['The flax is tow. The flax is wet. The flax is long. The flax is old.', 'flax'],
+      ['The tow is dry.', 'tow'],
+      ['The lint is flax.', 'lint'],
+      ['Then lint is spun.', 'lint'],
+    ] as const;
+    expect(
+      joinedAs(passages, [
+        ['lint', 'flax', 'c3p1'],
+        ['flax', 'tow', 'c1p1'],
+      ]).cast,
+    ).toEqual([['flax', 'flax', 'tow', 'lint']]);
+  });
+
+  it('changes nothing for bodies, places and works', () => {
+    const club = (subkind: string) =>
+      joinedAs(
+        [
+          ['Reform Club. Reform Club. Reform Club.', 'Reform Club'],
+          ['Reform Clubs.', 'Reform Clubs'],
+          ['Reform Clubs.', 'Reform Clubs'],
+        ],
+        [],
+        subkind,
+      );
+    for (const subkind of ['organisation', 'place', 'work', 'school'])
+      expect(club(subkind).cast, subkind).toEqual([['Reform Clubs', 'Reform Clubs', 'Reform Club']]);
+    expect(club('substance').cast).toEqual([['Reform Club', 'Reform Club', 'Reform Clubs']]);
+  });
+});
+
 describe('nonFictionReviewAiStep', () => {
   const step = nonFictionReviewAiStep();
 
   it('is the review step of the story pipeline in id, slot and what it reads', () => {
     const { text, merge } = essayCast();
-    expect(step).toMatchObject({ id: 'review', version: 6, slot: 'careful', dependsOn: ['text', 'merge'] });
+    expect(step).toMatchObject({ id: 'review', version: 7, slot: 'careful', dependsOn: ['text', 'merge'] });
     const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } });
     expect(step.units(ctx)).toEqual([{ id: 'cast' }]);
     expect(step.fingerprint(ctx, { id: 'cast' })).toMatch(/^[0-9a-f]{64}$/u);

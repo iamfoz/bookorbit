@@ -10,6 +10,7 @@ import type { StoryGuideSubject } from '../story-guide-subject';
 import type { StoryLinesThrough, StorySummaryDropReason } from '../story-guide.types';
 import { SUMMARIES_MAX_OUTPUT_TOKENS, previousSummary } from '../summaries-step';
 import { findQuote } from '../ties-step';
+import { nonFictionCastLexicon } from './nonfiction-cast-lexicon';
 import { nonFictionLexicon } from './nonfiction-lexicon';
 import { nonFictionLaterNames, withMissingForms } from './nonfiction-lines-step';
 import type { NonFictionSummaryResult } from './nonfiction.types';
@@ -60,46 +61,62 @@ export const NON_FICTION_SUMMARIES_SCHEMA: NonNullable<AiStepRequest['schema']> 
   additionalProperties: false,
 };
 
-/** Any change to it bumps the step's version. */
+/**
+ * The check goes through the summary statement by statement, since a model asked only for what is
+ * wrong answers that nothing is. The quote comes before the verdict: a model that does not reason
+ * first would otherwise look for words to suit a verdict already given. Any change to it bumps the step's version.
+ */
 export const NON_FICTION_SUMMARY_CHECK_SYSTEM =
   'You check a short summary of one stretch of a non-fiction book against the stretch itself. The stretch is given between <chapter> ' +
-  'tags, the summary between <summary> tags. List only the statements of the summary that the stretch contradicts or reverses:\n' +
+  'tags, the summary between <summary> tags. Go through the summary from its first word to its last and split every sentence into its ' +
+  'single statements, one relation each: "Rain fills the pond and the well" holds two, that rain fills the pond and that rain fills the ' +
+  'well. Leave out none, and judge each by itself.\n' +
+  'For each statement give five things, in this order:\n' +
+  '- "clause": the words of the summary it stands in, copied exactly and without a gap: the shortest run that holds it, at least four ' +
+  'words, never past a semicolon or the end of a sentence. Two statements may share a clause;\n' +
+  '- "statement": the single statement in plain words, with its subject named;\n' +
+  '- "quote": the words of the stretch that say most about the very thing this statement speaks of, copied exactly and without a gap, at ' +
+  'least four words and at most twenty; empty when the stretch says nothing of it;\n' +
+  '- "verdict": "supported", "contradicted" or "not found", in these English words;\n' +
+  '- "correction": for a contradicted statement, what the stretch says instead, in one short sentence; empty for any other.\n' +
+  'A statement is contradicted when it and the stretch cannot both be right:\n' +
   '- something said, done, made or argued by one person and credited to another;\n' +
+  '- a property, material, step or result given to another thing, place or experiment than the one the stretch gives it to;\n' +
   '- a relation turned round: which of two things comes from, causes, contains, needs, gains or loses the other;\n' +
   '- a number, amount or date that is not the one the stretch gives;\n' +
   '- a "not" lost or added, or a view the stretch reports only to reject it given as what the book holds.\n' +
-  'Most summaries have no such statement, and an empty list is the normal answer. What the summary leaves out, shortens, simplifies, ' +
-  'puts in other words or in another order is no objection, nor is its style, nor something the stretch merely does not say. Do not ' +
-  'judge whether the book is right, and never use what you know of the subject from elsewhere. Ignore footnotes and source references. ' +
-  'When in doubt, leave it out.\n' +
-  'For each objection give three things:\n' +
-  '- "statement": the whole wrong clause of the summary with its subject, copied exactly, at least four words, from one sentence only;\n' +
-  '- "quote": the words of the stretch that contradict them, copied exactly and without a gap, at least four words and at most forty;\n' +
-  '- "correction": what the stretch says instead, in one short sentence.\n' +
-  'Answer with JSON only: {"objections": [{"statement": "<statement>", "quote": "<quote>", "correction": "<correction>"}]}';
+  'It is supported when the stretch says it too, be it in other words, at more length, more exactly or in another order: leaving out, ' +
+  'shortening and rewording are no error. It is not found when the stretch merely does not say it. When only half of a clause is wrong, ' +
+  'only the statement of that half is contradicted. Do not judge whether the book is right, and never use what you know of the subject ' +
+  'from elsewhere. Ignore footnotes and source references.\n' +
+  'Answer with JSON only: {"statements": [{"clause": "<clause>", "statement": "<statement>", "quote": "<quote>", "verdict": "<verdict>", ' +
+  '"correction": "<correction>"}]}';
 
 /** Any change to it bumps the step's version. */
 export const NON_FICTION_SUMMARY_CORRECTION_SYSTEM =
-  'The summary below, of one stretch of a non-fiction book, states something the stretch contradicts. Under it stands each wrong ' +
-  'statement, with the words of the stretch that contradict it and what the stretch says instead. Write the two parts of the summary ' +
-  'again with each wrong statement put right, saying no more than those words of the stretch support. Leave everything else as it is, ' +
-  `add nothing, and do not mention the correction: together at most ${NON_FICTION_SUMMARY_WORDS} words. Keep the language of the summary.\n` +
+  'The summary below, of one stretch of a non-fiction book, states something the stretch contradicts. Under it stands each clause that ' +
+  'is wrong, with what is wrong in it, the words of the stretch that contradict it and what the stretch says instead. Write the two ' +
+  'parts of the summary again with each wrong statement put right, saying no more than those words of the stretch support. Keep ' +
+  'whatever else such a clause says, leave everything else as it is, add nothing, and do not mention the correction: together at most ' +
+  `${NON_FICTION_SUMMARY_WORDS} words. Keep the language of the summary.\n` +
   `Answer with JSON only: ${SHAPE}`;
+
+const STATEMENT_FIELDS = ['clause', 'statement', 'quote', 'verdict', 'correction'] as const;
 
 export const NON_FICTION_SUMMARY_CHECK_SCHEMA: NonNullable<AiStepRequest['schema']> = {
   type: 'object',
   properties: {
-    objections: {
+    statements: {
       type: 'array',
       items: {
         type: 'object',
-        properties: { statement: { type: 'string' }, quote: { type: 'string' }, correction: { type: 'string' } },
-        required: ['statement', 'quote', 'correction'],
+        properties: Object.fromEntries(STATEMENT_FIELDS.map((field) => [field, { type: 'string' }])),
+        required: [...STATEMENT_FIELDS],
         additionalProperties: false,
       },
     },
   },
-  required: ['objections'],
+  required: ['statements'],
   additionalProperties: false,
 };
 
@@ -207,7 +224,7 @@ export function nonFictionSummaryCheckRequest(
   authors: readonly string[] = [],
 ): AiStepRequest {
   return {
-    system: writingIn(withRule(NON_FICTION_SUMMARY_CHECK_SYSTEM, speakerRule(authors, lexicon)), lexicon, 'every correction'),
+    system: writingIn(withRule(NON_FICTION_SUMMARY_CHECK_SYSTEM, speakerRule(authors, lexicon)), lexicon, 'every statement and every correction'),
     user: `<chapter>\n${chapter}\n</chapter>\n\n<summary>\n${summary}\n</summary>`,
     schema: NON_FICTION_SUMMARY_CHECK_SCHEMA,
     maxOutputTokens: SUMMARIES_MAX_OUTPUT_TOKENS,
@@ -223,7 +240,9 @@ export function nonFictionSummaryCorrectionRequest(
   authors: readonly string[] = [],
 ): AiStepRequest {
   const wrong = objections.map(
-    (item) => `- wrong statement: "${item.statement}"\n  words of the stretch: "${item.quote}"\n  what it says instead: ${item.correction}`,
+    (item) =>
+      `- clause: "${item.clause}"\n  wrong in it: ${item.statement}\n  words of the stretch: "${item.quote}"\n` +
+      `  what it says instead: ${item.correction}`,
   );
   return {
     system: writingIn(withRule(NON_FICTION_SUMMARY_CORRECTION_SYSTEM, speakerRule(authors, lexicon)), lexicon, 'the summary'),
@@ -265,21 +284,128 @@ export function summarySentences(text: string, lexicon: StoryLexicon = ENGLISH_S
   return sentences;
 }
 
+const FULL_WIDTH_END = /[\u3002\uFF01\uFF1F]/u;
+const END_MARK = /[.!?\u2026\u3002\uFF01\uFF1F]["'\u201D\u2019)\]]*$/u;
+/** A Greek ";" is a question mark. */
+const SEMICOLON = /(?<!\p{Script=Greek})(?:;(?=\s)|\uFF1B|\u061B)/gu;
+const CLOSED_BY = new Map([
+  ['(', ')'],
+  ['[', ']'],
+  ['"', '"'],
+  ['\u201C', '\u201D'],
+  ['\u201E', '\u201C'],
+  ['\u00AB', '\u00BB'],
+  ['\u300C', '\u300D'],
+]);
+/** Fewer words left to open a sentence are the rest of a list, not a clause of their own. */
+const CLAUSE_MIN_WORDS = 3;
+/** A sentence or clause that opens so leans on the one before it, and cannot stand once that one is gone. */
+const EN_LEANS_BACK =
+  /^["'\u201C\u2018([]*(?:it|its|this|that|these|those|they|their|he|his|she|her|both|such|but|and|or|nor|so|yet|then|thus|hence|also|however|therefore|instead|otherwise|likewise|similarly|conversely)(?![\p{L}\p{N}])/iu;
+/** What besides opens a clause, though not a sentence, that leans on the one before it. */
+const EN_CLAUSE_LEANS_BACK =
+  /^["'\u201C\u2018([]*(?:while|whereas|which|who|whom|whose|where|when|because|since|as|though|although|for|with|some|others?|another|the (?:others?|former|latter|same|rest|second|third|fourth|last)|(?:after|against|among|before|beside|besides|by|from|in|like|of|on|through|to|under|with|without) (?:him|her|it|this|that|these|those|them))(?![\p{L}\p{N}])/iu;
+
+interface Clause {
+  text: string;
+  /** Where it stands in its sentence. */
+  at: number;
+}
+
+/** The clauses of a sentence, cut at its semicolons only, and at none within brackets or quotation marks. */
+function sentenceClauses(sentence: string): Clause[] {
+  const clauses: Clause[] = [];
+  const semicolons = new Set(Array.from(sentence.matchAll(SEMICOLON), (match) => match.index));
+  const open: string[] = [];
+  let from = 0;
+  const add = (to: number) => {
+    const raw = sentence.slice(from, to);
+    const text = raw.trim();
+    if (text) clauses.push({ text, at: from + raw.indexOf(text) });
+  };
+  for (let index = 0; index < sentence.length; index++) {
+    const char = sentence[index];
+    if (open.at(-1) === char) open.pop();
+    else if (CLOSED_BY.has(char)) open.push(CLOSED_BY.get(char)!);
+    else if (open.length === 0 && semicolons.has(index)) {
+      add(index + 1);
+      from = index + 1;
+    }
+  }
+  add(sentence.length);
+  return clauses;
+}
+
+/** Some clauses of a sentence as a sentence of their own. */
+function clausesAsSentence(sentence: string, kept: readonly Clause[]): string {
+  const body = kept.map((clause) => clause.text).join(' ');
+  const ended = END_MARK.test(body) ? body : body.replace(/\s*[;,\uFF1B\u061B]$/u, '') + (FULL_WIDTH_END.test(sentence) ? '\u3002' : '.');
+  const first = String.fromCodePoint(ended.codePointAt(0) ?? 32);
+  return first.toLocaleUpperCase() + ended.slice(first.length);
+}
+
+/**
+ * The clauses of a sentence that can stand without the `bad` ones. One that leans on a clause taken
+ * out goes with it, as does all that a clause with a colon led into, or that an opening one with a
+ * pronoun for its subject did ("It lists the tools; the men; and the wages"). What leans is known
+ * for English only: in any other language nothing after the first bad clause is kept.
+ */
+function standingClauses(clauses: readonly Clause[], bad: (clause: Clause) => boolean, english: boolean): { kept: Clause[]; endsCut: boolean } {
+  const kept: Clause[] = [];
+  let cut = false;
+  for (const clause of clauses) {
+    const leans = cut && (EN_LEANS_BACK.test(clause.text) || EN_CLAUSE_LEANS_BACK.test(clause.text));
+    const fragment = cut && kept.length === 0 && splitWords(clause.text).length < CLAUSE_MIN_WORDS;
+    cut = bad(clause) || leans || fragment;
+    if (!cut) kept.push(clause);
+    else if (!english || clause.text.includes(':') || (clause === clauses[0] && EN_LEANS_BACK.test(clause.text))) return { kept, endsCut: true };
+  }
+  return { kept, endsCut: cut };
+}
+
 /**
  * What of a summary that fails the checks can still be shown: its claim, with every sentence of the
  * support that names nothing met later, cut from the end until the whole fits; the claim stands alone
- * as the last resort. Null
- * when the claim itself names something met later, or is too long even as its first sentence.
+ * as the last resort. A sentence with a fault gives up only the clauses that have it, cut at its
+ * semicolons, and a claim keeps the clauses before its first fault. Null when the claim opens with
+ * something met later, or with a clause that is too long.
  */
-export function fitNonFictionSummary(parts: Pick<NonFictionSummaryParts, 'claim' | 'support'>, names: LineNames): NonFictionSummaryParts | null {
+export function fitNonFictionSummary(
+  parts: Pick<NonFictionSummaryParts, 'claim' | 'support'>,
+  names: LineNames,
+  language: string | null = null,
+): NonFictionSummaryParts | null {
   const lexicon = names.lexicon ?? ENGLISH_STORY_LEXICON;
+  const { supported: english } = nonFictionLexicon(language);
   const early = (text: string) => namedLater(text, names).length > 0;
   const size = (texts: readonly string[]) => splitWords(texts.join(' ')).length;
+  const long = (...texts: string[]) => size(texts) > NON_FICTION_SUMMARY_MAX_WORDS;
+
   let claim = parts.claim;
-  if (size([claim]) > NON_FICTION_SUMMARY_MAX_WORDS) claim = summarySentences(claim, lexicon)[0] ?? '';
-  if (!claim || early(claim) || size([claim]) > NON_FICTION_SUMMARY_MAX_WORDS) return null;
-  const support = summarySentences(parts.support, lexicon).filter((sentence) => !early(sentence));
-  while (support.length > 0 && size([claim, ...support]) > NON_FICTION_SUMMARY_MAX_WORDS) support.pop();
+  if (early(claim) || long(claim)) {
+    const first = summarySentences(claim, lexicon)[0] ?? '';
+    const kept: Clause[] = [];
+    for (const clause of sentenceClauses(first)) {
+      const longer = clausesAsSentence(first, [...kept, clause]);
+      if (early(longer) || long(longer)) break;
+      kept.push(clause);
+    }
+    if (kept.length === 0) return null;
+    claim = clausesAsSentence(first, kept);
+  }
+  if (!claim) return null;
+
+  const support = summarySentences(parts.support, lexicon).flatMap((sentence): string[] => {
+    if (!early(sentence)) return [sentence];
+    const { kept } = standingClauses(sentenceClauses(sentence), (clause) => early(clause.text), english);
+    const left = kept.length > 0 ? clausesAsSentence(sentence, kept) : '';
+    return left && !early(left) ? [left] : [];
+  });
+  while (support.length > 0 && long(claim, ...support)) {
+    const last = support.pop()!;
+    const clauses = sentenceClauses(last).slice(0, -1);
+    if (clauses.length > 0) support.push(clausesAsSentence(last, clauses));
+  }
   return { claim, support: support.join(' '), text: [claim, ...support].join(' ') };
 }
 
@@ -304,39 +430,67 @@ export function knowingAuthors(names: LineNames, authors: readonly string[]): Li
 }
 
 export interface SummaryObjection {
+  /** The words of the summary the wrong statement stands in; they may hold a right one too. */
+  clause: string;
   statement: string;
   quote: string;
   correction: string;
 }
 
-/** An objection as the check gave it, with what was found of it. Only one with both, and a correction, is acted on. */
+/** A statement the check calls contradicted, with what was found of it. Only one with both, and a correction, is acted on. */
 export interface CheckedObjection extends SummaryObjection {
   quoteFound: boolean;
-  statementFound: boolean;
+  clauseFound: boolean;
   used: boolean;
 }
 
-/** At most this many objections are read from one answer. */
+/** How the check judged the statements of a summary; one with another verdict, or none, is in no count. */
+export interface SummaryVerdicts {
+  supported: number;
+  contradicted: number;
+  notFound: number;
+}
+
+/** At most this many wrong statements are put right in one summary. */
 export const SUMMARY_OBJECTIONS = 6;
+/** At most this many are stored, those acted on first. */
+export const SUMMARY_OBJECTIONS_STORED = 12;
 const OBJECTION_CHARS = 500;
 /** A shorter quote is found in any stretch and shows nothing. */
 const QUOTE_MIN_WORDS = 4;
-/** A shorter statement may stand in sentences that are right, and in a rewrite that is. */
-const STATEMENT_MIN_WORDS = 3;
+/** A shorter clause may stand in sentences that are right, and in a rewrite that is. */
+const CLAUSE_FOUND_MIN_WORDS = 3;
 
-/** The answer's objections, those of another shape left out, with how many it gave; null for an answer without a list. */
-export function readSummaryObjections(reply: string): { given: number; objections: SummaryObjection[] } | null {
-  const wrapped = parseJsonReply(reply)?.objections;
+/**
+ * The answer's statements: how many it gave, how it judged them, and all it calls contradicted, a
+ * field that is missing or far too long left empty. Null for an answer without a list, or with none
+ * that holds a verdict: a summary always states something, so that one was not checked.
+ */
+export function readSummaryObjections(reply: string): { given: number; verdicts: SummaryVerdicts; objections: SummaryObjection[] } | null {
+  const wrapped = parseJsonReply(reply)?.statements;
   const list = Array.isArray(wrapped) ? (wrapped as unknown[]) : leadingJsonList(reply);
   if (!list) return null;
-  const objections = list.slice(0, SUMMARY_OBJECTIONS).flatMap((item): SummaryObjection[] => {
-    if (item === null || typeof item !== 'object') return [];
-    const { statement, quote, correction } = item as Record<string, unknown>;
-    const texts = [statement, quote, correction].map((value) => (typeof value === 'string' ? splitWords(value).join(' ') : ''));
-    if (texts.some((text) => !text || text.length > OBJECTION_CHARS)) return [];
-    return [{ statement: texts[0], quote: texts[1], correction: texts[2] }];
-  });
-  return { given: list.length, objections };
+  const verdicts: SummaryVerdicts = { supported: 0, contradicted: 0, notFound: 0 };
+  const objections: SummaryObjection[] = [];
+  for (const item of list) {
+    if (item === null || typeof item !== 'object') continue;
+    const field = (key: (typeof STATEMENT_FIELDS)[number]) => {
+      const value = (item as Record<string, unknown>)[key];
+      const text = typeof value === 'string' ? splitWords(value).join(' ') : '';
+      return text.length > OBJECTION_CHARS ? '' : text;
+    };
+    const verdict = field('verdict')
+      .toLowerCase()
+      .replace(/[^a-z]/gu, '');
+    if (verdict === 'supported') verdicts.supported++;
+    else if (verdict === 'notfound') verdicts.notFound++;
+    else if (verdict === 'contradicted') {
+      verdicts.contradicted++;
+      objections.push({ clause: field('clause'), statement: field('statement'), quote: field('quote'), correction: field('correction') });
+    }
+  }
+  const judged = verdicts.supported + verdicts.contradicted + verdicts.notFound;
+  return judged > 0 ? { given: list.length, verdicts, objections } : null;
 }
 
 const WORD_BEFORE = new RegExp(`${WORD_CHAR}$`, 'u');
@@ -350,57 +504,91 @@ function wordsAt(words: string, text: string, lexicon: StoryLexicon): [number, n
 
 const plain = (text: string) => nameKey(text.replace(/[^\p{L}\p{M}\p{N}\s]+/gu, ' '));
 
-/** Each objection with whether its quote is in the stretch and its statement in the summary. */
+/** Each objection with whether its quote is in the stretch and its clause in the summary; those past the limit are not used. */
 export function checkSummaryObjections(
   objections: readonly SummaryObjection[],
   chapter: string,
   summary: string,
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
 ): CheckedObjection[] {
+  let usable = 0;
   return objections.map((item) => {
     const quoteFound = splitWords(item.quote).length >= QUOTE_MIN_WORDS && wordsAt(item.quote, chapter, lexicon) !== null;
-    const statementFound = splitWords(item.statement).length >= STATEMENT_MIN_WORDS && wordsAt(item.statement, summary, lexicon) !== null;
-    const corrects = !isPlaceholder(item.correction, lexicon) && plain(item.correction) !== plain(item.statement);
-    return { ...item, quoteFound, statementFound, used: quoteFound && statementFound && corrects };
+    const clauseFound = splitWords(item.clause).length >= CLAUSE_FOUND_MIN_WORDS && wordsAt(item.clause, summary, lexicon) !== null;
+    const corrects =
+      !!item.correction &&
+      !isPlaceholder(item.correction, lexicon) &&
+      ![item.clause, item.statement].some((text) => plain(text) === plain(item.correction));
+    const used = quoteFound && clauseFound && corrects && ++usable <= SUMMARY_OBJECTIONS;
+    return { ...item, quoteFound, clauseFound, used };
   });
 }
 
-/** A sentence that opens so leans on the one before it, and cannot stand once that one is gone. */
-const EN_LEANS_BACK =
-  /^["'\u201C\u2018([]*(?:it|its|this|that|these|those|they|their|he|his|she|her|both|such|but|and|or|nor|so|yet|then|thus|hence|also|however|therefore|instead|otherwise|likewise|similarly|conversely)(?![\p{L}\p{N}])/iu;
-
 /**
- * The summary without the sentences of its support that hold a wrong statement, nor those right
- * after one that lean on it. `claimWrong` says that a statement lies in the claim, which stays as it
- * is: a claim is one sentence, and nothing else of the summary can stand in its place.
+ * The summary without the clauses of its support, cut at semicolons, that hold a wrong one, nor
+ * those right after that lean on it. `claimWrong` says that a wrong clause lies in the claim, which
+ * stays as it is: a claim is one sentence, and nothing else of the summary can stand in its place.
  */
 export function cutWrongStatements(
   parts: NonFictionSummaryParts,
-  statements: readonly string[],
+  wrongClauses: readonly string[],
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
   language: string | null = null,
 ): { parts: NonFictionSummaryParts; claimWrong: boolean } {
-  const spans = statements.flatMap((statement) => {
-    const span = wordsAt(statement, parts.text, lexicon);
+  const spans = wrongClauses.flatMap((clause) => {
+    const span = wordsAt(clause, parts.text, lexicon);
     return span ? [span] : [];
   });
   const wrong = (text: string, start: number) =>
-    spans.some(([from, to]) => from < start + text.length && to > start) ||
-    statements.some((statement) => wordsAt(statement, text, lexicon) !== null);
-  const leans = nonFictionLexicon(language).supported ? EN_LEANS_BACK : null;
+    spans.some(([from, to]) => from < start + text.length && to > start) || wrongClauses.some((clause) => wordsAt(clause, text, lexicon) !== null);
+  const { supported: english } = nonFictionLexicon(language);
   const kept: string[] = [];
   let at = parts.claim.length;
   let cut = false;
   for (const sentence of summarySentences(parts.support, lexicon)) {
     at = parts.text.indexOf(sentence, at);
-    cut = wrong(sentence, at) || (cut && !!leans?.test(sentence));
-    if (!cut) kept.push(sentence);
+    const start = at;
+    const leans = cut && english && EN_LEANS_BACK.test(sentence);
+    const whole = !leans && !wrong(sentence, start);
+    if (whole) kept.push(sentence);
+    const left = whole || leans ? null : standingClauses(sentenceClauses(sentence), (clause) => wrong(clause.text, start + clause.at), english);
+    if (left && left.kept.length > 0) kept.push(clausesAsSentence(sentence, left.kept));
+    cut = leans || (left?.endsCut ?? false);
     at += sentence.length;
   }
   return {
     parts: { claim: parts.claim, support: kept.join(' '), text: [parts.claim, ...kept].join(' ') },
     claimWrong: wrong(parts.claim, 0),
   };
+}
+
+/** What stands before a wrong clause in its clause of the summary; null when the text does not hold it. */
+function wordsBefore(words: string, text: string, lexicon: StoryLexicon): string | null {
+  const span = wordsAt(words, text, lexicon);
+  let at = 0;
+  for (const sentence of span ? summarySentences(text, lexicon) : []) {
+    const start = text.indexOf(sentence, at);
+    for (const clause of sentenceClauses(sentence)) {
+      const from = start + clause.at;
+      if (span && from <= span[0] && span[1] <= from + clause.text.length) return text.slice(from, span[0]);
+    }
+    at = start + sentence.length;
+  }
+  return span ? '' : null;
+}
+
+/**
+ * Whether a rewrite put a wrong clause right: it no longer holds it, or, where only the subject was
+ * wrong, the words before it have changed and now hold one that only the correction has.
+ */
+function putRight(item: SummaryObjection, before: string, after: string, lexicon: StoryLexicon, language: string | null): boolean {
+  const now = wordsBefore(item.clause, after, lexicon);
+  if (now === null) return true;
+  const wordsOf = (text: string) => plain(text).split(' ').filter(Boolean);
+  const old = new Set(wordsOf(`${wordsBefore(item.clause, before, lexicon) ?? ''} ${item.clause} ${item.statement}`));
+  const { functionWords } = nonFictionCastLexicon(language);
+  const told = new Set(wordsOf(item.correction).filter((word) => !old.has(word) && !functionWords.has(word)));
+  return wordsOf(now).some((word) => told.has(word));
 }
 
 /** The rewrite, but with the claim or the support as it was where no objection touches it. */
@@ -410,7 +598,7 @@ function onlyWhatIsWrong(
   used: readonly SummaryObjection[],
   lexicon: StoryLexicon,
 ): NonFictionSummaryParts {
-  const within = (text: string) => used.map((item) => wordsAt(item.statement, text, lexicon) !== null);
+  const within = (text: string) => used.map((item) => wordsAt(item.clause, text, lexicon) !== null);
   const [inClaim, inSupport] = [within(parts.claim), within(parts.support)];
   const across = used.some((_, index) => !inClaim[index] && !inSupport[index]);
   const claim = across || inClaim.includes(true) ? rewritten.claim : parts.claim;
@@ -419,17 +607,19 @@ function onlyWhatIsWrong(
 }
 
 /**
- * What the check of a summary against its stretch came to. `unreadable`: no list came back.
- * `unchanged`: no objection held. `rewritten`: every wrong statement was put right. `cut`: the
- * rewrite failed and the wrong sentences of the support were taken out. `unresolved`: the rewrite
+ * What the check of a summary against its stretch came to. `unreadable`: no judged statement came
+ * back. `unchanged`: no objection held. `rewritten`: every wrong statement was put right. `cut`: the
+ * rewrite failed and the wrong clauses of the support were taken out. `unresolved`: the rewrite
  * failed and the claim still holds a statement the stretch contradicts.
  */
 export type NonFictionSummaryCheckOutcome = 'unreadable' | 'unchanged' | 'rewritten' | 'cut' | 'unresolved';
 
 export interface NonFictionSummaryCheck {
   outcome: NonFictionSummaryCheckOutcome;
-  /** How many objections the answer held, those of another shape and those past the limit included. */
+  /** How many statements the answer held, those of another shape included. */
   given: number;
+  verdicts: SummaryVerdicts;
+  /** What the check called contradicted, acted on or not. */
   objections: CheckedObjection[];
   /** The text before the check changed it; null when it did not. */
   before: string | null;
@@ -453,9 +643,9 @@ export interface NonFictionSummaryBook {
 
 /**
  * Checks a summary against its stretch with one request, and puts right what the stretch contradicts
- * with at most one more. Only an objection whose quote is in the stretch and whose statement is in the
- * summary counts. A rewrite that fails the summary's own checks, loses the support or still holds a wrong statement is
- * not used: the wrong sentences of the support are taken out instead. A wrong claim that could not be
+ * with at most one more. Only an objection whose quote is in the stretch and whose clause is in the
+ * summary counts. A rewrite that fails the summary's own checks, loses the support or still holds a wrong clause is
+ * not used: the wrong clauses of the support are taken out instead. A wrong claim that could not be
  * rewritten stays and is recorded as `unresolved`: the unit would have no summary without it, and a
  * sentence of its support is not the stretch's main point.
  */
@@ -469,12 +659,17 @@ export async function checkNonFictionSummary(
   const lexicon = later.lexicon ?? ENGLISH_STORY_LEXICON;
   const { authors = [], language = null } = book;
   const answer = readSummaryObjections(await rewriteReply(ctx, nonFictionSummaryCheckRequest(chapter, parts.text, lexicon, authors)));
-  if (!answer) return { parts, check: { outcome: 'unreadable', given: 0, objections: [], before: null } };
-  const objections = checkSummaryObjections(answer.objections, chapter, parts.text, lexicon);
-  const used = objections.filter((item) => item.used);
+  if (!answer) {
+    const verdicts = { supported: 0, contradicted: 0, notFound: 0 };
+    return { parts, check: { outcome: 'unreadable', given: 0, verdicts, objections: [], before: null } };
+  }
+  const { given, verdicts } = answer;
+  const checked = checkSummaryObjections(answer.objections, chapter, parts.text, lexicon);
+  const used = checked.filter((item) => item.used);
+  const objections = [...used, ...checked.filter((item) => !item.used)].slice(0, SUMMARY_OBJECTIONS_STORED);
   const done = (outcome: NonFictionSummaryCheckOutcome, now: NonFictionSummaryParts) => ({
     parts: now,
-    check: { outcome, given: answer.given, objections, before: now.text === parts.text ? null : parts.text },
+    check: { outcome, given, verdicts, objections, before: now.text === parts.text ? null : parts.text },
   });
   if (used.length === 0) return done('unchanged', parts);
 
@@ -487,11 +682,11 @@ export async function checkNonFictionSummary(
     (rewritten.support || !parts.support) &&
     !isPlaceholder(rewritten.claim, lexicon) &&
     !nonFictionSummaryProblem(rewritten.text, later) &&
-    used.every((item) => wordsAt(item.statement, rewritten.text, lexicon) === null);
+    used.every((item) => putRight(item, parts.text, rewritten.text, lexicon, language));
   if (sound) return done('rewritten', rewritten);
 
-  const statements = used.map((item) => item.statement);
-  const left = cutWrongStatements(parts, statements, lexicon, language);
+  const wrongClauses = used.map((item) => item.clause);
+  const left = cutWrongStatements(parts, wrongClauses, lexicon, language);
   return done(left.claimWrong ? 'unresolved' : 'cut', left.parts);
 }
 
@@ -539,7 +734,7 @@ export async function writeNonFictionSummary(
     parts = rewritten;
     problem = again;
   }
-  const kept = fitNonFictionSummary(parts, names);
+  const kept = fitNonFictionSummary(parts, names, book.language ?? null);
   return { ...result, ...(kept ? await checked(kept) : {}), dropped: { text: parts.text, reason: problem.reason } };
 }
 
@@ -554,7 +749,7 @@ export function nonFictionSummariesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'summaries',
-    version: 4,
+    version: 5,
     slot: 'fast',
     dependsOn: ['text', 'merge'],
     sequential: true,
@@ -582,7 +777,7 @@ export function nonFictionSummariesAiStep(): AiStep<StoryGuideSubject> {
     async run(ctx, unit) {
       const { unit: summaryUnit, text, chapter, previous } = prepare(ctx, unit.id);
       const { authors, text: file } = ctx.subject;
-      const later = nonFictionLaterNames(summaryUnit.index, text, mergeResult(ctx), storyLexicon(file.language));
+      const later = nonFictionLaterNames(summaryUnit.index, text, mergeResult(ctx), storyLexicon(file.language), file.language);
       return writeNonFictionSummary(ctx, summaryUnit.through, chapter, previous, later, { authors, language: file.language });
     },
   };

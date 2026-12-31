@@ -48,8 +48,13 @@ export const NON_FICTION_NAMES_SYSTEM =
   '- every person, organisation, school of thought, place, work, law and event the passage names;\n' +
   '- the few terms and concepts the passage defines or its argument turns on, about eight at most, even when they are written without a ' +
   'capital ("the tyranny of the majority", "natural selection"). Leave out abstract nouns the passage merely uses;\n' +
+  '- beside those, about four more at most: a demonstration, game, mixture or process the passage calls by a name of its own ("blind ' +
+  'man\'s buff", "puddling"), a phrase it makes its own, and an unfamiliar word for something it shows or explains, even a verb ' +
+  '("retted"). One use is enough;\n' +
   '- the few substances and pieces of apparatus the passage itself is about, about eight more at most, also without a capital. Leave out ' +
-  'materials, goods and tools it merely mentions or uses in passing: most passages of most books have none to list.\n\n' +
+  'materials, goods and tools it merely mentions or uses in passing: most passages of most books have none to list. An old, foreign or ' +
+  'technical name ("madder", "quern") is what a reader looks up, so choose it before an everyday word ("broom", "nail"), which is an ' +
+  'entry only where the passage explains the thing itself, however often it is used.\n\n' +
   'For each entry give:\n' +
   '- "name": its fullest name, exactly as the passage prints it. For a term, concept, substance or apparatus, the shortest wording ' +
   'the passage itself uses for it, at most six words, without "the" or "a" in front; for a substance its plain name, not a piece of it ' +
@@ -67,9 +72,10 @@ export const NON_FICTION_NAMES_SYSTEM =
   '  law: a statute, treaty, constitution, code or doctrine named as a legal text.\n' +
   '  event: a war, revolution, trial, council, period or other event.\n' +
   '  experiment: a trial, demonstration, study, survey or case the passage gives a name of its own.\n' +
-  '  substance: a material, chemical, gas, metal or other stuff the passage describes, tests, makes or explains, not one it merely ' +
-  'mentions.\n' +
-  '  apparatus: a device, instrument, machine or lamp the passage describes or uses to show something.\n' +
+  '  substance: a material, chemical, gas, metal or other stuff of which the passage says something a reader may want to look up, such as ' +
+  'what it is, how it is made or how it behaves, not one it merely mentions or uses.\n' +
+  '  apparatus: a device, instrument, machine or lamp the passage explains, or one with a name of its own ("spinning jenny"). Never a plain ' +
+  'vessel, tube, stand, tool or container that only holds or carries something, whatever it is made of ("stone trough").\n' +
   '  concept: an idea, principle, theory or distinction the argument uses.\n' +
   '  term: a word or phrase the passage gives a meaning of its own.\n' +
   '- "what": what it is and what the passage uses it for, in at most twelve words, from this passage only.\n' +
@@ -885,7 +891,7 @@ function bookOf(subject: StoryGuideSubject): NamesBook {
 export function nonFictionNamesAiStep(): AiStep<StoryGuideSubject> {
   return {
     id: 'names',
-    version: 5,
+    version: 6,
     slot: 'fast',
     dependsOn: ['text'],
     units: (ctx) => textResult(ctx).passages.map((passage) => ({ id: passage.id })),

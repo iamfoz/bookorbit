@@ -70,7 +70,7 @@ describe('non-fiction names prompt', () => {
         .update(NON_FICTION_NAMES_SYSTEM + NON_FICTION_NAMES_SHAPE)
         .digest('hex')
         .slice(0, 16),
-    ).toBe('a45c9e332833cb7d');
+    ).toBe('667006624758f0a8');
   });
 
   it('names every subkind and tells the model to leave notes and citations out', () => {
@@ -89,7 +89,21 @@ describe('non-fiction names prompt', () => {
     expect(NON_FICTION_NAMES_SYSTEM).toContain('the few substances and pieces of apparatus the passage itself is about, about eight more at most');
     expect(NON_FICTION_NAMES_SYSTEM).toContain('it merely mentions or uses in passing: most passages of most books have none to list');
     expect(NON_FICTION_NAMES_SYSTEM).toContain('titled piece of writing or art, never a device or a ship');
+    expect(NON_FICTION_NAMES_SYSTEM).toContain(
+      '  apparatus: a device, instrument, machine or lamp the passage explains, or one with a name of its own',
+    );
+    expect(NON_FICTION_NAMES_SYSTEM).toContain('Never a plain vessel, tube, stand, tool or container that only holds or carries something');
+    expect(NON_FICTION_NAMES_SYSTEM).not.toContain('uses to show something');
     for (const subkind of STORY_GUIDE_SUBKINDS) expect(NON_FICTION_NAMES_SHAPE).toContain(subkind);
+  });
+
+  it('asks for named demonstrations, phrases of the book and unfamiliar words beside the terms and before everyday things', () => {
+    expect(NON_FICTION_NAMES_SYSTEM).toContain('beside those, about four more at most: a demonstration, game, mixture or process');
+    expect(NON_FICTION_NAMES_SYSTEM).toContain('a phrase it makes its own, and an unfamiliar word for something it shows or explains');
+    expect(NON_FICTION_NAMES_SYSTEM).toContain('technical name ("madder", "quern") is what a reader looks up, so choose it before an everyday word');
+    const line = 'The flax is retted in the pond before it is spun.';
+    const { merge } = essayCast({ c1p1: [{ name: 'retted', subkind: 'term', what: 'soaked until the stalk rots' }] }, undefined, [[line]]);
+    expect(merge.entities.map((entity) => entity.name)).toEqual(['retted']);
   });
 
   it('tells the model that a plural or collective noun for people is never a person', () => {
@@ -812,7 +826,7 @@ describe('nonFictionNamesAiStep', () => {
   const results = { text: { book: text } };
 
   it('is the names step of the story pipeline in id, slot and what it reads', () => {
-    expect(step).toMatchObject({ id: 'names', version: 5, slot: 'fast', dependsOn: ['text'] });
+    expect(step).toMatchObject({ id: 'names', version: 6, slot: 'fast', dependsOn: ['text'] });
     expect(step.sequential).toBeUndefined();
     expect(step.units(fakeStepContext(results))).toEqual([{ id: 'c1p1' }, { id: 'c2p1' }]);
   });

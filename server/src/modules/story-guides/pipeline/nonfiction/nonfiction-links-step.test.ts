@@ -778,6 +778,33 @@ describe('checkNonFictionLinks: how a type is shown', () => {
     });
   });
 
+  it('takes no example from "a kind of" said of the example and not of what it would be one of', () => {
+    const kinds = { baize: 'substance', bung: 'apparatus', stopper: 'apparatus' } as const;
+    const example = (text: string, a = 'baize', b = 'bung', quote?: string) => verdict(text, [a, 'example_of', b], kinds, quote);
+    for (const text of [
+      'Bungs are now and then cut from a kind of baize.',
+      'The bung is wrapped in two sorts of coarse green baize.',
+      'A bung may be cut from this species of baize, or from cork.',
+      'The bung is made of a kind of baize stopper.',
+    ]) {
+      expect([text, example(text)]).toEqual([text, 'a kind of a and not of b']);
+    }
+    expect(example('The bung is old. It is a kind of baize.', 'baize', 'bung', 'It is a kind of baize')).toBe('a kind of a and not of b');
+    expect(example('The baize is a kind of baize stopper.', 'baize', 'stopper')).toBe('a kind of a and not of b');
+    for (const text of [
+      'Baize is a kind of bung.',
+      'This kind of baize is a form of bung.',
+      'A stopper of baize is a rare sort of soft bung.',
+      'The bung is common, and an example of this is baize.',
+      'Take a bung, for example baize.',
+      'Many a bung, such as this kind of baize, is soon worn.',
+      'The use of a bung is well seen in the case of baize.',
+      'One of the bungs, baize, is a kind of baize felt.',
+    ]) {
+      expect([text, example(text)]).toEqual([text, 'baize > bung']);
+    }
+  });
+
   it('reads a type from where the two ends stand: "not A but B", an author before a colon, a title of its author, a possessive', () => {
     const result = TRADE.run([
       { a: 'protection', type: 'contrasts_with', b: 'free trade', quote: 'It was not free trade that the towns wanted' },
@@ -956,6 +983,9 @@ describe('checkNonFictionLinks: what a thing is composed of', () => {
     'Glimmer, dried in the sun, consists of tharn and veldrite.',
     'Glimmer\u2014which is a compound of tharn and veldrite\u2014melts early.',
     'The whole mass of glimmer consists of veldrite.',
+    'Veldrite is found in the glimmer, and forms a small part of it.',
+    'The dyers saw the veldrite which was present in the glimmer, making up the best portion of it.',
+    'These, then, are the veldrite that is contained in glimmer, forming a part of it.',
   ];
 
   it('keeps the part the sentence states, first or last of a list', () => {
@@ -1011,6 +1041,11 @@ describe('checkNonFictionLinks: what a thing is composed of', () => {
       'Glimmer is composed of veldrite, or so it was said.',
       'Is glimmer composed of veldrite?',
       'Were glimmer composed of veldrite, it would burn.',
+      'In truth, is glimmer composed of veldrite or of tharn?',
+      'Osk stood by, was glimmer composed of veldrite.',
+      'Veldrite is not present in glimmer, forming a part of it.',
+      'Veldrite is present in glimmer, but forms no part of it.',
+      'Veldrite is present in glimmer, forming no part of it.',
     ]) {
       expect([text, part(text).includes('>')]).toEqual([text, false]);
     }
@@ -1019,6 +1054,11 @@ describe('checkNonFictionLinks: what a thing is composed of', () => {
   it('keeps nothing said of something else than the two', () => {
     for (const text of [
       'The smoke of glimmer consists of veldrite.',
+      'Veldrite is present in glimmer.',
+      'Veldrite is found in glimmer, forming a part of tharn.',
+      'Veldrite is found in glimmer, and forms a part of the whole trade.',
+      'Veldrite is found in glimmer as an element.',
+      'The smoke of veldrite is present in glimmer, forming a part of it.',
       'The jars in the glimmer contain veldrite.',
       'Glimmer consists of the salts of veldrite.',
       'Glimmer is composed of veldrite wax.',
@@ -1055,6 +1095,8 @@ describe('checkNonFictionLinks: what a thing is composed of', () => {
   it('takes what a vessel holds for no part of it, and its own parts for parts', () => {
     expect(part('The kiln contains veldrite.', 'veldrite', 'kiln')).toBe(NOT_SHOWN);
     expect(part('Veldrite is contained in the kiln.', 'veldrite', 'kiln')).toBe(NOT_SHOWN);
+    expect(part('Veldrite is present in the kiln, forming the greater part of it.', 'veldrite', 'kiln')).toBe('no part stated of the two');
+    expect(part('The grate is found in the kiln, forming a part of it.', 'grate', 'kiln')).toBe('grate > kiln');
     expect(part('The kiln contains a grate.', 'grate', 'kiln')).toBe('grate > kiln');
     expect(part('The grate is a part of the kiln.', 'grate', 'kiln')).toBe('grate > kiln');
     const book = { subkinds: { 0: 'apparatus' as const } };
@@ -1127,6 +1169,24 @@ describe('checkNonFictionLinks: two things told apart', () => {
     }
     const ideas = { thrift: 'concept', plenty: 'concept' } as const;
     expect(verdict('Thrift is set against plenty.', ['thrift', 'contrasts_with', 'plenty'], ideas)).toBe('thrift > plenty');
+  });
+
+  it('sets a thing of matter apart only where one sentence names both, which an idea needs no more than its paragraph for', () => {
+    const text =
+      'Osk was tried first. I put the glimmer in contrast with veldrite. The kiln stood by, and thrift was unlike plenty. Greed came later.';
+    const all = { ...kinds, thrift: 'concept', plenty: 'concept', greed: 'concept' } as const;
+    const set = (a: string, b: string, quote: string, book?: Omit<NonFictionLinksBook, 'placement'>) =>
+      verdict(text, [a, 'contrasts_with', b], all, quote, book);
+    const glimmer = 'I put the glimmer in contrast with veldrite';
+    const thrift = 'thrift was unlike plenty';
+    const FAR = 'a side is not named near the quote';
+    expect(set('glimmer', 'veldrite', glimmer)).toBe('glimmer > veldrite');
+    expect(set('osk', 'veldrite', glimmer)).toBe(FAR);
+    expect(set('veldrite', 'osk', glimmer)).toBe(FAR);
+    expect(set('kiln', 'osk', 'The kiln stood by, and thrift was unlike plenty')).toBe(FAR);
+    expect(set('greed', 'plenty', thrift)).toBe('greed > plenty');
+    const greed = Object.keys(all).indexOf('greed');
+    expect(set('greed', 'plenty', thrift, { subkinds: { [greed]: 'substance' } })).toBe(FAR);
   });
 
   it('keeps no contrast the clause denies', () => {
@@ -1262,7 +1322,7 @@ describe('nonFictionLinksAiStep', () => {
   };
 
   it('is the ties step of the story pipeline in id, slot and what it reads', () => {
-    expect(step).toMatchObject({ id: 'ties', version: 5, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
+    expect(step).toMatchObject({ id: 'ties', version: 6, slot: 'fast', dependsOn: ['text', 'names', 'merge', 'review'] });
     expect(step.sequential).toBeUndefined();
     expect(step.units(fakeStepContext(results))).toEqual([{ id: 'c1p1' }, { id: 'c2p1' }]);
     expect(step.units(fakeStepContext({ ...results, names: { c2p1: cast.names.get('c2p1') } }))).toEqual([{ id: 'c2p1' }]);

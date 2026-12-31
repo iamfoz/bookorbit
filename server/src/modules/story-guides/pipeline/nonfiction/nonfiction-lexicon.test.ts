@@ -154,6 +154,17 @@ describe('nonFictionLexicon', () => {
     expect(example(`the chief of the objections to ${B}, ${A}`)).toBe(false);
   });
 
+  it('knows of which end "a kind of" is said, within two words and past no verb', () => {
+    const { a, b } = nonFictionLexicon('en').linkMisread!.kindOf;
+    for (const words of ['a kind of', 'Sorts of the', 'some species of very fine', 'an example of', 'the case of an']) {
+      expect([words, a.test(`${words} ${A}`), b.test(`${words} ${A}`)]).toEqual([words, true, false]);
+      expect([words, a.test(`${words} ${B}`), b.test(`${words} ${B}`)]).toEqual([words, false, true]);
+    }
+    for (const words of ['an example of this is', 'mankind of', 'a kind of very fine green', `a kind of ${B} and`, 'a kind of cloth,']) {
+      expect([words, a.test(`${words} ${A}`)]).toEqual([words, false]);
+    }
+  });
+
   it('knows when the words before a cue deny it, and when a verb after it does', () => {
     const { before, after } = nonFictionLexicon('en').cueDenied!;
     for (const words of ['is not a ', 'was never ', 'is by no means a ', 'far from being a ', "isn't really a ", 'scarcely ever ']) {

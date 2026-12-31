@@ -24,9 +24,9 @@ import type { StoryGuideSubject } from '../story-guide-subject';
 import type { StoryCastEntity, StoryJoin, StoryMergeResult, StoryMergedEntity, StoryReviewGroup, StoryReviewResult } from '../story-guide.types';
 import type { TextStepResult } from '../text-step';
 import { nonFictionCastLexicon, type NonFictionCastLexicon } from './nonfiction-cast-lexicon';
-import { wordBesidePhrase, type NonFictionCastMergeResult } from './nonfiction-merge-step';
+import { wordBesidePhrase, writtenAloneIn, type NonFictionCastMergeResult } from './nonfiction-merge-step';
 import { closeSpelling, descriptionsAgree, kinIn, ofAPlace, sameFirstName, twoLetterSpelling } from './nonfiction-namesakes';
-import { IDEA_LIKE_SUBKINDS, type NonFictionApartPair } from './nonfiction.types';
+import { IDEA_LIKE_SUBKINDS, isIdeaLike, type NonFictionApartPair } from './nonfiction.types';
 
 /** Any change to it bumps the step's version. */
 export const NON_FICTION_REVIEW_SYSTEM =
@@ -313,6 +313,56 @@ function apart(a: StoryMergedEntity, b: StoryMergedEntity, evidence: JoinEvidenc
 }
 
 /**
+ * The joined ideas, substances and apparatus each under the member whose name the book writes most outside longer names;
+ * the story review takes the member most passages list. That member becomes the entity, since lines, profiles and the
+ * assembly all name it by its `id`, and the one it replaces joins it where the two were joined. Only a member of the
+ * group's first join takes over, so that every join stays where it was, and only when the reader has met its own name by
+ * then, so that no name is shown early.
+ */
+function byUsualName(
+  cast: readonly StoryCastEntity[],
+  joins: readonly StoryJoin[],
+  merge: StoryMergeResult,
+  text: Pick<TextStepResult, 'passages'>,
+  bySpan: (a: StoryJoin['at'], b: StoryJoin['at']) => number,
+): { cast: StoryCastEntity[]; joins: StoryJoin[] } {
+  const { entities } = merge;
+  const subkinds = (merge as Partial<NonFictionCastMergeResult>).subkinds ?? {};
+  const joinOf = new Map(joins.map((join) => [join.member, join]));
+  const order = passageOrder(text);
+  const heads = new Map<number, number>();
+  let written: ((name: string) => number) | undefined;
+  for (const { id, members } of cast) {
+    if (members.length < 2 || !members.every((member) => isIdeaLike(entityKind(entities[member]), subkinds[member]))) continue;
+    const others = members.filter((member) => member !== id);
+    const first = others.map((member) => joinOf.get(member)!.at).sort(bySpan)[0];
+    const met = others.filter((member) => {
+      const own = entities[member].names.find((name) => name.key === nameKey(entities[member].name));
+      return bySpan(joinOf.get(member)!.at, first) === 0 && own !== undefined && bySpan(own.at, first) <= 0;
+    });
+    written ??= writtenAloneIn(
+      text.passages,
+      entities.flatMap((entity) => entity.names.map((name) => name.key)),
+    );
+    const uses = new Map([id, ...met].map((member) => [member, written!(entities[member].name)]));
+    const usual = [...uses.keys()].reduce((best, member) => (uses.get(member)! > uses.get(best)! ? member : best));
+    if (usual !== id) heads.set(id, usual);
+  }
+  return {
+    cast: cast.map((entity) => {
+      const id = heads.get(entity.id);
+      if (id === undefined) return entity;
+      const others = entity.members.filter((member) => member !== id);
+      return { ...entity, id, members: [id, ...others.sort((a, b) => order.get(entities[a].first)! - order.get(entities[b].first)! || a - b)] };
+    }),
+    joins: joins.map((join) => {
+      const into = heads.get(join.into);
+      return into === undefined ? join : { ...join, into, member: join.member === into ? join.into : join.member };
+    }),
+  };
+}
+
+/**
  * The story review's joins, which need name evidence, over the non-fiction groups, then held to what
  * a book that cites people by surname needs. An answer that walks down the list is thrown away
  * whole, and an oversized group (see `oversizedGroup`) on its own. A person whose join the names do
@@ -321,7 +371,8 @@ function apart(a: StoryMergedEntity, b: StoryMergedEntity, evidence: JoinEvidenc
  * passage's other names join them and the review did not list them together. People the merge kept
  * apart stay apart, and so do two whom a passage or their full names tell apart (see `twoPeople`).
  * All are listed in `undone`. Substances and apparatus are held to what ideas are and join them. Then entries are joined whom a given name or a near spelling shows to be
- * one, which `added` lists.
+ * one, which `added` lists. Last, a joined idea, substance or piece of apparatus goes by the name the book
+ * writes most (see `byUsualName`).
  */
 export function applyNonFictionReview(
   answered: readonly unknown[],
@@ -461,14 +512,15 @@ export function applyNonFictionAnswers(
     if (entityKind(entities[a]) !== 'character' || entityKind(entities[b]) !== 'character') continue;
     if (nearSpelling(ownWords(entities[a].name, lexicon), ownWords(entities[b].name, lexicon)) && evidence.borneOut(a, b)) unite(a, b, 'spelling');
   }
-  joins.sort((a, b) => bySpan(a.at, b.at) || a.member - b.member);
+  const named = byUsualName(cast, joins, plain, text, bySpan);
+  named.joins.sort((a, b) => bySpan(a.at, b.at) || a.member - b.member);
   const firstOrder = (id: number) => order.get(entities[id].first)!;
-  cast.sort((a, b) => Math.min(...a.members.map(firstOrder)) - Math.min(...b.members.map(firstOrder)) || a.id - b.id);
+  named.cast.sort((a, b) => Math.min(...a.members.map(firstOrder)) - Math.min(...b.members.map(firstOrder)) || a.id - b.id);
   const joined = new Set(added.map(({ member }) => member));
   const stillApart = undone.filter(({ member, into }) => holding(member) !== holding(into));
   return {
     groups: answeredGroups,
-    joins,
+    joins: named.joins,
     blocked: [
       ...base.blocked.filter(({ id }) => !joined.has(id)),
       ...stillApart.map(({ member }) => ({
@@ -476,7 +528,7 @@ export function applyNonFictionAnswers(
         reason: entityKind(entities[member]) === 'idea' ? ('no-name-link' as const) : ('another-person' as const),
       })),
     ],
-    cast: cast.map((entity) => ({
+    cast: named.cast.map((entity) => ({
       ...entity,
       name: merge.entities[entity.id].name,
       kind: entity.kind === 'idea' ? entityKind(merge.entities[entity.id]) : entity.kind,
@@ -504,7 +556,7 @@ export function nonFictionReviewAiStep(): AiStep<StoryGuideSubject> {
   const logger = new Logger('StoryGuidePipeline');
   return {
     id: 'review',
-    version: 6,
+    version: 7,
     slot: 'careful',
     dependsOn: ['text', 'merge'],
     units: () => [{ id: 'cast' }],

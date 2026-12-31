@@ -109,6 +109,8 @@ export interface NonFictionLinkMisread {
   contrastSure: RegExp;
   /** What parts the two of a pair. */
   pairJoin: RegExp;
+  /** The end that "a kind of", "an example of" and the like is said of, by its mark. */
+  kindOf: { a: RegExp; b: RegExp };
   /** One thing put together with another, which makes neither a part of the other. */
   joined: RegExp;
   /** The word for a contrast where what it is between is not said ("the distinction corresponds to"). */
@@ -377,6 +379,15 @@ const EN_WRITTEN = 'written|composed|penned|drafted|authored';
 const EN_CONTRAST_NOUN = '(?:contrast|opposition|distinction|difference|struggle|conflict|antagonism|tension)s?';
 /** The second of two things told apart, up to what is said of them. */
 const EN_LAST_OF_PAIR = `(?:(?!(?:is|are|was|were|has|have|had|in|by|as|for|with|when|where|while|which)${WORD_EDGE})[^\\s.;:!?\u2013\u2014]+\\s*)+`;
+/** A word of a list that is no preposition, verb of being, negation or start of a clause. */
+const EN_PLAIN =
+  `(?!(?:${EN_PREPOSITIONS}|by|into|than|as|like|and|or|but|except|save|without|not|no|none|nothing|never|neither|nor|hardly|scarcely|that|which|who|whom|whose|what|when|where|while|if|because|` +
+  `is|are|was|were|be|been|being|has|have|had|do|does|did|may|might|can|could|will|would|shall|should|must|it|they|we|you|he|she|I)${WORD_EDGE})[\\p{L}][\\p{L}'-]*`;
+const EN_THIS_OR_A = '(?:an?|the|this|that|these|those|some)';
+/** Not "such as this kind of A", which gives A as the example, nor "in the case of A", which only turns to it. */
+const EN_KIND_OF =
+  `${WORD_EDGE}(?<!${WORD_EDGE}(?:such\\s+as|namely,?|for\\s+(?:example|instance),?)\\s+(?:${EN_THIS_OR_A}\\s+)?)` +
+  `(?:kinds?|forms?|sorts?|types?|species|examples?|instances?|(?<!${WORD_EDGE}in\\s+(?:${EN_THIS_OR_A}\\s+)?)cases?)\\s+of\\s+(?:${EN_PLAIN}\\s+){0,2}`;
 const EN_LINK_MISREAD: NonFictionLinkMisread = {
   writtenBy: new RegExp(
     `${WORD_EDGE}(?:${EN_WRITTEN}|${EN_WRITING})\\s+(?:(?!by${WORD_EDGE})[\\p{L}\\p{N}'-]+\\s+){0,5}by\\s+(?<who>(?:[^\\s.;:!?]+\\s*){1,8})`,
@@ -405,6 +416,7 @@ const EN_LINK_MISREAD: NonFictionLinkMisread = {
   contrastFrom: new RegExp(`${WORD_EDGE}differ(?:s|ed|ing)?\\s+(?:[^\\s.;:!?]+\\s+){0,6}?from\\s+(?<other>${EN_LAST_OF_PAIR})`, 'iu'),
   contrastSure: cue(`contrast${W}|opposed|opposites?|opposition|unlike|versus|rather than|instead of|antagonis${W}|incompatib${W}|at variance`),
   pairJoin: /\s+(?:and|from)\s+/iu,
+  kindOf: { a: new RegExp(EN_KIND_OF + LINK_END_A, 'iu'), b: new RegExp(EN_KIND_OF + LINK_END_B, 'iu') },
   joined: cue('(?:combined|mixed|united|alloyed|mingled|blended|joined|compounded) (?:together )?with'),
   contrastAlone: new RegExp(`${WORD_EDGE}${EN_CONTRAST_NOUN}${WORD_EDGE}(?!\\s+(?:between|from|to|with)${WORD_EDGE})`, 'giu'),
   pointsBack: cue('each other|one another|it|its|this|that|these|those|them|they|he|she|him|her|former|latter|both|two'),
@@ -456,10 +468,6 @@ const EN_UNIT =
 const EN_ADVERB =
   '(?:also|always|all|alike|each|itself|themselves|then|therefore|thus|indeed|in\\s+fact|now|too|likewise|only|merely|simply|chiefly|mainly|mostly|largely|principally|essentially|entirely|wholly|' +
   'partly|really|usually|generally|commonly|ordinarily|solely|exclusively)';
-/** A word of a list that is no preposition, verb of being, negation or start of a clause. */
-const EN_PLAIN =
-  `(?!(?:${EN_PREPOSITIONS}|by|into|than|as|like|and|or|but|except|save|without|not|no|none|nothing|never|neither|nor|hardly|scarcely|that|which|who|whom|whose|what|when|where|while|if|because|` +
-  `is|are|was|were|be|been|being|has|have|had|do|does|did|may|might|can|could|will|would|shall|should|must|it|they|we|you|he|she|I)${WORD_EDGE})[\\p{L}][\\p{L}'-]*`;
 const EN_LISTED_WORD = `(?:${EN_PLAIN}|\\d[\\d.,/]*[\u00BC-\u00BE\u2150-\u215E]?|[\u00BC-\u00BE\u2150-\u215E])`;
 /** "only 1 pint of", "4 pints, or 4 parts, of", "from 3 to 4 per cent. of", "a great deal of". */
 const EN_QUANTITY = `(?:(?:from|about|over|under)\\s+)?(?:\\d[\\d.,/]*\\s+(?:to|or|and)\\s+)?(?:${EN_LISTED_WORD}\\s+){0,4}${EN_UNIT}(?:,?\\s+or\\s+(?:${EN_NUMBER}\\s+)${EN_UNIT})?(?:\\s+by\\s+(?:weight|volume|bulk|measure))?,?\\s+of\\s+`;
@@ -503,6 +511,8 @@ const EN_NOT_LISTED = `(?<!(?:,|${WORD_EDGE}(?:and|or))\\s+(?:${EN_ARTICLE}\\s+)
 const EN_A_PART_OF =
   `(?:(?:an?|the|${EN_NUMBER}|of|${EN_ADVERB})\\s+){0,3}(?:${EN_PLAIN}\\s+){0,2}${EN_PART_NOUN}(?:\\s+and\\s+${EN_PLAIN})?\\s+(?:of|(?<=(?:constituent|component|ingredient|element)s?\\s+)in)\\s+` +
   `(?:${EN_ARTICLE}\\s+)?{b}${EN_NAME_ENDS}`;
+/** What makes of a thing in another a part of it: ", forming a part of it". */
+const EN_AS_A_PART = `,?\\s+(?:and\\s+)?(?:form|mak|constitut)(?:ing|es|s|ed)?(?:\\s+up)?\\s+(?:${EN_PLAIN}\\s+){0,5}${EN_PART_NOUN}\\s+of\\s+(?:it|them)${WORD_EDGE}`;
 const EN_PART_OF_STATED = [
   `${EN_WHOLE}(?:${EN_BE}${EN_KIND_OF_THING}|${EN_FOUND_TO}\\s+be|,(?:\\s+being)?|\\s+as(?:\\s+being)?)\\s+${EN_MADE_UP}\\s+${listedLast('{a}')}`,
   `${EN_WHOLE}(?:(?:\\s+${EN_ADVERB},?)*\\s+(?:consist(?:s|ed)?)|${EN_FOUND_TO}\\s+consist|(?:${EN_BE}${EN_KIND_OF_THING}|,|\\s+as)\\s+consisting)(?:\\s+${EN_ADVERB})?\\s+of\\s+${listedLast('{a}')}`,
@@ -512,6 +522,7 @@ const EN_PART_OF_STATED = [
   `(?<!${WORD_EDGE}(?:this|that|these|those|my|our|your|his|her|some|few|many|most|certain|any|another|one)\\s+(?:${EN_PLAIN}\\s+)?)${EN_WHOLE}(?<holds>(?:\\s+${EN_ADVERB},?)*\\s+contains?|${EN_FOUND_TO}\\s+contain)` +
     `(?:,?\\s+(?:in|besides|beside|among|with)\\s+[^,.;:!?\\u2013\\u2014]{1,60},)?(?:\\s+not\\s+(?:only|merely))?\\s+${listedLast('{a}')}`,
   `${asSubject('{a}')}(?:,?\\s+(?:which|that))?${EN_BE}\\s+(?<holds>contained)\\s+in\\s+(?:${EN_ARTICLE}\\s+)?{b}${EN_NAME_ENDS}`,
+  `${asSubject('{a}')}(?:,?\\s+(?:which|that))?${EN_BE}\\s+(?<holds>contained|present|found)\\s+in\\s+(?:${EN_ARTICLE}\\s+)?{b}${EN_NAME_ENDS}${EN_AS_A_PART}`,
   `${asSubject('{a}')}${EN_AND_OTHERS}${EN_ASIDE}(?:${EN_BE}|(?:\\s+${EN_ADVERB},?)*\\s+(?:becomes?|became|forms?|formed|constitutes?|makes?|made))\\s+${EN_A_PART_OF}`,
   `${EN_NOT_LISTED}${asSubject('{a}')},\\s+${EN_A_PART_OF}(?!,?\\s+(?:and|or)\\s)`,
   `(?:${WORD_EDGE}(?:${EN_PLAIN}\\s+){0,2}${EN_PARTS}\\s+of\\s+(?:${EN_ARTICLE}\\s+)?{b}|{b}'s\\s+(?:${EN_PLAIN}\\s+){0,2}${EN_PARTS}|{b}\\s+(?:has|have|had)\\s+(?:${EN_PLAIN}\\s+){0,3}${EN_PARTS})` +
@@ -531,12 +542,14 @@ const EN_CONTRAST_STATED = [
   `${asSubject('{a}')}${EN_ASIDE}${EN_BE}\\s+(?:an?\\s+)?(?:(?:very|quite|altogether|${EN_IN_FULL})\\s+)?(?:(?:different|distinct)(?:\\s+(?:things?|body|bodies|substances?|matters?))?|distinguished|distinguishable)\\s+from\\s+${EN_THE}{b}${EN_NAME_ENDS}`,
   `${asSubject('{a}')}\\s+and\\s+${EN_THE}{b}\\s+(?:${EN_IN_FULL}\\s+)?differ${WORD_EDGE}`,
 ];
+/** "This, then, is the X" asks nothing, though the verb stands before the name. */
+const EN_THIS_THEN = `${WORD_EDGE}(?:this|that|these|those|here|there),\\s+(?:then|therefore|now|too|again|indeed),\\s+`;
 const EN_LINK_DOUBTED: NonFictionLexicon['linkDoubted'] = {
   part_of: {
     before: new RegExp(
       `${EN_PERSONS.doubted.source}|${WORD_EDGE}(?:(?:held|holds?|taught|teach(?:es)?|says?|said|opinion|theory|notion|idea)\\s+that|believ${W}|suppos${W}|imagin${W}|fanc(?:y|ied)|assum${W}|assert${W}|` +
         `maintain${W}|suspect${W}|den(?:y|ies|ied)|think${W}|thought|false|untrue|wrong|error|mistak${W}|once|formerly|until|ought|should)${WORD_EDGE}|` +
-        `(?:^|[;:,])\\s*(?:(?:and|but|so)\\s+)?(?:were|was|is|are|does|do|did|had)\\s+(?:${EN_ARTICLE}\\s+)?[${LINK_END_A}${LINK_END_B}](?!\\s*,)`,
+        `(?:^|[;:,])\\s*(?:(?:and|but|so)\\s+)?(?<!${EN_THIS_THEN})(?:were|was|is|are|does|do|did|had)\\s+(?:${EN_ARTICLE}\\s+)?[${LINK_END_A}${LINK_END_B}](?!\\s*,)`,
       'iu',
     ),
     after: new RegExp(`${EN_PERSONS.doubtedAfter.source}|^[^.!]*\\?`, 'iu'),

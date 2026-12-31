@@ -69,6 +69,12 @@ export interface NonFictionCastLexicon {
   listedThing: RegExp | null;
   /** The same for a sort that is one only where the thing has a name of its own: a "vessel" is a ship or a pot. */
   listedNamedThing: RegExp | null;
+  /** "jar", "tubes", "stopper": what only holds, carries or closes something. Never a word that is also a main part of a machine or an object of study ("cylinder", "plate"). */
+  vessels: ReadonlySet<string>;
+  /** "glass", "tin": what a plain vessel is made of; none of them is a vessel by itself. */
+  vesselMaterials: ReadonlySet<string>;
+  /** "large", "bent": words that make another name of a vessel no less plain. */
+  vesselShapes: ReadonlySet<string>;
   /** What a description says of a titled work: what sort of writing or art it is, or whose; null without words. */
   titledWork: RegExp | null;
   /** Right after a title, who it is by; null without words. */
@@ -224,6 +230,18 @@ const listedThing = (sorts: string) =>
       `${eitherCase(sorts)}s?(?=[,.;]|$|\\s+(?:of|in|on|at|that|which|whose|so|he|she|they|it|many|the|a|named|called|listed|\\p{Lu}|${WORD_CHAR}+(?:ed|ing)\\s))`,
     'u',
   );
+/**
+ * Household and workshop words for containers, pipes, what closes them and what they stand on. Left out are words
+ * that are as often something a book explains: "cylinder", "barrel", "plate", "frame", "table", "cup", "valve", "tank".
+ */
+const EN_VESSELS =
+  'bag basin basket bottle bowl box bucket cask container dish flask jar jug pail pan phial pot sack tray tub vessel vial ' +
+  'hose pipe tube cover lid plug spout stopcock stopper tap board bracket clamp holder hook rack shelf stand';
+const EN_VESSEL_MATERIALS = 'brass cardboard copper earthen earthenware glass indiarubber iron leather metal paper rubber steel tin wood wooden zinc';
+const EN_VESSEL_SHAPES = 'bent big closed curved empty flat full large little long narrow open round short small straight tall thick thin wide';
+/** The words and their plurals. */
+const withPlurals = (list: string) =>
+  words(list.replace(/\S+/gu, (word) => `${word} ${word.endsWith('f') ? `${word.slice(0, -1)}ves` : word + (/(?:x|sh)$/u.test(word) ? 'es' : 's')}`));
 const EN_HOLDER = '(?<holder>\\p{Lu}[\\p{L}.-]*(?:\\s+\\p{Lu}[\\p{L}.-]*){0,3})';
 
 const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
@@ -297,6 +315,9 @@ const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
   clauseWords: words('who whom whose which that when where while with from in at on to and or is was named called'),
   listedThing: listedThing(EN_LISTED_SORTS),
   listedNamedThing: listedThing('vessel'),
+  vessels: withPlurals(EN_VESSELS),
+  vesselMaterials: words(EN_VESSEL_MATERIALS),
+  vesselShapes: words(EN_VESSEL_SHAPES),
   titledWork: new RegExp(
     `(?<!${WORD_CHAR})(?:${eitherCase(EN_TITLED_SORTS)}s?(?!${WORD_CHAR})|(?:[Ww]ritten|[Pp]ainted|[Cc]omposed|[Pp]ublished|[Aa]uthor)(?!${WORD_CHAR})|by\\s+\\p{Lu}|\\p{Lu}[\\p{L}.-]*['\u2019]s?\\s)`,
     'u',
@@ -335,6 +356,9 @@ const NONE: Omit<NonFictionCastLexicon, 'language'> = {
   clauseWords: new Set(),
   listedThing: null,
   listedNamedThing: null,
+  vessels: new Set(),
+  vesselMaterials: new Set(),
+  vesselShapes: new Set(),
   titledWork: null,
   titleBy: null,
   alsoCalled: null,

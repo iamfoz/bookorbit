@@ -8,8 +8,10 @@ import {
   PASSAGE_IDEAS,
   mergeNonFictionNames,
   nonFictionMergeAiStep,
+  plainVessel,
   wordBesidePhrase,
   wordingKey,
+  writtenAloneIn,
   type NonFictionCastMergeResult,
 } from './nonfiction-merge-step';
 import type { NonFictionMergeResult } from './nonfiction.types';
@@ -497,6 +499,76 @@ describe('substances and apparatus', () => {
     expect(over.dropped.map((item) => item.reason)).toEqual(['over-quota', 'over-quota']);
   });
 
+  /** Why a thing one passage lists, and names twice, is left out, or null. */
+  const leftOut = (name: string, more: Partial<Listed> = {}, text = `The ${name} is full. The ${name} is old.`, language = 'en') =>
+    book([[text, [{ name, subkind: 'apparatus', what: 'Holds the brine', ...more }]]], language).dropped[0]?.reason ?? null;
+
+  it('drops a plain vessel or fitting, alone or with what it is made of, however often a passage writes it', () => {
+    for (const name of ['jug', 'pails', 'wooden box', 'copper pan', 'card-board box', 'earthen-ware jug', 'shelves'])
+      expect(leftOut(name), name).toBe('plain-vessel');
+    expect(leftOut('jug', {}, 'The jug is full. '.repeat(40))).toBe('plain-vessel');
+    expect(leftOut('jug', { subkind: 'substance' })).toBe('plain-vessel');
+  });
+
+  it('keeps a vessel with a word of its own, a bare material, and a word that is as often something to explain', () => {
+    for (const name of ['Marsh jug', 'brine pan', 'bell-jug', 'copper', 'glass', 'cylinder', 'copper plate', 'cup', 'large jug'])
+      expect(leftOut(name), name).toBeNull();
+  });
+
+  it('keeps a plain vessel the book defines or marks as a term, or that a passage calls an idea or by another name of its own', () => {
+    expect(leftOut('basket', { definition: 'a measure of forty herrings' }, 'A basket is a measure of forty herrings.')).toBeNull();
+    expect(leftOut('basket', {}, 'It is what is called a basket. The basket is full.')).toBeNull();
+    expect(leftOut('basket', { subkind: 'concept' })).toBeNull();
+    const called = (alias: string) => leftOut('jug', { aliases: [alias] }, `The jug is full, and the ${alias} is old.`);
+    expect(called('Marsh jug')).toBeNull();
+    expect(called('large glass jug')).toBe('plain-vessel');
+  });
+
+  it('keeps a plain vessel a quarter of the passages list, three at least: the book is about it', () => {
+    const pots = (listed: number, count: number) =>
+      book([
+        ...Array.from({ length: listed }, (): readonly [string, Listed[]] => ['The pot is old.', [{ name: 'pot', subkind: 'apparatus' }]]),
+        ...Array.from({ length: count - listed }, (): readonly [string, Listed[]] => ['The pot is old.', []]),
+      ]).dropped.map((item) => item.reason);
+    expect(pots(3, 12)).toEqual([]);
+    expect(pots(3, 13)).toEqual(['plain-vessel']);
+    expect(pots(2, 4)).toEqual(['plain-vessel']);
+  });
+
+  it('takes the name of a dropped plain vessel off the entries that also go by it', () => {
+    const one = (name: string): Listed => ({ name, aliases: ['jug'], subkind: 'apparatus' });
+    const { entities, dropped } = book([
+      ['The Marsh ware is old. One jug leaks.', [one('Marsh ware')]],
+      ['The Fen urn is old. One jug leaks.', [one('Fen urn')]],
+      ['The jug is full.', [{ name: 'jug', subkind: 'apparatus' }]],
+    ]);
+    expect(dropped.map((item) => [item.name, item.reason])).toEqual([['jug', 'plain-vessel']]);
+    expect(entities.map((entity) => entity.names.map((name) => name.text))).toEqual([['Marsh ware'], ['Fen urn']]);
+  });
+
+  it('drops no vessel from a book in another language, whose words it does not know', () => {
+    expect(leftOut('jug', {}, undefined, 'de')).toBeNull();
+    expect(plainVessel('jug', nonFictionCastLexicon('de'))).toBe(false);
+  });
+
+  it('gives the place of a plain vessel in a crowded passage to a word less used', () => {
+    const rare = Array.from({ length: PASSAGE_IDEAS }, (_, index) => `${'abcdefghijkl'[index]}orrel salt`);
+    const merge = book([
+      [
+        ['jug', 'jug', ...rare].map((name) => `The ${name} is old.`).join(' '),
+        ['jug', ...rare].map((name): Listed => ({ name, subkind: name === 'jug' ? 'apparatus' : 'substance' })),
+      ],
+    ]);
+    expect(merge.dropped.map((item) => [item.name, item.reason])).toEqual([['jug', 'plain-vessel']]);
+    expect(merge.entities.map((entity) => entity.name)).toEqual(rare);
+  });
+
+  it('counts a name outside the longer names that have it', () => {
+    const passages = essayCast({}, undefined, [['Slate and slate-dust. Slate!'], ['Grey slate, slate.']]).text.passages;
+    expect(writtenAloneIn(passages, ['slate', 'slate-dust', 'grey slate'])('slate')).toBe(3);
+    expect(writtenAloneIn(passages, ['slate'])('slate')).toBe(5);
+  });
+
   it('drops a vessel with a name of its own as a ship, and keeps one that is a pot', () => {
     const vessel = (name: string, subkind = 'concept') => {
       const { entities, dropped } = book([[`Then ${name} was filled.`, [{ name, subkind, what: 'Vessel of the brewers' }]]]);
@@ -561,7 +633,7 @@ describe('nonFictionMergeAiStep', () => {
   it('is the merge step of the story pipeline in id, slot and what it reads, and runs the non-fiction merge', async () => {
     const step = nonFictionMergeAiStep();
     const { text, names, merge } = essayCast();
-    expect(step).toMatchObject({ id: 'merge', version: 6, slot: null, dependsOn: ['text', 'names'] });
+    expect(step).toMatchObject({ id: 'merge', version: 7, slot: null, dependsOn: ['text', 'names'] });
     const ctx = fakeStepContext({ text: { book: text }, names: Object.fromEntries(names) });
     expect(step.units(ctx)).toEqual([{ id: 'book' }]);
     expect(step.fingerprint(ctx, { id: 'book' })).toBe(step.fingerprint(ctx, { id: 'book' }));
