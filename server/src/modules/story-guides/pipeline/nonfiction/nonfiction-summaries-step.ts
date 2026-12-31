@@ -137,10 +137,30 @@ export const NON_FICTION_SUMMARY_LOOK_SYSTEM =
   'Answer with JSON only: {"statements": [{"number": <number>, "statement": "<statement>", "says": "<what the passage says>", ' +
   '"verdict": "<verdict>", "correction": "<correction>"}]}';
 
-/** What the look at a correction is told besides: a whole sentence is judged there, by a passage that bears on one fault. Any change to it bumps the step's version. */
-export const NON_FICTION_SUMMARY_JUDGE_RULE =
-  'A statement here may say more than its passage covers: what the passage says nothing of counts neither for it nor against it. It is ' +
-  'contradicted if any part of it conflicts with the passage, however much else in it is right.\n';
+/**
+ * Whether a corrected sentence still has its fault. It is told the fault, unlike a second look: a
+ * whole sentence judged only by a passage that covers a part of it comes out as "not found", wrong or
+ * not. Any change to it bumps the step's version.
+ */
+export const NON_FICTION_SUMMARY_JUDGE_SYSTEM =
+  'Between <summary> tags stands a short summary of one stretch of a non-fiction book. Some of its sentences, or clauses of one, had a ' +
+  'fault and were written again. Under the summary stands each of them as it is now, numbered, with the fault it had, what is so instead ' +
+  'and the passage of the stretch that shows it. Some still have the fault: find out which. The summary only shows who or what a "he", ' +
+  '"her" or "it" in a sentence is, and what stands beside it.\n' +
+  'For each give three things, in this order:\n' +
+  '- "number": its number;\n' +
+  '- "now": what the sentence as it is now says on the matter of the fault, in plain words, with each person and thing in it named: who ' +
+  'or what does it, and to whom or what. Take it from the sentence itself, not from what is so. Where it no longer speaks of that, say so;\n' +
+  '- "verdict": "wrong" or "right", in these English words.\n' +
+  'It is wrong when what you wrote under "now":\n' +
+  '- still says the fault, be it in other words, or with only the words around it changed;\n' +
+  '- cannot be right together with what is so or with the passage: another person, thing, number or date, a relation turned round, a ' +
+  '"not" lost or added;\n' +
+  '- contradicts itself or makes no sense.\n' +
+  'It is right when the fault is gone, be it put right or left out. Leaving out, shortening and rewording are no error. Whatever else ' +
+  'the sentence says is not in question, and that the passage does not mention it is no fault. Never use what you know of the subject ' +
+  'from elsewhere.\n' +
+  'Answer with JSON only: {"sentences": [{"number": <number>, "now": "<what it says now>", "verdict": "<verdict>"}]}';
 
 const STATEMENT_FIELDS = ['clause', 'statement', 'quote', 'verdict', 'correction'] as const;
 
@@ -170,6 +190,23 @@ export const NON_FICTION_SUMMARY_CORRECTION_SCHEMA: NonNullable<AiStepRequest['s
         type: 'object',
         properties: { number: { type: 'integer' }, sentence: { type: 'string' } },
         required: ['number', 'sentence'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['sentences'],
+  additionalProperties: false,
+};
+
+export const NON_FICTION_SUMMARY_JUDGE_SCHEMA: NonNullable<AiStepRequest['schema']> = {
+  type: 'object',
+  properties: {
+    sentences: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { number: { type: 'integer' }, now: { type: 'string' }, verdict: { type: 'string' } },
+        required: ['number', 'now', 'verdict'],
         additionalProperties: false,
       },
     },
@@ -313,27 +350,10 @@ export function nonFictionSummaryCheckRequest(
   };
 }
 
-/** What a look judges: a statement of the summary, or a corrected sentence of it, and the passage it rests on. */
+/** What a second look judges: a statement of the summary, and the passage it rests on. */
 export interface SummaryLook {
   text: string;
   passage: string;
-}
-
-function lookRequest(
-  system: string,
-  summary: string,
-  looks: readonly SummaryLook[],
-  lexicon: StoryLexicon,
-  authors: readonly string[],
-): AiStepRequest {
-  const items = looks.map(({ text, passage }, index) => `${index + 1}. statement: ${text}\n   passage: ${passage}`);
-  return {
-    system: writingIn(withRule(system, speakerRule(authors, lexicon)), lexicon, 'every statement, what the passage says and every correction'),
-    user: `<summary>\n${summary}\n</summary>\n\n${items.join('\n\n')}`,
-    schema: NON_FICTION_SUMMARY_LOOK_SCHEMA,
-    maxOutputTokens: SUMMARIES_MAX_OUTPUT_TOKENS,
-    effort: 'medium',
-  };
 }
 
 /** One request to judge statements against their passages, the summary shown for what its pronouns stand for. */
@@ -343,24 +363,52 @@ export function nonFictionSummaryLookRequest(
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
   authors: readonly string[] = [],
 ): AiStepRequest {
-  return lookRequest(NON_FICTION_SUMMARY_LOOK_SYSTEM, summary, looks, lexicon, authors);
+  const items = looks.map(({ text, passage }, index) => `${index + 1}. statement: ${text}\n   passage: ${passage}`);
+  return {
+    system: writingIn(
+      withRule(NON_FICTION_SUMMARY_LOOK_SYSTEM, speakerRule(authors, lexicon)),
+      lexicon,
+      'every statement, what the passage says and every correction',
+    ),
+    user: `<summary>\n${summary}\n</summary>\n\n${items.join('\n\n')}`,
+    schema: NON_FICTION_SUMMARY_LOOK_SCHEMA,
+    maxOutputTokens: SUMMARIES_MAX_OUTPUT_TOKENS,
+    effort: 'medium',
+  };
 }
 
-/** The same for corrected sentences, each whole beside the passage of one fault it had, the new summary shown. */
+/** What was wrong in a sentence, what is so instead, and the passage that shows it. */
+export interface SummaryFault {
+  statement: string;
+  correction: string;
+  passage: string;
+}
+
+/** One request to judge whether corrected sentences still have a fault, each once per fault it had, the new summary shown. */
 export function nonFictionSummaryJudgeRequest(
   summary: string,
-  looks: readonly SummaryLook[],
+  corrected: readonly (SummaryFault & { text: string })[],
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
   authors: readonly string[] = [],
 ): AiStepRequest {
-  return lookRequest(withRule(NON_FICTION_SUMMARY_LOOK_SYSTEM, NON_FICTION_SUMMARY_JUDGE_RULE), summary, looks, lexicon, authors);
+  const items = corrected.map(
+    ({ text, statement, correction, passage }, index) =>
+      `${index + 1}. sentence: ${text}\n   fault it had: ${statement}\n   what is so: ${correction}\n   passage: ${passage}`,
+  );
+  return {
+    system: writingIn(withRule(NON_FICTION_SUMMARY_JUDGE_SYSTEM, speakerRule(authors, lexicon)), lexicon, 'what each sentence says now'),
+    user: `<summary>\n${summary}\n</summary>\n\n${items.join('\n\n')}`,
+    schema: NON_FICTION_SUMMARY_JUDGE_SCHEMA,
+    maxOutputTokens: SUMMARIES_MAX_OUTPUT_TOKENS,
+    effort: 'medium',
+  };
 }
 
 /** A sentence or clause of a summary to be put right, with all that is wrong in it. */
 export interface SummaryCorrection {
   text: string;
   maxWords: number;
-  faults: readonly { statement: string; correction: string; passage: string }[];
+  faults: readonly SummaryFault[];
 }
 
 /** The one request to put wrong sentences right. It sees the stretch only through the passages round the quotes. */
@@ -576,6 +624,8 @@ export function knowingAuthors(names: LineNames, authors: readonly string[]): Li
 
 export type SummaryVerdict = 'supported' | 'contradicted' | 'not found';
 
+export type SummaryJudgement = 'right' | 'wrong';
+
 /** A statement the check called contradicted. */
 export interface SummaryObjection {
   /** The words of the summary the wrong statement stands in; they may hold a right one too. */
@@ -591,8 +641,8 @@ export interface CheckedObjection extends SummaryObjection {
   clauseFound: boolean;
   /** What the second look says of the statement; null when it was not asked. */
   second: SummaryVerdict | 'missing' | null;
-  /** What the look at the correction of its sentence says, by its passage; null when it was not asked. */
-  rewrite: SummaryVerdict | 'missing' | null;
+  /** Whether the correction of its sentence was judged to be rid of it; null when it was not asked. */
+  rewrite: SummaryJudgement | 'missing' | null;
   /** Whether it was acted on. */
   used: boolean;
 }
@@ -681,6 +731,14 @@ export function readSummaryLook(reply: string, count: number): Map<number, { ver
   return byNumber(listOf(reply, 'statements'), count, (item) => {
     const verdict = verdictOf(item.verdict);
     return verdict && { verdict, correction: textField(item.correction) };
+  });
+}
+
+/** Whether each corrected sentence is right now, by its number. */
+export function readSummaryJudgements(reply: string, count: number): Map<number, SummaryJudgement> | null {
+  return byNumber(listOf(reply, 'sentences'), count, ({ verdict }) => {
+    const word = typeof verdict === 'string' ? verdict.toLowerCase().replace(/[^a-z]/gu, '') : '';
+    return word === 'right' || word === 'wrong' ? word : null;
   });
 }
 
@@ -1017,10 +1075,11 @@ async function correctUnits(
   });
   if (wrong.length === 0) return { fixed: new Map(), judged: null };
 
+  const faultOf = ({ item, passage }: Fault) => ({ statement: item.statement || item.clause, correction: item.correction, passage });
   const items = wrong.map(({ words, maxWords, faults }) => ({
     text: words,
     maxWords,
-    faults: faults.map(({ item, passage }) => ({ statement: item.statement || item.clause, correction: item.correction, passage })),
+    faults: faults.map(faultOf),
   }));
   const reply = await rewriteReply(ctx, nonFictionSummaryCorrectionRequest(parts, items, lexicon, authors));
   const written = readSummaryCorrections(reply, wrong.length);
@@ -1034,16 +1093,16 @@ async function correctUnits(
   const fixed = fittingCorrections(parts, units, usable, touched, later, language);
   const looks = wrong.flatMap(({ index, faults }) => {
     const text = fixed.get(index);
-    return text ? faults.map(({ item, passage }) => ({ index, item, look: { text: unitWords(text), passage } })) : [];
+    return text ? faults.map((fault) => ({ index, item: fault.item, look: { text: unitWords(text), ...faultOf(fault) } })) : [];
   });
   if (looks.length === 0) return { fixed, judged: null };
 
   const cut = new Set([...touched].filter((index) => !fixed.has(index)));
   const { text } = summaryOfUnits(parts, units, fixed, cut, language);
   const asked = looks.map((one) => one.look);
-  const verdicts = readSummaryLook(await rewriteReply(ctx, nonFictionSummaryJudgeRequest(text, asked, lexicon, authors)), looks.length);
-  looks.forEach(({ item }, index) => (item.rewrite = verdicts?.get(index + 1)?.verdict ?? 'missing'));
-  const refused = new Set(looks.flatMap(({ index, item }) => (item.rewrite === 'contradicted' ? [index] : [])));
+  const verdicts = readSummaryJudgements(await rewriteReply(ctx, nonFictionSummaryJudgeRequest(text, asked, lexicon, authors)), looks.length);
+  looks.forEach(({ item }, index) => (item.rewrite = verdicts?.get(index + 1) ?? 'missing'));
+  const refused = new Set(looks.flatMap(({ index, item }) => (item.rewrite === 'wrong' ? [index] : [])));
   const unjudged = new Set(looks.flatMap(({ index, item }) => (item.rewrite === 'missing' ? [index] : [])));
   const standing = [...fixed].filter(([index]) => !refused.has(index) && (units[index].part === 'claim' || !unjudged.has(index)));
   // Once more for the length: a claim longer than its refused correction is back.
@@ -1058,8 +1117,8 @@ async function correctUnits(
  * at the statements it calls contradicted; only those whose quote is in the stretch and whose clause
  * is in the summary count. One is acted on unless the second look supports it or leaves it out. One
  * request then puts right the units these stand in, each whole, and every correction that passes the
- * checks is judged beside the passages of its faults. A unit with none, or with one that is
- * contradicted, is taken out of the support; in the claim it stays and is recorded as `unresolved`:
+ * checks is judged by whether it still has one of its faults. A unit with none, or with one that
+ * has, is taken out of the support; in the claim it stays and is recorded as `unresolved`:
  * the stretch would have no summary without its claim, and a sentence of its support is not its main
  * point. For that reason too a corrected claim is kept when it could not be judged.
  */
@@ -1173,7 +1232,7 @@ export function nonFictionSummariesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'summaries',
-    version: 7,
+    version: 8,
     slot: 'fast',
     dependsOn: ['text', 'merge'],
     sequential: true,
@@ -1187,6 +1246,7 @@ export function nonFictionSummariesAiStep(): AiStep<StoryGuideSubject> {
       const check = nonFictionSummaryCheckRequest('', '', lexicon, authors);
       const correction = nonFictionSummaryCorrectionRequest({ claim: '', support: '' }, [], lexicon, authors);
       const look = nonFictionSummaryLookRequest('', [], lexicon, authors);
+      const judge = nonFictionSummaryJudgeRequest('', [], lexicon, authors);
       return hashOf(
         'nonfiction-summaries',
         unit.id,
@@ -1201,7 +1261,8 @@ export function nonFictionSummariesAiStep(): AiStep<StoryGuideSubject> {
         correction.schema,
         look.system,
         look.schema,
-        nonFictionSummaryJudgeRequest('', [], lexicon, authors).system,
+        judge.system,
+        judge.schema,
       );
     },
     async run(ctx, unit) {

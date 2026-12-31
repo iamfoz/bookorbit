@@ -19,7 +19,8 @@ import {
   NON_FICTION_SUMMARY_CHECK_SYSTEM,
   NON_FICTION_SUMMARY_CORRECTION_SCHEMA,
   NON_FICTION_SUMMARY_CORRECTION_SYSTEM,
-  NON_FICTION_SUMMARY_JUDGE_RULE,
+  NON_FICTION_SUMMARY_JUDGE_SCHEMA,
+  NON_FICTION_SUMMARY_JUDGE_SYSTEM,
   NON_FICTION_SUMMARY_LOOK_SCHEMA,
   NON_FICTION_SUMMARY_LOOK_SYSTEM,
   NON_FICTION_SUMMARY_MAX_WORDS,
@@ -42,6 +43,7 @@ import {
   passageRound,
   readNonFictionSummaryAnswer,
   readSummaryCorrections,
+  readSummaryJudgements,
   readSummaryLook,
   readSummaryObjections,
   summaryOfUnits,
@@ -78,10 +80,10 @@ describe('non-fiction summaries prompt', () => {
       createHash('sha256')
         .update(NON_FICTION_SUMMARIES_SYSTEM + NON_FICTION_SUMMARIES_REWRITE_SYSTEM + BY_ONE + NON_FICTION_SUMMARY_CHECK_SYSTEM)
         .update(NON_FICTION_SUMMARY_CORRECTION_SYSTEM)
-        .update(NON_FICTION_SUMMARY_LOOK_SYSTEM + NON_FICTION_SUMMARY_JUDGE_RULE)
+        .update(NON_FICTION_SUMMARY_LOOK_SYSTEM + NON_FICTION_SUMMARY_JUDGE_SYSTEM)
         .digest('hex')
         .slice(0, 16),
-    ).toBe('9ee5168029234767');
+    ).toBe('0be16f66d896b853');
     expect(
       createHash('sha256')
         .update(JSON.stringify(nonFictionSummaryCheckRequest('x', 'y')))
@@ -435,10 +437,10 @@ describe('the check of a summary against its stretch', () => {
   type Judge = (text: string) => object;
   type Look = string | Error | Judge;
   const confirm: Judge = () => ({ verdict: 'contradicted', correction: '' });
-  const pass: Judge = () => ({ verdict: 'supported', correction: '' });
+  const pass: Judge = () => ({ verdict: 'right' });
   const isLook = (request: { user: string }) => request.user.startsWith('<summary>');
   const looksOf = (ctx: ReturnType<typeof fakeStepContext>) => ctx.requests.filter(isLook);
-  const statementsIn = (user: string) => Array.from(user.matchAll(/^\d+\. statement: (.*)$/gmu), (match) => match[1]);
+  const statementsIn = (user: string) => Array.from(user.matchAll(/^\d+\. (?:statement|sentence): (.*)$/gmu), (match) => match[1]);
   /** The answers in turn, with each look answered from its own list: at the statements, then at the corrections. */
   const looking = (looks: Look[], ...answers: unknown[]) => {
     const inOrder = inTurn(...answers);
@@ -448,8 +450,8 @@ describe('the check of a summary against its stretch', () => {
       const look = looks[looked] ?? [confirm, pass][looked];
       looked++;
       if (typeof look !== 'function') return look;
-      const items = statementsIn(request.user).map((text, index) => ({ number: index + 1, statement: text, says: 'x', ...look(text) }));
-      return JSON.stringify({ statements: items });
+      const items = statementsIn(request.user).map((text, index) => ({ number: index + 1, ...look(text) }));
+      return JSON.stringify(looked === 1 ? { statements: items } : { sentences: items });
     };
   };
   const turns = (...answers: unknown[]) => looking([], ...answers);
@@ -559,7 +561,7 @@ describe('the check of a summary against its stretch', () => {
         outcome: 'rewritten',
         given: 1,
         verdicts: contradicted(1),
-        objections: [{ ...objection, quoteFound: true, clauseFound: true, second: 'contradicted', rewrite: 'supported', used: true }],
+        objections: [{ ...objection, quoteFound: true, clauseFound: true, second: 'contradicted', rewrite: 'right', used: true }],
         second: 'read',
         rewrite: 'passed',
         before: `${claim} ${support}`,
@@ -707,7 +709,7 @@ describe('the check of a summary against its stretch', () => {
     const nine = 'The bar gained nine grains in a week';
     const rejecting =
       (word: string): Judge =>
-      (text) => ({ verdict: text.includes(word) ? 'contradicted' : 'supported', correction: '' });
+      (text) => ({ verdict: text.includes(word) ? 'wrong' : 'right' });
     const run = (parts: object, faults: object[], judge: Look, ...answers: unknown[]) =>
       write(looking([confirm, judge], parts, objections(...faults), ...answers));
 
@@ -778,7 +780,7 @@ describe('the check of a summary against its stretch', () => {
       const { ctx, result } = run(three, [grains, kettle], pass, again('It gained nine grains', 'the kettle weighed the bar again'));
       expect(await result).toMatchObject({
         text: `${right} It gained nine grains; oil keeps the damp away.`,
-        check: { outcome: 'cut', rewrite: 'passed', objections: [{ rewrite: 'supported' }, { rewrite: null }] },
+        check: { outcome: 'cut', rewrite: 'passed', objections: [{ rewrite: 'right' }, { rewrite: null }] },
       });
       const [, judged] = looksOf(ctx);
       expect(judged.user.startsWith(`<summary>\n${right} It gained nine grains; oil keeps the damp away.\n</summary>`)).toBe(true);
@@ -808,7 +810,7 @@ describe('the check of a summary against its stretch', () => {
       });
     });
 
-    it('asks once for a sentence with two faults, judges it by both passages, and drops it when either is against it', async () => {
+    it('asks once for a sentence with two faults, judges it for both, and drops it when either is against it', async () => {
       const parts = { claim: right, support: `The bar gained ninety grains on the scales of Osric. ${oil}` };
       const scales = {
         clause: 'the scales of Osric',
@@ -824,19 +826,12 @@ describe('the check of a summary against its stretch', () => {
       for (const words of [grains.correction, scales.correction]) expect(asked).toContain(`   what is so: ${words}\n`);
       const [, judged] = looksOf(ctx);
       const passage = (quote: string) => passageRound(quote, CHAPTER)!;
-      expect(judged.user).toBe(
-        `<summary>\n${right} ${fixed}. ${oil}\n</summary>\n\n1. statement: ${fixed}\n   passage: ${passage(grains.quote)}\n\n` +
-          `2. statement: ${fixed}\n   passage: ${passage(scales.quote)}`,
-      );
+      const judgedFor = (item: typeof scales) =>
+        `sentence: ${fixed}\n   fault it had: ${item.statement}\n   what is so: ${item.correction}\n   passage: ${passage(item.quote)}`;
+      expect(judged.user).toBe(`<summary>\n${right} ${fixed}. ${oil}\n</summary>\n\n1. ${judgedFor(grains)}\n\n2. ${judgedFor(scales)}`);
       for (const bad of [1, 2]) {
-        const statements = [1, 2].map((number) => ({
-          number,
-          statement: 'x',
-          says: 'x',
-          verdict: number === bad ? 'contradicted' : 'supported',
-          correction: '',
-        }));
-        expect(await run(parts, [scales, grains], JSON.stringify({ statements }), again(fixed)).result).toMatchObject({
+        const sentences = [1, 2].map((number) => ({ number, now: 'x', verdict: number === bad ? 'wrong' : 'right' }));
+        expect(await run(parts, [scales, grains], JSON.stringify({ sentences }), again(fixed)).result).toMatchObject({
           text: `${right} ${oil}`,
           check: { outcome: 'cut', rewrite: 'rejected' },
         });
@@ -857,14 +852,18 @@ describe('the check of a summary against its stretch', () => {
       expect(statementsIn(looksOf(ctx)[1].user)).toEqual(['The rust does come from the iron']);
     });
 
-    it('tells only the judge that a sentence may say more than its passage', async () => {
+    it('asks the judge what a sentence says now, and then only whether its fault is gone', async () => {
       const { ctx, result } = run(both, [objection, grains], pass, again(right, nine));
       await result;
-      const [second, judged] = looksOf(ctx);
-      expect(second.system).not.toContain(NON_FICTION_SUMMARY_JUDGE_RULE);
-      expect(judged.system).toBe(second.system!.replace('The book is by', `${NON_FICTION_SUMMARY_JUDGE_RULE}The book is by`));
-      expect(judged.schema).toBe(NON_FICTION_SUMMARY_LOOK_SCHEMA);
-      expect(NON_FICTION_SUMMARY_JUDGE_RULE).toContain('contradicted if any part of it conflicts with the passage');
+      const [, judged] = looksOf(ctx);
+      expect(judged.system).toBe(nonFictionSummaryJudgeRequest('', [], undefined, ['Ann Writer']).system);
+      expect(judged.schema).toBe(NON_FICTION_SUMMARY_JUDGE_SCHEMA);
+      expect(isStrictCompatible(NON_FICTION_SUMMARY_JUDGE_SCHEMA)).toBe(true);
+      expect(validateJson({ sentences: [{ number: 1, now: 'x', verdict: 'right' }] }, NON_FICTION_SUMMARY_JUDGE_SCHEMA)).toBeNull();
+      const asked = ['- "number"', '- "now"', '- "verdict"'].map((field) => NON_FICTION_SUMMARY_JUDGE_SYSTEM.indexOf(field));
+      expect(asked).toEqual([...asked].sort((a, b) => a - b));
+      expect(asked[0]).toBeGreaterThan(0);
+      expect(NON_FICTION_SUMMARY_JUDGE_SYSTEM).toContain('that the passage does not mention it is no fault');
     });
 
     it('cuts the support but keeps a corrected claim when the judgement cannot be read', async () => {
@@ -881,18 +880,25 @@ describe('the check of a summary against its stretch', () => {
       }
     });
 
-    it('takes a verdict other than contradicted as no refusal, and none as one only for the support', async () => {
+    it('tells the clause itself for a fault without a statement', async () => {
+      const { ctx, result } = run({ claim: right, support: both.support }, [{ ...grains, statement: '' }], pass, again(nine));
+      expect((await result).check!.outcome).toBe('rewritten');
+      expect(ctx.requests[3].user).toContain(`   wrong in it: ${grains.clause}\n`);
+      expect(looksOf(ctx)[1].user).toContain(`   fault it had: ${grains.clause}\n`);
+    });
+
+    it('takes a judgement that is missing or no verdict as a refusal only for the support', async () => {
       const of = (...given: number[]) =>
-        JSON.stringify({ statements: given.map((number) => ({ number, statement: 'x', says: 'x', verdict: 'not found', correction: '' })) });
+        JSON.stringify({ sentences: [1, 2].map((number) => ({ number, now: 'x', verdict: given.includes(number) ? 'Right.' : 'not found' })) });
       const noClaim = await run(both, [objection, grains], of(2), again(right, nine)).result;
       expect(noClaim).toMatchObject({
         text: `${right} ${support}`,
-        check: { outcome: 'rewritten', rewrite: 'passed', objections: [{ rewrite: 'missing' }, { rewrite: 'not found' }] },
+        check: { outcome: 'rewritten', rewrite: 'passed', objections: [{ rewrite: 'missing' }, { rewrite: 'right' }] },
       });
       const noSupport = await run(both, [objection, grains], of(1), again(right, nine)).result;
       expect(noSupport).toMatchObject({
         text: `${right} ${oil}`,
-        check: { outcome: 'cut', rewrite: 'passed', objections: [{ rewrite: 'not found' }, { rewrite: 'missing' }] },
+        check: { outcome: 'cut', rewrite: 'passed', objections: [{ rewrite: 'right' }, { rewrite: 'missing' }] },
       });
       const twice = { ...grains, statement: 'It took a week.', correction: 'It took nine days.' };
       const oneOfTwo = await run({ claim: right, support: both.support }, [grains, twice], of(1), again(nine)).result;
@@ -1227,25 +1233,24 @@ describe('the check of a summary against its stretch', () => {
     it('cuts a correction that swaps the persons, and leaves the rest of the summary', async () => {
       const wrong = { ...parts, support: DYE.support.replace('Hanna asked Osric to teach her', 'Osric asked Hanna to teach her') };
       const first = { ...knots, clause: 'Osric asked Hanna to teach her the knots', statement: 'Osric asked Hanna to teach Hanna the knots.' };
-      const judge: Judge = (text) => ({ verdict: text.startsWith('Osric asked Hanna') ? 'contradicted' : 'supported', correction: '' });
+      const judge: Judge = (text) => ({ verdict: text.startsWith('Osric asked Hanna') ? 'wrong' : 'right' });
       const swap = 'Osric asked Hanna to teach him the knots after supper';
       const { ctx, result } = dye([confirm, judge], wrong, [first], again(`${swap}.`));
       expect(await result).toMatchObject({
         text: `${DYE.claim} Madder and weld give lasting colours.`,
-        check: { outcome: 'cut', rewrite: 'rejected', objections: [{ second: 'contradicted', rewrite: 'contradicted', used: true }] },
+        check: { outcome: 'cut', rewrite: 'rejected', objections: [{ second: 'contradicted', rewrite: 'wrong', used: true }] },
       });
       const [, look] = looksOf(ctx);
       expect(look.user).toBe(
-        `<summary>\n${swapped.claim} ${swapped.support}\n</summary>\n\n1. statement: ${swap}\n   passage: ${passageRound(knots.quote, DYE.chapter)}`,
+        `<summary>\n${swapped.claim} ${swapped.support}\n</summary>\n\n1. sentence: ${swap}\n   fault it had: ${first.statement}\n` +
+          `   what is so: ${knots.correction}\n   passage: ${passageRound(knots.quote, DYE.chapter)}`,
       );
       expect(ctx.requests).toHaveLength(5);
-      for (const verdict of ['supported', 'not found']) {
-        const kept = dye([confirm, as(verdict)], wrong, [first], again(taught));
-        expect(await kept.result).toMatchObject({
-          text: before,
-          check: { outcome: 'rewritten', rewrite: 'passed', objections: [{ rewrite: verdict }] },
-        });
-      }
+      const kept = dye([confirm, pass], wrong, [first], again(taught));
+      expect(await kept.result).toMatchObject({
+        text: before,
+        check: { outcome: 'rewritten', rewrite: 'passed', objections: [{ rewrite: 'right' }] },
+      });
     });
 
     it('works in another language, and asks for its words in it', async () => {
@@ -1278,7 +1283,8 @@ describe('the check of a summary against its stretch', () => {
       const [asked, judged] = looksOf(ctx);
       expect(asked.user).toContain('passage: Marta y Tom\u00E1s discutieron. No es que el horno viejo fuera');
       expect(asked.system).toContain('Write every statement, what the passage says and every correction in Spanish.');
-      expect(judged.user).toContain('1. statement: Marta lo compr\u00F3 en Le\u00F3n\n');
+      expect(judged.user).toContain('1. sentence: Marta lo compr\u00F3 en Le\u00F3n\n');
+      expect(judged.system).toContain('Write what each sentence says now in Spanish.');
     });
 
     it('has a prompt and a schema that ask for what the passage says before the verdict', () => {
@@ -1325,6 +1331,19 @@ describe('readSummaryLook', () => {
     expect(readSummaryLook(JSON.stringify({ statements: [...blank, { ...list[1], number: 2 }] }), 3)).toEqual(
       new Map([[2, { verdict: 'contradicted', correction: 'It is so.' }]]),
     );
+  });
+});
+
+describe('readSummaryJudgements', () => {
+  it('takes only right and wrong for a verdict, by its number', () => {
+    const verdicts = ['Right', 'WRONG.', 'not right', '', null, 'still wrong', 'supported'];
+    const reply = JSON.stringify({ sentences: verdicts.map((verdict, index) => ({ number: index + 1, now: 'x', verdict })) });
+    expect([...readSummaryJudgements(reply, 7)!]).toEqual([
+      [1, 'right'],
+      [2, 'wrong'],
+    ]);
+    expect(readSummaryJudgements('{"sentences": [{"number": 0, "now": "x", "verdict": "right"}]}', 1)).toBeNull();
+    expect(readSummaryJudgements('Fine.', 1)).toBeNull();
   });
 });
 
@@ -1446,7 +1465,7 @@ describe('nonFictionSummariesAiStep', () => {
   });
 
   it('is the summaries step of the story pipeline in id, slot, order, flags and what it reads', () => {
-    expect(step).toMatchObject({ id: 'summaries', version: 7, slot: 'fast', dependsOn: ['text', 'merge'], sequential: true, optional: true });
+    expect(step).toMatchObject({ id: 'summaries', version: 8, slot: 'fast', dependsOn: ['text', 'merge'], sequential: true, optional: true });
     expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
   });
 
@@ -1498,6 +1517,6 @@ describe('nonFictionSummariesAiStep', () => {
   });
 
   it('has a pinned fingerprint, in which every prompt counts', () => {
-    expect(step.fingerprint(fakeStepContext(results()), { id: 'c1' }).slice(0, 16)).toBe('2625b563cb0ce870');
+    expect(step.fingerprint(fakeStepContext(results()), { id: 'c1' }).slice(0, 16)).toBe('d717604346d540c2');
   });
 });
