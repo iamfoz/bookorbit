@@ -15,6 +15,8 @@ import {
   LISTED_MAX,
   NEIGHBOUR_MIN_GROUPS,
   NON_FICTION_REVIEW_SYSTEM,
+  TRUSTED_MIN_GROUPS,
+  TRUSTED_SHARE,
   applyNonFictionAnswers,
   applyNonFictionReview,
   nonFictionReviewAiStep,
@@ -22,6 +24,7 @@ import {
   nonFictionReviewRequests,
   nonFictionReviewRetries,
   oversizedGroup,
+  trustedAnswer,
   walksTheList,
   type NonFictionCastReviewResult,
 } from './nonfiction-review-step';
@@ -627,6 +630,112 @@ describe('plain duplicates', () => {
   });
 });
 
+describe('listed entries under the same words', () => {
+  it('joins a person whose name is written in another order or with a comma, even where one passage has both', () => {
+    expect(people([{ name: 'Khan Osric' }, { name: 'Osric Khan' }]).listed()).toEqual([[0, 1]]);
+    expect(people({ name: 'Master Hugh, the Steward' }, { name: 'Master Hugh the Steward' }).listed()).toEqual([[0, 1]]);
+    expect(people([{ name: 'Khan Osric' }, { name: 'Osric Khan' }]).members([])).toEqual([]);
+  });
+
+  it('keeps two people of one full name apart when the merge did, whoever lists them', () => {
+    const places = Array.from({ length: TRUSTED_MIN_GROUPS }, (_, index) => `${'ABCDEFGH'[index]}ton`);
+    const place = (name: string) => ({ name, subkind: 'place' });
+    const sea = (name: string) => `${name} Sea`;
+    const cast = people(
+      { name: 'Edwin Marsh', what: 'weaver of coarse cloth' },
+      { name: 'Hugh Penn', what: 'bishop at the council' },
+      ...places.map(place),
+      ...places.map((name) => place(sea(name))),
+    );
+    const others = places.map((name) => ({ ids: [cast.id(name), cast.id(sea(name))], from: null }));
+    const joined = (name: string, other: string, reason: string, more: unknown[]) => {
+      const named = (text: string) => ({ name: text, names: [{ ...cast.merge.entities[0].names[0], text, key: text.toLowerCase() }] });
+      const entities = cast.merge.entities.map((entity, id) => (id > 1 ? entity : { ...entity, ...named(id === 0 ? name : other) }));
+      const merge = { ...cast.merge, entities, apart: [{ a: 0, b: 1, reason }] } as typeof cast.merge;
+      return applyNonFictionReview([{ ids: [0, 1], from: null }, ...more], merge, cast.text).cast.some(
+        ({ members }) => members.includes(0) && members.includes(1),
+      );
+    };
+    for (const reason of ['other-relative', 'other-name', 'listed-together'])
+      for (const more of [[], others]) expect(joined('Edwin Marsh', 'Edwin Marsh', reason, more), reason).toBe(false);
+    expect(joined('Edwin Marsh', 'Edwin Marsh', 'no-evidence', [])).toBe(false);
+    expect(joined('Edwin Marsh, the Weaver', 'Edwin Marsh the Weaver', 'other-name', [])).toBe(true);
+  });
+
+  it('keeps places with the same words in another order apart', () => {
+    const place = (name: string) => ({ name, subkind: 'place' });
+    expect(people(place('Hill Farrow'), place('Farrow Hill')).listed()).toEqual([]);
+  });
+});
+
+describe('trustedAnswer', () => {
+  const entities = (beside: number) =>
+    Array.from({ length: 40 }, (_, id) => ({ passages: id < 20 ? [`p${id}`] : [id - 20 < beside ? `p${id - 20}` : `q${id}`] }));
+  const answer = (count: number) => Array.from({ length: count }, (_, index) => ({ ids: [index, index + 20] }));
+
+  it('goes by how many groups list things that one passage has side by side', () => {
+    const most = 20 * TRUSTED_SHARE;
+    expect(trustedAnswer(answer(20), entities(0), 500)).toBe(true);
+    expect([trustedAnswer(answer(20), entities(most), 500), trustedAnswer(answer(20), entities(most + 1), 500)]).toEqual([true, false]);
+  });
+
+  it('trusts no answer that is small, walks down the list or has a group too large', () => {
+    expect(trustedAnswer(answer(TRUSTED_MIN_GROUPS), entities(0), 500)).toBe(true);
+    expect(trustedAnswer(answer(TRUSTED_MIN_GROUPS - 1), entities(0), 500)).toBe(false);
+    const walk = Array.from({ length: 10 }, (_, index) => ({ ids: [index * 2, index * 2 + 1] }));
+    expect(trustedAnswer(walk, entities(0), 500)).toBe(false);
+    const large = { ids: Array.from({ length: GROUP_MAX + 1 }, (_, index) => index * 2 + 1) };
+    expect(trustedAnswer([...answer(20), large], entities(0), 500)).toBe(false);
+  });
+});
+
+describe('what a trusted answer joins', () => {
+  const places = ['Aton', 'Bexley', 'Corfield', 'Dunmere', 'Elsham', 'Farrowby', 'Garthwick', 'Hollins'];
+  const place = (name: string) => ({ name, subkind: 'place' });
+  /** The entries under test, each in a passage of its own unless given together, in an answer with enough other matches. */
+  function trusted(...list: Parameters<typeof people>) {
+    const cast = people(...list, ...places.map(place), ...places.map((name) => place(`${name} Sea`)));
+    const others = places.map((name) => ({ ids: [cast.id(name), cast.id(`${name} Sea`)], from: null }));
+    const names = list.flat().map((entry) => String(entry.name));
+    const pair = names.map(cast.id);
+    const joined = (groups: unknown[]) => cast.members(groups).some((ids) => pair.every((id) => ids.includes(id)));
+    return { trusted: joined([{ ids: pair, from: null }, ...others]), alone: joined([{ ids: pair, from: null }]) };
+  }
+
+  it('joins places and bodies with names alike, which the same pair in a small answer does not', () => {
+    expect(trusted(place('Merrow Sea'), place('Merrow'))).toEqual({ trusted: true, alone: false });
+    expect(trusted(place('Zealand'), place('Seland'))).toEqual({ trusted: true, alone: false });
+    const body = (name: string) => ({ name, subkind: 'organisation' });
+    expect(trusted(body('Christian church'), body('Church'))).toEqual({ trusted: true, alone: false });
+  });
+
+  it('keeps apart names that are not alike, and things side by side in a passage', () => {
+    expect(trusted(place('Constantinople'), place('Byzantium')).trusted).toBe(false);
+    expect(trusted([place('Roman Empire'), place('Empire')]).trusted).toBe(false);
+    expect(trusted([place('Venice'), place('Venise')]).trusted).toBe(true);
+  });
+
+  it('believes nothing of ideas', () => {
+    const idea = (name: string) => ({ name, subkind: 'concept' });
+    expect(trusted(idea('habit of mind'), idea('habit of body')).trusted).toBe(false);
+  });
+
+  it('still keeps people apart by honorific, by full name and by a namesake', () => {
+    expect(trusted({ name: 'Mr. Marsh' }, { name: 'Mrs. Marsh' }).trusted).toBe(false);
+    expect(trusted({ name: 'Edwin Marsh' }, { name: 'Hugh Marsh' }).trusted).toBe(false);
+    const cast = people(
+      { name: 'Edwin Marsh' },
+      { name: 'Marsh' },
+      { name: 'Hugh Marsh' },
+      ...places.map(place),
+      ...places.map((name) => place(`${name} Sea`)),
+    );
+    const others = places.map((name) => ({ ids: [cast.id(name), cast.id(`${name} Sea`)], from: null }));
+    const pair = [cast.id('Edwin Marsh'), cast.id('Marsh')];
+    expect(cast.members([{ ids: pair, from: null }, ...others]).some((ids) => pair.every((id) => ids.includes(id)))).toBe(false);
+  });
+});
+
 describe('concepts, terms, substances and apparatus in the review', () => {
   const dye = (first: string, second: string, names = ['orchil crème', 'orchil creme']) =>
     essayCast(
@@ -843,7 +952,7 @@ describe('nonFictionReviewAiStep', () => {
 
   it('is the review step of the story pipeline in id, slot and what it reads', () => {
     const { text, merge } = essayCast();
-    expect(step).toMatchObject({ id: 'review', version: 8, slot: 'careful', dependsOn: ['text', 'merge'] });
+    expect(step).toMatchObject({ id: 'review', version: 9, slot: 'careful', dependsOn: ['text', 'merge'] });
     const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } });
     expect(step.units(ctx)).toEqual([{ id: 'cast' }]);
     expect(step.fingerprint(ctx, { id: 'cast' })).toMatch(/^[0-9a-f]{64}$/u);

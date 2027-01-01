@@ -191,12 +191,43 @@ export function walksTheList(groups: readonly Pick<StoryReviewGroup, 'ids'>[]): 
 export const GROUP_MAX = 6;
 /** In a short list a group is oversized from this share of the rows on, when it has more than `LISTED_MAX` entries. */
 export const GROUP_SHARE = 0.25;
-/** Only a group this small says of any two of its entries that they are one. */
+/** Only a group this small says of any two of its entries that they are one, unless the answer is trusted (see `trustedAnswer`). */
 export const LISTED_MAX = 4;
 
 /** Whether a group is too large to be one person or thing in several entries, by its size and by its share of the rows it was found in. */
 export function oversizedGroup(size: number, rows: number): boolean {
   return size > GROUP_MAX || (size > LISTED_MAX && size > rows * GROUP_SHARE);
+}
+
+/** An answer is trusted only with this many groups: fewer show no pattern. */
+export const TRUSTED_MIN_GROUPS = 8;
+/**
+ * An answer is trusted when no more than this share of its groups lists entries one passage has side by side. In recorded
+ * answers the share was 0.19 where nearly every match was right, and 0.26 to 0.95 where many were wrong.
+ */
+export const TRUSTED_SHARE = 0.25;
+/** Two words are alike when no more than this share of the longer one's letters differ ("Zealand", "Seland"). */
+const ALIKE_SHARE = 1 / 3;
+const ALIKE_MIN_LETTERS = 4;
+
+/** Whether one passage has both, so that the names step read two things there. */
+function sideBySide(a: Pick<StoryMergedEntity, 'passages'>, b: Pick<StoryMergedEntity, 'passages'>): boolean {
+  return a.passages.some((passage) => b.passages.includes(passage));
+}
+
+/**
+ * Whether an answer finds matches with care, judged by the answer alone: it has enough groups, none of them too
+ * large, it does not walk down the list, and few of its groups list things that a passage has side by side. What such
+ * an answer lists is believed where the names alone show nothing.
+ */
+export function trustedAnswer(
+  groups: readonly Pick<StoryReviewGroup, 'ids'>[],
+  entities: readonly Pick<StoryMergedEntity, 'passages'>[],
+  rows: number,
+): boolean {
+  if (groups.length < TRUSTED_MIN_GROUPS || walksTheList(groups) || groups.some(({ ids }) => oversizedGroup(ids.length, rows))) return false;
+  const beside = groups.filter(({ ids }) => ids.some((a, at) => ids.slice(at + 1).some((b) => sideBySide(entities[a], entities[b]))));
+  return beside.length <= groups.length * TRUSTED_SHARE;
 }
 
 /** The groups of one answer, and how many rows it was asked about. */
@@ -210,9 +241,10 @@ export type NonFictionJoinDropReason = 'honorifics-differ' | 'surname-alone' | '
 /**
  * `given-name`: a passage gave the one the other's name, which is a longer one for people and needs
  * the review to list the two for anything else. `spelling`: a listed pair of people with near
- * spellings whose descriptions agree.
+ * spellings whose descriptions agree. `same-words`: a listed pair whose names are the same words, for people in any
+ * order. `trusted`: a pair that a trusted answer lists (see `trustedAnswer`).
  */
-export type NonFictionJoinReason = 'given-name' | 'spelling';
+export type NonFictionJoinReason = 'given-name' | 'spelling' | 'same-words' | 'trusted';
 
 /** `review` for non-fiction, with the model's answer when it was not used and the joins taken back. */
 export interface NonFictionCastReviewResult extends StoryReviewResult {
@@ -240,12 +272,37 @@ function nearSpelling(a: readonly string[], b: readonly string[]): boolean {
   return differ.length === 1 && (differ[0] > 0 || a.length === 1) && twoLetterSpelling(a[differ[0]], b[differ[0]]);
 }
 
+/** Whether two names are the same words, whatever stands between them: for people in any order ("Khan Kublai", "Kublai Khan"). */
+function sameWords(a: string, b: string, person: boolean): boolean {
+  const words = (name: string) => nameKey(name).match(/[\p{L}\p{N}'-]+/gu) ?? [];
+  const [mine, theirs] = [words(a), words(b)];
+  if (mine.length < 2) return false;
+  const key = (list: readonly string[]) => (person ? [...list].sort() : list).join(' ');
+  return key(mine) === key(theirs);
+}
+
+function lettersApart(a: string, b: string): number {
+  let row = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (const [i, letter] of [...a].entries()) {
+    const next = [i + 1];
+    for (let j = 1; j <= b.length; j++) next.push(Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (letter === b[j - 1] ? 0 : 1)));
+    row = next;
+  }
+  return row[b.length];
+}
+
+/** Whether two names have a longer word in common, in one spelling or in two that are alike. */
+function namesAlike(a: string, b: string): boolean {
+  const words = (name: string) => (nameKey(name).match(/[\p{L}\p{N}'-]+/gu) ?? []).filter((word) => word.length >= ALIKE_MIN_LETTERS);
+  return words(a).some((word) => words(b).some((other) => lettersApart(word, other) <= Math.max(word.length, other.length) * ALIKE_SHARE));
+}
+
 interface JoinEvidence {
   lexicon: StoryLexicon;
   chapterOf: ReadonlyMap<string, number>;
-  /** Whether the review listed the two together, in a group small enough to say so. */
+  /** Whether the review listed the two together, in a group small enough to say so or in a trusted answer. */
   grouped(a: number, b: number): boolean;
-  /** Whether it did, and their descriptions agree. */
+  /** Whether it did, and their descriptions agree or the answer is trusted. */
   borneOut(a: number, b: number): boolean;
   /** Whose relative a description says someone is, and names in it. */
   cast: NonFictionCastLexicon;
@@ -386,8 +443,9 @@ function byUsualName(
  * phrase (see `wordBesidePhrase`): always when the phrase has the word, and otherwise when only a
  * passage's other names join them and the review did not list them together. People the merge kept
  * apart stay apart, and so do two whom a passage or their full names tell apart (see `twoPeople`).
- * All are listed in `undone`. Substances and apparatus are held to what ideas are and join them. Then entries are joined whom a given name or a near spelling shows to be
- * one, which `added` lists. Last, a joined idea, substance or piece of apparatus goes by the name the book
+ * All are listed in `undone`. Substances and apparatus are held to what ideas are and join them. Then entries are joined
+ * that a given name, a near spelling or the same words show to be one, or that a trusted answer lists (see `trustedAnswer`),
+ * which `added` lists. Last, a joined idea, substance or piece of apparatus goes by the name the book
  * writes most (see `byUsualName`).
  */
 export function applyNonFictionReview(
@@ -416,10 +474,13 @@ export function applyNonFictionAnswers(
   const groups: StoryReviewGroup[] = [];
   const oversized: { group: number; size: number; rows: number }[] = [];
   const walks: StoryReviewGroup[] = [];
+  const trustedPairs: (readonly [number, number])[] = [];
+  const pairsOf = (ids: readonly number[]) => ids.flatMap((a) => ids.filter((b) => b > a).map((b) => [a, b] as const));
   for (const answer of answers) {
     const read = nonFictionReviewGroups(answer.groups, merge, text);
     const walked = walksTheList(read);
     if (walked) walks.push(...read);
+    if (trustedAnswer(read, merge.entities, answer.rows)) trustedPairs.push(...read.flatMap(({ ids }) => pairsOf(ids)));
     for (const group of read) {
       const size = group.ids.length;
       if (oversizedGroup(size, answer.rows)) oversized.push({ group: answeredGroups.length, size, rows: answer.rows });
@@ -432,17 +493,17 @@ export function applyNonFictionAnswers(
   const entities = plain.entities;
   const kept = new Map<string, NonFictionApartPair['reason']>();
   for (const { a, b, reason } of (merge as Partial<NonFictionCastMergeResult>).apart ?? []) kept.set(`${Math.min(a, b)} ${Math.max(a, b)}`, reason);
-  const listedPairs = groups.flatMap(({ ids }) =>
-    ids.length > LISTED_MAX ? [] : ids.flatMap((a) => ids.filter((b) => b > a).map((b) => [a, b] as const)),
-  );
-  const listed = new Set(listedPairs.map(([a, b]) => `${a} ${b}`));
+  const listedPairs = groups.flatMap(({ ids }) => (ids.length > LISTED_MAX ? [] : pairsOf(ids)));
+  const trusted = new Set(trustedPairs.map(([a, b]) => `${a} ${b}`));
+  const listed = new Set([...listedPairs.map(([a, b]) => `${a} ${b}`), ...trusted]);
   const grouped = (a: number, b: number) => listed.has(`${Math.min(a, b)} ${Math.max(a, b)}`);
   const evidence: JoinEvidence = {
     lexicon,
     cast: words,
     chapterOf: new Map(text.passages.map((passage) => [passage.id, passage.chapter])),
     grouped,
-    borneOut: (a, b) => grouped(a, b) && descriptionsAgree(entities[a], entities[b], lexicon, words),
+    borneOut: (a, b) =>
+      trusted.has(`${Math.min(a, b)} ${Math.max(a, b)}`) || (grouped(a, b) && descriptionsAgree(entities[a], entities[b], lexicon, words)),
     fullNames: entities
       .filter((entity) => entityKind(entity) === 'character')
       .map((entity) => ({ id: entity.id, words: ownWords(entity.name, lexicon) }))
@@ -495,9 +556,9 @@ export function applyNonFictionAnswers(
     !entities[a].passages.some((passage) => entities[b].passages.includes(passage)) &&
     (entityKind(entities[a]) !== 'character' || !refused(a, [b], 'character'));
   /** Joins two cast entries when every member of the one can be one with every member of the other. */
-  const unite = (a: number, b: number, reason: NonFictionJoinReason) => {
+  const unite = (a: number, b: number, reason: NonFictionJoinReason, allowed = canBeOne) => {
     const [x, y] = [holding(a), holding(b)];
-    if (x === y || x.members.some((one) => y.members.some((other) => !canBeOne(one, other)))) return;
+    if (x === y || x.members.some((one) => y.members.some((other) => !allowed(one, other)))) return;
     const heavier = entities[y.id].passages.length - entities[x.id].passages.length;
     const [into, from] = heavier > 0 || (heavier === 0 && y.id < x.id) ? [y, x] : [x, y];
     const met = [into, from].map((entity) => entity.members.map((id) => firstSighting(entities[id], order)).sort(bySpan)[0]).sort(bySpan)[1];
@@ -533,6 +594,26 @@ export function applyNonFictionAnswers(
     if (entityKind(entities[a]) !== 'character' || entityKind(entities[b]) !== 'character') continue;
     if (nearSpelling(ownWords(entities[a].name, lexicon), ownWords(entities[b].name, lexicon)) && evidence.borneOut(a, b)) unite(a, b, 'spelling');
   }
+  /** Two entries under one name written in two ways. Two that the merge kept apart under the very same name are namesakes. */
+  const oneName = (a: number, b: number) => {
+    const kind = entityKind(entities[a]);
+    if (kind !== entityKind(entities[b]) || !sameWords(entities[a].name, entities[b].name, kind === 'character')) return false;
+    const reason = kept.get(`${Math.min(a, b)} ${Math.max(a, b)}`);
+    return reason === undefined || (reason === 'other-name' && nameKey(entities[a].name) !== nameKey(entities[b].name));
+  };
+  for (const [a, b] of listedPairs) if (oneName(a, b)) unite(a, b, 'same-words', (one, other) => oneName(one, other) || canBeOne(one, other));
+  /**
+   * Two entries a trusted answer may make one: of one kind, with names alike, and never side by side in a passage but for
+   * a spelling. Never two ideas, where a shared word most often tells two things apart ("glass tube", "india-rubber tube").
+   */
+  const believed = (a: number, b: number) => {
+    const kind = entityKind(entities[a]);
+    if (kind !== entityKind(entities[b])) return false;
+    if (oneName(a, b)) return true;
+    if (kind === 'idea' || !namesAlike(entities[a].name, entities[b].name)) return false;
+    return canBeOne(a, b) || (kind !== 'character' && nearSpelling(nameKey(entities[a].name).split(' '), nameKey(entities[b].name).split(' ')));
+  };
+  for (const [a, b] of trustedPairs) if (believed(a, b)) unite(a, b, 'trusted', believed);
   const named = byUsualName(cast, joins, plain, text, bySpan);
   named.joins.sort((a, b) => bySpan(a.at, b.at) || a.member - b.member);
   const firstOrder = (id: number) => order.get(entities[id].first)!;
@@ -577,7 +658,7 @@ export function nonFictionReviewAiStep(): AiStep<StoryGuideSubject> {
   const logger = new Logger('StoryGuidePipeline');
   return {
     id: 'review',
-    version: 8,
+    version: 9,
     slot: 'careful',
     dependsOn: ['text', 'merge'],
     units: () => [{ id: 'cast' }],
