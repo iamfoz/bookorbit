@@ -397,4 +397,56 @@ describe('applyStoryGuideFixes and what only a non-fiction guide has', () => {
     unknown.entities[0].subkind = 'theorem';
     expect(applyStoryGuideFixes(unknown, [fix('guide-kind', 'violetta', { kind: 'character' })]).payload.entities[0]).not.toHaveProperty('subkind');
   });
+
+  describe('a first line that holds from inside a chapter and stands again at its end', () => {
+    const early = { s: 3, o: 60, q: 'the egg' };
+    const partEnd = { s: 3, o: 90, q: 'was gone' };
+    const end = { s: 4, end: true as const };
+    function repeated(again: typeof partEnd | typeof end, variant?: 'nonfiction'): StoryGuidePayloadV1 {
+      const payload = nonFiction();
+      if (!variant) delete payload.variant;
+      Object.assign(
+        payload.entities.find((item) => item.key === 'tom')!,
+        {
+          lines: [
+            { through: early, text: 'A wrong line' },
+            { through: again, text: 'a wrong line.' },
+            { through: { s: 7, end: true }, text: 'Another line' },
+          ],
+          profiles: [{ through: again, text: 'A wrong profile.' }],
+        },
+      );
+      return payload;
+    }
+    const fixed = (payload: StoryGuidePayloadV1, kind: string, data: Record<string, unknown>) =>
+      entity(applyStoryGuideFixes(payload, [fix(kind, 'tom', data)]).payload, 'tom')!;
+
+    it.each([
+      ['the first, again at the end of the chapter', end, early],
+      ['the first, again at the end of a part', partEnd, early],
+    ])('corrects and hides both with the profile, from %s', (_, again, through) => {
+      const line = fixed(repeated(again, 'nonfiction'), 'line', { through, text: 'The right line' });
+      expect(line.lines.map((item) => item.text)).toEqual(['The right line', 'The right line', 'Another line']);
+      expect(line.profiles!.map((item) => item.text)).toEqual(['The right line', 'The right line']);
+
+      const hidden = fixed(repeated(again, 'nonfiction'), 'line-hide', { through });
+      expect(hidden.lines.map((item) => item.text)).toEqual(['Another line']);
+      expect(hidden.profiles).toEqual([]);
+    });
+
+    it('hides both from the second, and a correction of that never shows before its place', () => {
+      expect(fixed(repeated(end, 'nonfiction'), 'line-hide', { through: end })).toMatchObject({ lines: [{ text: 'Another line' }], profiles: [] });
+      const line = fixed(repeated(end, 'nonfiction'), 'line', { through: end, text: 'The right line' });
+      expect(line.lines).toEqual([
+        { through: end, text: 'The right line' },
+        { through: { s: 7, end: true }, text: 'Another line' },
+      ]);
+      expect(line.profiles).toEqual([{ through: end, text: 'The right line' }]);
+    });
+
+    it('touches only the line picked where the words differ, and in a story guide', () => {
+      expect(fixed(repeated(end, 'nonfiction'), 'line-hide', { through: { s: 7, end: true } }).lines).toHaveLength(2);
+      expect(fixed(repeated(end), 'line-hide', { through: early }).lines.map((item) => item.text)).toEqual(['a wrong line.', 'Another line']);
+    });
+  });
 });

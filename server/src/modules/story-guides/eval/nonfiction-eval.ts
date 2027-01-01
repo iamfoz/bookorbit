@@ -583,13 +583,17 @@ export interface ReadingUnit {
   to: number;
 }
 
-/** The stretches the guide was written in: each ends at a place some line, profile, mention count or summary holds through. */
+/**
+ * The stretches the guide was written in: each ends at a place some profile, mention count or summary
+ * holds through. An entry's first line may hold from a place inside a stretch, so lines are read only
+ * in a guide without mention counts, which is older than such lines.
+ */
 export function readingUnits(index: GuideIndex, book: EvalBook): ReadingUnit[] {
   const ends = new Set<number>();
-  for (const entity of index.guide.entities) {
-    for (const holder of [entity, ...entity.joins]) {
-      for (const item of [...holder.lines, ...(holder.profiles ?? []), ...(holder.seen ?? [])]) ends.add(book.position(item.through));
-    }
+  const holders = index.guide.entities.flatMap((entity) => [entity, ...entity.joins]);
+  const counted = holders.some((holder) => (holder.seen?.length ?? 0) > 0);
+  for (const holder of holders) {
+    for (const item of [...(counted ? [] : holder.lines), ...(holder.profiles ?? []), ...(holder.seen ?? [])]) ends.add(book.position(item.through));
   }
   for (const summary of index.guide.summaries ?? []) ends.add(book.position(summary.through));
   const units: ReadingUnit[] = [];

@@ -19,7 +19,10 @@ export interface StoryGuideName {
 }
 
 export interface StoryGuideLine {
-  /** The line holds from the end of this chapter, or part of a long chapter, on. */
+  /**
+   * The line holds from here on: the end of a chapter, or of a part of a long chapter. In a non-fiction
+   * guide an entry's first line may hold from a place inside one, the last words that were read for it.
+   */
   through: StoryGuideAnchor;
   text: string;
   /** On a non-fiction summary: its main claim. */
@@ -53,7 +56,7 @@ export interface StoryGuideEntity {
   kind: StoryGuideEntityKind;
   names: StoryGuideName[];
   joins: StoryGuideJoin[];
-  /** Short identity lines, each holding from its chapter's end on. */
+  /** Short identity lines, each holding from its chapter's end on; in non-fiction the first may hold from earlier (see `StoryGuideLine`). */
   lines: StoryGuideLine[];
   /**
    * A few sentences on who the character is and what they have done so far, each holding from its

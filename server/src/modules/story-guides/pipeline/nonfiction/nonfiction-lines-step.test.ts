@@ -22,6 +22,8 @@ import {
   trimUpdatedNonFictionLine,
   unquotedLine,
   vagueLineWords,
+  withoutWorkingNote,
+  workingNoteWords,
   writeNonFictionLines,
   type NonFictionLinesResult,
   withMissingForms,
@@ -293,6 +295,72 @@ describe('nonFictionLaterNames and nonFictionLineProblem', () => {
     expect(nonFictionLineProblem('A law already touched upon.', later)).toBeNull();
   });
 
+  it('fails a line about the passage and not about its entry, in English only', () => {
+    const workingNote = workingNoteWords('en');
+    expect(workingNoteWords(null)).toBe(workingNote);
+    expect(workingNoteWords('de')).toBeNull();
+    const problem = (line: string) => nonFictionLineProblem(line, later, { workingNote });
+    expect(problem('A mill the passage calls old.')).toEqual({
+      reason: 'malformed',
+      detail: 'says "the passage calls", which is about the notes and not the entry: say what the entry is',
+    });
+    for (const line of [
+      'A weaver; passage describes her loom.',
+      'This passage also lists it among the tools.',
+      'The passage’s main example of a loom.',
+      'A weaver, subject of the passage.',
+      'A weaver named in passage.',
+      'Compared in the passage to a loom.',
+      'Rule equated by the passage with habit.',
+      'Allowed to weave, per the passage.',
+      'Named in the heading as the next tool.',
+      'Heading for what comes next.',
+      'A tool left unexplained here.',
+      'Town mentioned in passing.',
+      'River mentioned only as a border.',
+      'Town whose walls are mentioned.',
+      'A weaver, named in passage',
+    ]) {
+      expect([line, problem(line)?.reason]).toEqual([line, 'malformed']);
+    }
+    for (const line of [
+      'Gate that slows the passage of the current.',
+      'Opened a passage to the middle of the loom.',
+      'A covering that resists passage.',
+      'Cooling explained by the passage through a narrow valve.',
+      'Writer whose famous passage describes a loom.',
+      'Author of a quoted passage on weaving.',
+      'A weaver, mentioned in the will of her brother.',
+      'Traveller who never mentions the walls.',
+      'Angle of a ship’s heading to the wind.',
+      'Motion left unexplained by the older theory.',
+      'The passages or ways of a current.',
+      'Loom worked by passage of a thread.',
+      'Town where the plague is first mentioned.',
+      'Heading in a ledger for money owed.',
+      'Fever whose cause is not explained here or abroad.',
+    ]) {
+      expect([line, problem(line)]).toEqual([line, null]);
+    }
+    expect(nonFictionLineProblem('A mill the passage calls old.', later, { workingNote: workingNoteWords('de') })).toBeNull();
+  });
+
+  it('leaves out a clause at the end of a line that only speaks of the passage', () => {
+    const note = workingNoteWords('en');
+    for (const [line, rest] of [
+      ["Weaver of Leeds; passage's subject.", 'Weaver of Leeds.'],
+      ['Weaver of Leeds, whom the passage praises', 'Weaver of Leeds'],
+      ["A weaver; passage's subject.", "A weaver; passage's subject."],
+      ['Tool credited to Ann Roe; mentioned only as her tool.', 'Tool credited to Ann Roe.'],
+      ['A weaver the passage praises.', 'A weaver the passage praises.'],
+      ['Weaver for whose guild, the Clothiers, the passage says she wove.', 'Weaver for whose guild, the Clothiers, the passage says she wove.'],
+      ['A weaver, praised by all.', 'A weaver, praised by all.'],
+    ]) {
+      expect(withoutWorkingNote(line, note)).toBe(rest);
+    }
+    expect(withoutWorkingNote("Weaver of Leeds; passage's subject.", workingNoteWords('de'))).toBe("Weaver of Leeds; passage's subject.");
+  });
+
   it('fails the line of a defined entry that holds too little of any of its definitions', () => {
     const row = { name: 'willpower', definitions: ['the capacity to act against a present wish', 'effort'] };
     expect(
@@ -500,6 +568,34 @@ describe('writeNonFictionLines', () => {
     expect(written.lines.map((line) => line.text)).toEqual(['What those who silence others claim']);
   });
 
+  it('asks again for a line about the passage, and never falls back on a note of that sort', async () => {
+    const note = 'A school the passage names.';
+    const stoics = { ...rows.find((row) => row.name === 'Stoics')!, notes: ['new: school named in the passage', 'new: teachers of willpower'] };
+    const ctx = fakeStepContext({}, () => reply({ Stoics: note }));
+    const result = await writeNonFictionLines(ctx, through, [stoics], later);
+    expect(ctx.requests[1].user).toContain('(says "the passage names", which is about the notes and not the entry: say what the entry is)');
+    expect(result).toMatchObject({ lines: [{ text: 'Teachers of willpower' }], dropped: [{ text: note, reason: 'malformed' }], rewritten: 1 });
+    const silent = await writeNonFictionLines(
+      fakeStepContext({}, () => '{"lines": []}'),
+      through,
+      [stoics],
+      later,
+    );
+    expect(silent.lines.map((line) => line.text)).toEqual(['Teachers of willpower']);
+    const again = fakeStepContext({}, () => reply({ Stoics: note }));
+    expect((await writeNonFictionLines(again, through, [{ ...stoics, current: 'An ancient school.' }], later)).lines).toEqual([]);
+    const other = fakeStepContext({}, () => reply({ Stoics: note }));
+    expect((await writeNonFictionLines(other, through, [stoics], later, 'de')).lines.map((line) => line.text)).toEqual([note]);
+  });
+
+  it('keeps what a line says before its note on the passage, without asking again', async () => {
+    const stoics = rows.find((row) => row.name === 'Stoics')!;
+    const ctx = fakeStepContext({}, () => reply({ Stoics: 'Teachers of willpower; subject of the passage.' }));
+    const result = await writeNonFictionLines(ctx, through, [stoics], later);
+    expect(ctx.requests).toHaveLength(1);
+    expect(result).toMatchObject({ lines: [{ text: 'Teachers of willpower.' }], dropped: [], rewritten: 0 });
+  });
+
   it('keeps a vague line only where the entry has no line yet, and only checks for one in a language with such words', async () => {
     const vague = 'A school already touched upon.';
     const stoics = rows.find((row) => row.name === 'Stoics')!;
@@ -642,7 +738,7 @@ describe('nonFictionLinesAiStep', () => {
   });
 
   it('is the lines step of the story pipeline in id, slot, order and what it reads', () => {
-    expect(step).toMatchObject({ id: 'lines', version: 4, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
+    expect(step).toMatchObject({ id: 'lines', version: 5, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
     expect(step.optional).toBeUndefined();
     expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
   });

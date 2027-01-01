@@ -193,6 +193,10 @@ class FixedGuide {
     return { key: `${first}|${type}|${second}`, a: first, b: second };
   }
 
+  get nonFiction(): boolean {
+    return this.payload.variant === 'nonfiction';
+  }
+
   removeTiesNaming(keys: ReadonlySet<string>): void {
     this.payload.ties = this.ties.filter((tie) => !keys.has(tie.a) && !keys.has(tie.b));
   }
@@ -251,6 +255,21 @@ function setAt(list: StoryGuideLine[], through: StoryGuideAnchor, text: string):
 function setLine(entry: Entry, through: StoryGuideAnchor, text: string): void {
   setAt(entry.lines, through, text);
   if (entry.profiles) setAt(entry.profiles, through, text);
+}
+
+/**
+ * The line before or after the one at `through` that says the same. A non-fiction entry's first line
+ * holds from inside a chapter and can stand again, in the same words, at the chapter's end, where its profile is.
+ */
+function sameLineBeside(guide: FixedGuide, entry: Entry, through: StoryGuideAnchor, side: -1 | 1): StoryGuideLine | null {
+  const at = guide.nonFiction ? entry.lines.findIndex((line) => sameAnchor(line.through, through)) : -1;
+  const beside = at < 0 ? undefined : entry.lines[at + side];
+  const plain = (text: string) =>
+    text
+      .trim()
+      .replace(/[.\u3002]$/u, '')
+      .toLowerCase();
+  return beside && plain(beside.text) === plain(entry.lines[at].text) ? beside : null;
 }
 
 type Applied = { key: string; via: 'key' | 'names' } | null;
@@ -403,8 +422,15 @@ function applyOne(guide: FixedGuide, fix: StoryGuideFixInput): Applied {
       const floor = firstAnchor(entry);
       if (!floor) return null;
       const replaces = asAnchor(data.through);
-      if (replaces) setLine(entry, entry.lines.some((line) => sameAnchor(line.through, replaces)) ? replaces : later(replaces, floor), text);
-      else if (fix.from) setLine(entry, guide.startAt(fix.from, floor), text);
+      if (replaces) {
+        const at = entry.lines.some((line) => sameAnchor(line.through, replaces)) ? replaces : later(replaces, floor);
+        // A reader's words never show before the place they were written for: an earlier line that says what they replace goes.
+        const before = sameLineBeside(guide, entry, at, -1);
+        const after = sameLineBeside(guide, entry, at, 1);
+        if (before) entry.lines = entry.lines.filter((line) => line !== before);
+        setLine(entry, at, text);
+        if (after) setLine(entry, after.through, text);
+      } else if (fix.from) setLine(entry, guide.startAt(fix.from, floor), text);
       else return null;
       found.entity.fixed = true;
       return { key: entry.key, via: found.via };
@@ -415,10 +441,13 @@ function applyOne(guide: FixedGuide, fix: StoryGuideFixInput): Applied {
       if (!through || !found) return null;
       const entry = entryOf(found);
       const before = entry.lines.length;
-      entry.lines = entry.lines.filter((line) => !sameAnchor(line.through, through));
+      const same = [sameLineBeside(guide, entry, through, -1), sameLineBeside(guide, entry, through, 1)];
+      const hidden = [through, ...same.flatMap((line) => (line ? [line.through] : []))];
+      const stays = (line: StoryGuideLine) => !hidden.some((place) => sameAnchor(line.through, place));
+      entry.lines = entry.lines.filter(stays);
       if (entry.lines.length === before) return null;
       // The profile written at the same end goes with it, or the entry page would still show what was hidden.
-      if (entry.profiles) entry.profiles = entry.profiles.filter((profile) => !sameAnchor(profile.through, through));
+      if (entry.profiles) entry.profiles = entry.profiles.filter(stays);
       found.entity.fixed = true;
       return { key: entry.key, via: found.via };
     }

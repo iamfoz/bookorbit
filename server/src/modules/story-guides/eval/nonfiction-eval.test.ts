@@ -591,17 +591,29 @@ describe('headings and stretches', () => {
     ]);
   });
 
-  it('cuts the book where lines, profiles, mention counts and summaries hold through', () => {
-    const middle = spot(0, 'By custom is meant');
-    const payload = essay({
-      entities: [entry('Custom', 'idea', 0, { lines: [{ through: middle, text: 'A second nature.' }], seen: [{ through: END_ONE, n: 2 }] })],
-      summaries: [summary(END_TWO)],
-    });
-    const { index: built, book } = essayIndex(payload);
-    expect(readingUnits(built, book)).toEqual([
+  const middle = spot(0, 'By custom is meant');
+  const held = [{ through: middle, text: 'A second nature.' }];
+  const unitsOf = (custom: Partial<StoryGuideEntity>) => {
+    const { index: built, book } = essayIndex(essay({ entities: [entry('Custom', 'idea', 0, custom)], summaries: [summary(END_TWO)] }));
+    return readingUnits(built, book);
+  };
+  const one = ESSAY[0].text.length;
+  const two = one + ESSAY[1].text.length;
+
+  it('cuts the book where profiles, mention counts and summaries hold through, and where lines do in a guide without counts', () => {
+    const cut = [
       { from: 0, to: middle.o },
-      { from: middle.o, to: ESSAY[0].text.length },
-      { from: ESSAY[0].text.length, to: ESSAY[0].text.length + ESSAY[1].text.length },
+      { from: middle.o, to: one },
+      { from: one, to: two },
+    ];
+    expect(unitsOf({ profiles: held, seen: [{ through: END_ONE, n: 2 }] })).toEqual(cut);
+    expect(unitsOf({ lines: [...held, { through: END_ONE, text: 'What rules men.' }] })).toEqual(cut);
+  });
+
+  it('does not cut the book where the first line of an entry holds from inside a stretch', () => {
+    expect(unitsOf({ lines: held, seen: [{ through: END_ONE, n: 2 }] })).toEqual([
+      { from: 0, to: one },
+      { from: one, to: two },
     ]);
   });
 });

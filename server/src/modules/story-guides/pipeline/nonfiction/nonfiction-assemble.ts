@@ -18,6 +18,7 @@ import { passageOrder } from '../step-context';
 import type { PassageSpan, StoryMergedEntity } from '../story-guide.types';
 import { nonFictionCastLexicon } from './nonfiction-cast-lexicon';
 import { chapterRangeTitle } from './nonfiction-chapter-titles';
+import { addEarlyLines } from './nonfiction-early-lines';
 import { nonFictionLexicon } from './nonfiction-lexicon';
 import { beforeNoun, capitalisedInside } from './nonfiction-names-step';
 import type { NonFictionTextResult } from './nonfiction-text-step';
@@ -256,11 +257,13 @@ function rangeTitle(text: NonFictionAssembleInput['text'], chapter: number): str
  * The story payload in the shape a client reads today, then what only a non-fiction guide has, in
  * optional fields: the variant, each entry's subkind where its kind agrees with it, where the book
  * defines it, the links between entries and each summary's claim. A member's definitions count for
- * its entity from its join on, so they never show a join early. Three plain fields differ from the
+ * its entity from its join on, so they never show a join early. Some plain fields differ from the
  * story assembly: a section a chapter was read from carries the chapter's title, which is the
  * heading its text prints and not the first contents entry of its file (often the notes of the
  * chapter before), or the range of its chapters where it holds several (see `rangeTitle`); a tie
- * whose end is named only after its quote holds from there (see `heldFrom`); and every entry lists its names in reading order, an idea from its first use on (see `namedEntities`).
+ * whose end is named only after its quote holds from there (see `heldFrom`); and every entry lists its
+ * names in reading order, an idea from its first use on (see `namedEntities`). Most entries also have
+ * a line from the end of the passage that first says what they are (see `addEarlyLines`).
  */
 export function assembleNonFictionGuide(input: NonFictionAssembleInput): {
   payload: StoryGuidePayloadV1;
@@ -380,6 +383,7 @@ export function assembleNonFictionGuide(input: NonFictionAssembleInput): {
     const line = through && payload.summaries?.find((item) => item.text === result.text && sameAnchor(item.through, through));
     if (line) line.claim = result.claim;
   }
+  addEarlyLines(payload, input, placed, byAnchor);
   endBeforeBackMatter(payload, input);
   return { payload, dropped, placed };
 }

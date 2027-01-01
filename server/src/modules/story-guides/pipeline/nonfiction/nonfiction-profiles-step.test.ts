@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 
-import { PROFILES_SCHEMA, PROFILES_SYSTEM, PROFILE_MAX_WORDS, profilesRows } from '../profiles-step';
+import { PROFILES_SYSTEM, PROFILE_MAX_WORDS, profilesRows } from '../profiles-step';
 import { mergeNames } from '../merge-step';
 import { applyReview } from '../review-step';
 import { fakeStepContext, syntheticNames, syntheticText } from '../step-context.testing';
@@ -8,17 +8,20 @@ import { SPANISH_STORY_LEXICON } from '../story-lexicon';
 import type { StoryProfilesResult } from '../story-guide.types';
 import { essayCast } from './nonfiction-book.testing';
 import { nonFictionLaterNames } from './nonfiction-lines-step';
+import type { NonFictionProfilesResult } from './nonfiction-profile-sentences';
 import type { NonFictionLink } from './nonfiction.types';
 import {
   NON_FICTION_PROFILES_AGAIN,
   NON_FICTION_PROFILES_BATCH,
-  NON_FICTION_PROFILES_REWRITE_SYSTEM,
+  NON_FICTION_PROFILES_FAULTS,
+  NON_FICTION_PROFILES_MAX_OUTPUT_TOKENS,
+  NON_FICTION_PROFILES_SCHEMA,
   NON_FICTION_PROFILES_SYSTEM,
   PROFILE_LIST_ENTRIES,
   PROFILE_LIST_GAP,
+  PROFILE_MIN_MENTIONS,
   PROFILE_MUCH_MENTIONS,
   listedOnly,
-  nonFictionProfileProblem,
   nonFictionProfilesAiStep,
   nonFictionProfilesRequest,
   nonFictionProfilesRows,
@@ -28,48 +31,79 @@ import {
   writeNonFictionProfiles,
 } from './nonfiction-profiles-step';
 
-const reply = (profiles: Record<string, string>) =>
-  JSON.stringify({ profiles: Object.entries(profiles).map(([name, profile]) => ({ name, profile })) });
+type Sentence = [text: string, quote: string, replaces?: number[]];
+const reply = (profiles: Record<string, Sentence[]>) =>
+  JSON.stringify({
+    profiles: Object.entries(profiles).map(([name, sentences]) => ({
+      name,
+      sentences: sentences.map(([text, quote, replaces = []]) => ({ text, quote, replaces })),
+    })),
+  });
 const words = (count: number) => Array.from({ length: count }, (_, index) => `word${index}`).join(' ');
 
 describe('non-fiction profiles prompt', () => {
   it('is the pinned prompt: a change to it bumps the step version', () => {
     expect(
       createHash('sha256')
-        .update(NON_FICTION_PROFILES_SYSTEM + NON_FICTION_PROFILES_REWRITE_SYSTEM + NON_FICTION_PROFILES_AGAIN)
+        .update(NON_FICTION_PROFILES_SYSTEM + NON_FICTION_PROFILES_AGAIN + NON_FICTION_PROFILES_FAULTS)
         .digest('hex')
         .slice(0, 16),
-    ).toBe('cd74b9eb36bc365e');
+    ).toBe('236b8950b3cce6fe');
   });
 
   it('is not the story prompt, and asks for the definition as refined and its part in the argument', () => {
     expect(NON_FICTION_PROFILES_SYSTEM).not.toBe(PROFILES_SYSTEM);
     expect(NON_FICTION_PROFILES_SYSTEM).toContain('the definition as the book has refined it so far');
-    expect(NON_FICTION_PROFILES_SYSTEM).toContain('at most 80 words');
     expect(NON_FICTION_PROFILES_SYSTEM).toContain('never as what "the chapter" says or adds');
     expect(NON_FICTION_PROFILES_SYSTEM).not.toContain('novel');
   });
 
-  it('asks for a profile again when the chapter only adds to it, and never says that most entries need none', () => {
-    expect(NON_FICTION_PROFILES_SYSTEM).toContain('a profile that is still true may well need writing again');
-    expect(NON_FICTION_PROFILES_SYSTEM).toContain('never answer with a current profile unchanged');
-    expect(NON_FICTION_PROFILES_SYSTEM).not.toContain('most entries in most chapters');
+  it('asks for new sentences only, each with its quote, and for amounts and relations as the book gives them', () => {
+    expect(NON_FICTION_PROFILES_SYSTEM).toContain('The sentences a profile has stay as they are.');
+    expect(NON_FICTION_PROFILES_SYSTEM).toContain('copied word for word and without a gap');
+    expect(NON_FICTION_PROFILES_SYSTEM).toContain('Give a relation the way round the book gives it');
+    expect(NON_FICTION_PROFILES_SYSTEM).toContain('Give no reason, purpose or explanation the chapter does not state.');
   });
 
-  it('sends the chapter and each entry with its subkind, other names and current profile, under the story schema', () => {
+  it('sends the chapter and each entry with its subkind, other names and numbered sentences, those of a joined entry numbered on', () => {
     const cast = essayCast();
-    const rows = nonFictionProfilesRows(1, cast.text, cast.merge, cast.review, new Map([[cast.id('habit loop'), 'A cue, a routine and a reward.']]));
+    const state = new Map([[cast.id('habit loop'), 'A cue, a routine and a reward. It needs no effort.']]);
+    const rows = nonFictionProfilesRows(1, cast.text, cast.merge, cast.review, state);
+    rows[0].joined = [{ name: 'loop', profile: 'A circle of habit.' }];
     const request = nonFictionProfilesRequest('The chapter.', rows);
     expect(request.system).toBe(NON_FICTION_PROFILES_SYSTEM);
-    expect(request.schema).toBe(PROFILES_SCHEMA);
+    expect(request.schema).toBe(NON_FICTION_PROFILES_SCHEMA);
     expect(request.user).toBe(
       '<chapter>\nThe chapter.\n</chapter>\n\nEntries:\n' +
-        '- habit loop | term | current: A cue, a routine and a reward.\n' +
-        '- Clara Dunmore | person | also: Dunmore | current: none\n' +
-        '- Peter Vance | person | also: Vance | current: none\n' +
-        '- keystone habit | term | also: Keystone habits | current: none',
+        '- habit loop | term | profile:\n  1. A cue, a routine and a reward.\n  2. It needs no effort.\n' +
+        '  kept apart until now as loop:\n  3. A circle of habit.\n' +
+        '- Clara Dunmore | person | also: Dunmore | no profile yet\n' +
+        '- Peter Vance | person | also: Vance | no profile yet\n' +
+        '- keystone habit | term | also: Keystone habits | no profile yet',
     );
-    expect(nonFictionProfilesRequest('x', rows, SPANISH_STORY_LEXICON).system).toContain('Write every profile in Spanish.');
+    expect(nonFictionProfilesRequest('x', rows, SPANISH_STORY_LEXICON).system).toContain('Write every sentence of a profile in Spanish.');
+  });
+
+  it('closes every object of its schema and asks for every field', () => {
+    const open: string[] = [];
+    const walk = (schema: Record<string, unknown>, at: string) => {
+      const properties = schema.properties as Record<string, Record<string, unknown>> | undefined;
+      if (properties) {
+        if (schema.additionalProperties !== false || JSON.stringify(schema.required) !== JSON.stringify(Object.keys(properties))) open.push(at);
+        for (const [key, value] of Object.entries(properties)) walk(value, `${at}.${key}`);
+      }
+      if (schema.items) walk(schema.items as Record<string, unknown>, `${at}[]`);
+    };
+    walk(NON_FICTION_PROFILES_SCHEMA as Record<string, unknown>, '');
+    expect(open).toEqual([]);
+  });
+
+  it('leaves room for a full batch in which every entry gets three long sentences with long quotes', () => {
+    const text = 'x'.repeat(30 * 6.2);
+    const quote = 'x'.repeat(25 * 6);
+    const sentences = [0, 1, 2].map(() => ({ text, quote, replaces: [1] }));
+    const profiles = Array.from({ length: NON_FICTION_PROFILES_BATCH }, () => ({ name: 'An entry of four words', sentences }));
+    expect(JSON.stringify({ profiles }).length / 3).toBeLessThan(NON_FICTION_PROFILES_MAX_OUTPUT_TOKENS);
   });
 });
 
@@ -178,191 +212,229 @@ describe('nonFictionProfilesRows', () => {
   });
 });
 
-describe('nonFictionProfileProblem', () => {
-  const cast = essayCast();
-  const later = nonFictionLaterNames(0, cast.text, cast.merge);
-
-  it('fails a profile that names a later term and one over the hard limit, and nothing else', () => {
-    expect(nonFictionProfileProblem('The loop from which a keystone habit is built.', later)).toEqual({
-      reason: 'names-later-entity',
-      detail: 'names keystone habit, which has not been introduced yet',
-    });
-    expect(nonFictionProfileProblem(words(PROFILE_MAX_WORDS), later)).toBeNull();
-    expect(nonFictionProfileProblem(words(PROFILE_MAX_WORDS + 1), later)).toMatchObject({ reason: 'too-long' });
-    expect(nonFictionProfileProblem('Perhaps a cue or a reward, as the narrator says of willpower.', later)).toBeNull();
-  });
-});
-
 describe('writeNonFictionProfiles', () => {
   const cast = essayCast();
   const rows = nonFictionProfilesRows(0, cast.text, cast.merge, cast.review, new Map());
   const later = nonFictionLaterNames(0, cast.text, cast.merge);
   const through = { chapter: 1, part: null };
+  const CHAPTER =
+    'Madder is a red root that dyers grind in autumn. It is steeped for three days in rain water.\n' +
+    'Woad gives a blue, and woad is weaker than indigo. Alum fixes the red of madder but not the blue of woad.';
+  const ROOT: Sentence = ['Madder is a red root.', 'Madder is a red root that dyers grind'];
+  const STEEP: Sentence = ['Madder is steeped for 3 days.', 'It is steeped for three days in rain water'];
+  const WOAD: Sentence = ['Woad gives a blue.', 'Woad gives a blue, and woad'];
+  const row = (entity: number, name: string, current: string | null = null, mentions = 1) => ({
+    entity,
+    name,
+    aliases: [] as string[],
+    current,
+    joined: [] as { name: string; profile: string }[],
+    mentions,
+  });
+  const much = PROFILE_MUCH_MENTIONS;
+  const texts = (result: StoryProfilesResult) => result.profiles.map((item) => [item.name, item.text]);
+  const listed = (user: string) => [...user.slice(user.indexOf('Entries:\n')).matchAll(/^- (.*?) \| /gmu)].map((match) => match[1]);
+
+  it('stores the sentences of each profile with the book\u2019s words for them, beside the profile as one text', async () => {
+    const ctx = fakeStepContext({}, () => reply({ madder: [ROOT, STEEP], woad: [] }));
+    const result = await writeNonFictionProfiles(ctx, through, CHAPTER, [row(1, 'madder'), row(2, 'woad')], later, 'en');
+    expect(result).toEqual({
+      through,
+      profiles: [{ entity: 1, name: 'madder', text: 'Madder is a red root. Madder is steeped for 3 days.' }],
+      dropped: [],
+      rewritten: 0,
+      sentences: [
+        {
+          entity: 1,
+          sentences: [
+            { text: ROOT[0], quote: ROOT[1], through },
+            { text: STEEP[0], quote: STEEP[1], through },
+          ],
+        },
+      ],
+      droppedSentences: [],
+      retiredSentences: [],
+    });
+    expect(ctx.requests).toHaveLength(1);
+  });
 
   it('gives each entry of one name its own profile, by the name it is listed under', async () => {
-    const named = [
-      { entity: 1, name: 'Tom', aliases: ['Tom'], current: null, joined: [] },
-      { entity: 2, name: "Tom (Marsh's son)", aliases: ['Tom'], current: null, joined: [] },
-    ];
-    const ctx = fakeStepContext({}, () => reply({ "Tom (Marsh's son)": 'A boy who rowed on the river.', Tom: 'A ship that carried wool.' }));
-    const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', named, later);
+    const named = [row(1, 'Woad'), row(2, 'Woad (the town)')];
+    const town: Sentence = ['A town named for a blue.', 'Woad gives a blue, and woad'];
+    const ctx = fakeStepContext({}, () => reply({ 'Woad (the town)': [town], Woad: [WOAD] }));
+    const result = await writeNonFictionProfiles(ctx, through, CHAPTER, named, later, 'en');
     expect(result.profiles.map((item) => [item.entity, item.text])).toEqual([
-      [1, 'A ship that carried wool.'],
-      [2, 'A boy who rowed on the river.'],
+      [1, 'Woad gives a blue.'],
+      [2, 'A town named for a blue.'],
     ]);
   });
 
-  it('keeps a good profile of a term', async () => {
-    const profile = 'A cue, a routine and a reward that follow one another. The book sets it against willpower.';
-    const ctx = fakeStepContext({}, () => reply({ 'habit loop': profile, 'Clara Dunmore': 'Not a row of this unit.' }));
-    const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', rows, later);
-    expect(result.profiles).toEqual([{ entity: cast.id('habit loop'), name: 'habit loop', text: profile }]);
-    expect(result.dropped).toEqual([]);
-    expect(ctx.requests[0].system).toBe(NON_FICTION_PROFILES_SYSTEM);
+  it('tells two entries of one name apart by what they are, and gives each its own sentences', async () => {
+    const named = [row(1, 'Woad'), { ...row(2, 'woad'), subkind: 'place' as const }];
+    const town: Sentence = ['Woad is a town of dyers.', 'Woad gives a blue, and woad'];
+    const ctx = fakeStepContext({}, () => reply({ 'Woad (term)': [WOAD], 'woad (place)': [town] }));
+    const result = await writeNonFictionProfiles(ctx, through, CHAPTER, named, later, 'en');
+    expect(listed(ctx.requests[0].user)).toEqual(['Woad (term)', 'woad (place)']);
+    expect(result.profiles.map((item) => [item.entity, item.name, item.text])).toEqual([
+      [1, 'Woad', WOAD[0]],
+      [2, 'woad', town[0]],
+    ]);
+    expect(result.unasked ?? []).toEqual([]);
   });
 
-  it('takes "None given" for no profile, so the current one stands, and keeps a real sentence that starts so', async () => {
-    const [loop, willpower] = rows;
-    const current = [
-      { ...loop, current: 'A cue, a routine and a reward.' },
-      { ...willpower, current: null, joined: [{ name: 'resolve', profile: 'The will to act.' }] },
-    ];
-    const ctx = fakeStepContext({}, () => reply({ 'habit loop': 'None given.', willpower: 'No description.' }));
-    const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', current, later, 'en');
-    expect(result.profiles.map((item) => [item.name, item.text])).toEqual([['willpower', 'The will to act.']]);
-    expect([result.dropped, result.rewritten, ctx.requests.length]).toEqual([[], 0, 1]);
-    const real = 'None of the Stoics doubted it.';
-    const kept = fakeStepContext({}, () => reply({ willpower: real }));
-    expect((await writeNonFictionProfiles(kept, through, 'The chapter.', rows, later, 'en')).profiles[0].text).toBe(real);
-    expect((await writeNonFictionProfiles(ctx, through, 'The chapter.', rows, later, 'de')).profiles[0].text).toBe('None given.');
+  it('asks for the first of two entries that are one in name and subkind, keeps what the other had, and records it', async () => {
+    const joining = { ...row(2, 'Woad'), joined: [{ name: 'pastel', profile: 'A blue dye.' }] };
+    const ctx = fakeStepContext({}, () => reply({ woad: [WOAD], madder: [ROOT] }));
+    const result = await writeNonFictionProfiles(ctx, through, CHAPTER, [row(1, 'woad', 'A plant.', much), joining, row(3, 'madder')], later, 'en');
+    expect(listed(ctx.requests[0].user)).toEqual(['woad (term)', 'madder']);
+    expect(result.unasked).toEqual([{ entity: 2, name: 'Woad' }]);
+    expect(result.profiles.map((item) => [item.entity, item.text])).toEqual([
+      [2, 'A blue dye.'],
+      [3, 'Madder is a red root.'],
+    ]);
   });
 
-  it('gives a profile that names a later term or runs too long one rewrite, then drops what still fails', async () => {
-    const answers = [
-      reply({ 'habit loop': 'The loop a keystone habit is one case of.', willpower: words(PROFILE_MAX_WORDS + 5) }),
-      reply({ 'habit loop': 'A cue, a routine and a reward.', willpower: words(PROFILE_MAX_WORDS + 1) }),
+  it('takes the sentences of a joined entry in, even when the reply leaves the entry out', async () => {
+    const joined = [{ name: 'pastel', profile: 'A blue dye. It ferments in vats.' }];
+    const asked = [
+      { ...row(1, 'woad', 'A plant.'), joined },
+      { ...row(2, 'madder'), joined },
     ];
-    const ctx = fakeStepContext({}, (_request, index) => answers[index]);
-    const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', rows, later);
-    expect(result.rewritten).toBe(2);
-    expect(result.profiles.map((item) => [item.name, item.text])).toEqual([['habit loop', 'A cue, a routine and a reward.']]);
-    expect(result.dropped.map((item) => [item.name, item.reason])).toEqual([['willpower', 'too-long']]);
-    expect(ctx.requests).toHaveLength(2);
-    expect(ctx.requests[1].system).toBe(NON_FICTION_PROFILES_REWRITE_SYSTEM);
-    expect(ctx.requests[1].user).toContain(
-      '- habit loop: "The loop a keystone habit is one case of." (names keystone habit, which has not been introduced yet)',
-    );
+    const ctx = fakeStepContext({}, () => reply({}));
+    const result = await writeNonFictionProfiles(ctx, through, CHAPTER, asked, later, 'en');
+    expect(texts(result)).toEqual([
+      ['woad', 'A plant. A blue dye. It ferments in vats.'],
+      ['madder', 'A blue dye. It ferments in vats.'],
+    ]);
+    expect(ctx.requests).toHaveLength(1);
+  });
+
+  it('passes over items it cannot read and keeps the rest', async () => {
+    const sentence = { text: ROOT[0], quote: ROOT[1], replaces: 'none' };
+    const items = [null, 4, { name: 'woad' }, { name: 'woad', profile: 'A blue dye.' }, { name: 7, sentences: [] }];
+    const answer = JSON.stringify({ profiles: [...items, { name: 'madder', sentences: [null, 'x', { text: 3 }, sentence] }] });
+    const ctx = fakeStepContext({}, () => answer);
+    const result = await writeNonFictionProfiles(ctx, through, CHAPTER, [row(1, 'madder'), row(2, 'woad')], later, 'en');
+    expect(texts(result)).toEqual([['madder', 'Madder is a red root.']]);
+    expect(ctx.requests).toHaveLength(1);
   });
 
   it('asks for a chapter dense with entries in batches, each with the chapter, and keeps every profile', async () => {
-    const many = Array.from({ length: NON_FICTION_PROFILES_BATCH * 2 + 5 }, (_, index) => ({
-      entity: 1000 + index,
-      name: `Entry ${index}`,
-      aliases: [],
-      current: null,
-      joined: [],
-    }));
-    const listed = (user: string) =>
-      user
-        .slice(user.indexOf('Entries:\n') + 9)
-        .split('\n')
-        .map((line) => line.slice(2, line.indexOf(' | ')));
-    const ctx = fakeStepContext({}, (request) => reply(Object.fromEntries(listed(request.user).map((name) => [name, `What ${name} is.`]))));
-    const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', many, later);
+    const many = Array.from({ length: NON_FICTION_PROFILES_BATCH * 2 + 5 }, (_, index) => row(1000 + index, `Entry ${index}`));
+    const ctx = fakeStepContext({}, (request) =>
+      reply(Object.fromEntries(listed(request.user).map((name) => [name, [[`${name} is a dye.`, WOAD[1]]] as Sentence[]]))),
+    );
+    const result = await writeNonFictionProfiles(ctx, through, CHAPTER, many, later, 'en');
     expect(ctx.requests.map((request) => listed(request.user).length)).toEqual([NON_FICTION_PROFILES_BATCH, NON_FICTION_PROFILES_BATCH, 5]);
-    expect(ctx.requests.every((request) => request.user.startsWith('<chapter>\nThe chapter.\n</chapter>'))).toBe(true);
-    expect(result.profiles.map((item) => item.entity)).toEqual(many.map((row) => row.entity));
-    expect(result).toMatchObject({ through, dropped: [], rewritten: 0 });
+    expect(ctx.requests.every((request) => request.user.startsWith(`<chapter>\n${CHAPTER}\n</chapter>`))).toBe(true);
+    expect(result.profiles.map((item) => item.entity)).toEqual(many.map((item) => item.entity));
   });
 
-  describe('for entries the unit is much about', () => {
-    const row = (entity: number, name: string, mentions: number | undefined, current: string | null = `Old ${name}.`) => ({
-      entity,
-      name,
-      aliases: [],
-      current,
-      joined: [] as { name: string; profile: string }[],
-      mentions,
-    });
-    const texts = (result: StoryProfilesResult) => result.profiles.map((item) => [item.name, item.text]);
-    const much = PROFILE_MUCH_MENTIONS;
-
-    it('asks once more for those left out or repeated, the most named first, and for no others', async () => {
+  describe('the one further request', () => {
+    it('is for entries the unit is much about that got nothing new, the most named first, and for no others', async () => {
       const asked = [
-        row(1, 'alum', much),
-        row(2, 'madder', much + 5),
-        row(3, 'weld', much - 1),
-        row(4, 'woad', much + 9),
-        row(5, 'teasel', undefined),
+        row(1, 'alum', 'Old alum.', much),
+        row(2, 'madder', 'Madder is a red root.', much + 5),
+        row(3, 'weld', 'Old weld.', much - 1),
+        row(4, 'woad', 'Old woad.', much + 9),
       ];
-      const answers = [reply({ madder: 'Old madder.', woad: 'New woad.' }), reply({ alum: 'New alum.', madder: 'New madder.', weld: 'New weld.' })];
+      const fixes: Sentence = ['Alum fixes the red of madder.', 'Alum fixes the red of madder'];
+      const answers = [reply({ madder: [ROOT], woad: [WOAD] }), reply({ alum: [fixes], madder: [STEEP], weld: [['Weld is new.', WOAD[1]]] })];
       const ctx = fakeStepContext({}, (_request, index) => answers[index]);
-      const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', asked, later);
+      const result = await writeNonFictionProfiles(ctx, through, CHAPTER, asked, later, 'en');
       expect(ctx.requests).toHaveLength(2);
       expect(ctx.requests[1].system).toBe(NON_FICTION_PROFILES_SYSTEM);
       expect(ctx.requests[1].user).toBe(
-        '<chapter>\nThe chapter.\n</chapter>\n\nEntries:\n' +
-          `- madder | term | current: Old madder.\n- alum | term | current: Old alum.\n\n${NON_FICTION_PROFILES_AGAIN}`,
+        `<chapter>\n${CHAPTER}\n</chapter>\n\nEntries:\n` +
+          '- madder | term | profile:\n  1. Madder is a red root.\n- alum | term | profile:\n  1. Old alum.' +
+          `\n\n${NON_FICTION_PROFILES_AGAIN}`,
       );
       expect(texts(result)).toEqual([
-        ['woad', 'New woad.'],
-        ['madder', 'New madder.'],
-        ['alum', 'New alum.'],
+        ['alum', 'Old alum. Alum fixes the red of madder.'],
+        ['madder', 'Madder is a red root. Madder is steeped for 3 days.'],
+        ['woad', 'Old woad. Woad gives a blue.'],
       ]);
     });
 
-    it('leaves a profile that comes back unchanged again, and asks no third time', async () => {
-      const ctx = fakeStepContext({}, () => reply({ madder: 'Old madder.' }));
-      const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', [row(1, 'madder', much), row(2, 'alum', much)], later);
-      expect(ctx.requests).toHaveLength(2);
-      expect(result).toEqual({ through, profiles: [], dropped: [], rewritten: 0 });
-    });
-
-    it('sends one such request for a unit of several batches, after them all', async () => {
-      const many = Array.from({ length: NON_FICTION_PROFILES_BATCH * 2 + 1 }, (_, at) => row(at, `Entry ${at}`, much + at));
-      const ctx = fakeStepContext({}, () => reply({}));
-      await writeNonFictionProfiles(ctx, through, 'The chapter.', many, later);
-      expect(ctx.requests).toHaveLength(4);
-      expect(ctx.requests[3].user.match(/^- Entry/gmu)).toHaveLength(NON_FICTION_PROFILES_BATCH);
-      expect(ctx.requests[3].user).toContain(`Entries:\n- Entry ${NON_FICTION_PROFILES_BATCH * 2} |`);
-    });
-
-    it('keeps the profiles it has when the further reply cannot be read, and takes none that fails a check', async () => {
-      const asked = [row(1, 'madder', much), row(2, 'woad', much), row(3, 'alum', much)];
-      const first = reply({ woad: 'New woad.' });
-      const unread = fakeStepContext({}, (_request, index) => (index === 0 ? first : 'no json'));
-      expect(texts(await writeNonFictionProfiles(unread, through, 'The chapter.', asked, later))).toEqual([['woad', 'New woad.']]);
-      expect(unread.requests).toHaveLength(2);
-      const second = reply({ madder: 'What a keystone habit needs.', alum: 'None given.' });
-      const failing = fakeStepContext({}, (_request, index) => (index === 0 ? first : second));
-      const result = await writeNonFictionProfiles(failing, through, 'The chapter.', asked, later, 'en');
-      expect(texts(result)).toEqual([['woad', 'New woad.']]);
-      expect(result.dropped.map((item) => [item.name, item.reason])).toEqual([['madder', 'names-later-entity']]);
-      expect(failing.requests).toHaveLength(2);
-    });
-
-    it('does not ask again for a profile a check dropped, but does for one only carried over from a joined entry', async () => {
-      const long = words(PROFILE_MAX_WORDS + 1);
-      const joined = { ...row(2, 'woad', much, null), joined: [{ name: 'pastel', profile: 'A blue dye.' }] };
-      const answers = [reply({ madder: long }), reply({ madder: long }), reply({ woad: 'A blue dye, fermented in vats.' })];
+    it('is also for an entry with no profile whose every sentence fell, and says what was wrong', async () => {
+      const wrong: Sentence = ['Madder is steeped for 5 days.', STEEP[1]];
+      const answers = [reply({ madder: [wrong], woad: [['Woad is best.', 'nowhere in the book at all']] }), reply({ madder: [STEEP] })];
       const ctx = fakeStepContext({}, (_request, index) => answers[index]);
-      const result = await writeNonFictionProfiles(ctx, through, 'The chapter.', [row(1, 'madder', much), joined], later);
-      expect(ctx.requests).toHaveLength(3);
-      expect(ctx.requests[2].user).not.toContain('- madder');
-      expect(texts(result)).toEqual([['woad', 'A blue dye, fermented in vats.']]);
+      const result = await writeNonFictionProfiles(
+        ctx,
+        through,
+        CHAPTER,
+        [row(1, 'madder', null, PROFILE_MIN_MENTIONS), row(2, 'woad', 'Old woad.')],
+        later,
+        'en',
+      );
+      expect(ctx.requests).toHaveLength(2);
+      expect(listed(ctx.requests[1].user)).toEqual(['madder']);
+      expect(ctx.requests[1].user).toContain(
+        `\n\n${NON_FICTION_PROFILES_AGAIN}\n\n${NON_FICTION_PROFILES_FAULTS}\n- madder: "Madder is steeped for 5 days." (its quote does not hold "5")`,
+      );
+      expect(texts(result)).toEqual([['madder', 'Madder is steeped for 3 days.']]);
+      expect(result.droppedSentences!.map((item) => [item.name, item.reason])).toEqual([
+        ['madder', 'number-not-in-quote'],
+        ['woad', 'quote-not-found'],
+      ]);
     });
 
-    it('counts every mention of the unit for a row', () => {
-      const text = Array.from({ length: much + 2 }, () => 'The madder was sold.').join(' ');
-      const dyed = essayCast({ c1p1: [{ name: 'madder', subkind: 'substance' }] }, undefined, [[text]]);
-      expect(nonFictionProfilesRows(0, dyed.text, dyed.merge, dyed.review, new Map(), 'en')[0].mentions).toBe(much + 2);
+    it('is not sent for the sake of entries named in passing, which join one that others need', async () => {
+      const wrong: Sentence = ['Madder is steeped for 5 days.', STEEP[1]];
+      const asked = async (mentions: number) => {
+        const ctx = fakeStepContext({}, () => reply({ madder: [wrong] }));
+        const rows = [row(1, 'madder', null, PROFILE_MIN_MENTIONS - 1), row(2, 'woad', 'Old woad.', mentions)];
+        await writeNonFictionProfiles(ctx, through, CHAPTER, rows, later, 'en');
+        return ctx.requests.map((request) => listed(request.user));
+      };
+      expect(await asked(1)).toEqual([['madder', 'woad']]);
+      expect(await asked(much)).toEqual([
+        ['madder', 'woad'],
+        ['woad', 'madder'],
+      ]);
+    });
+
+    it('is sent once for a unit of several batches, after them all, and never a third time', async () => {
+      const many = Array.from({ length: NON_FICTION_PROFILES_BATCH * 2 + 1 }, (_, at) => row(at, `Entry ${at}`, 'Old.', much + at));
+      const ctx = fakeStepContext({}, () => reply({}));
+      const result = await writeNonFictionProfiles(ctx, through, CHAPTER, many, later, 'en');
+      expect(ctx.requests).toHaveLength(4);
+      expect(listed(ctx.requests[3].user)).toHaveLength(NON_FICTION_PROFILES_BATCH);
+      expect(listed(ctx.requests[3].user)[0]).toBe(`Entry ${NON_FICTION_PROFILES_BATCH * 2}`);
+      expect(result.profiles).toEqual([]);
+    });
+
+    it('leaves what the unit has when its reply cannot be read', async () => {
+      const ctx = fakeStepContext({}, (_request, index) => (index === 0 ? reply({ woad: [WOAD] }) : 'no json'));
+      const result = await writeNonFictionProfiles(ctx, through, CHAPTER, [row(1, 'madder', null, much), row(2, 'woad')], later, 'en');
+      expect(texts(result)).toEqual([['woad', 'Woad gives a blue.']]);
+      expect(ctx.requests).toHaveLength(2);
+    });
+
+    it('is asked for an entry that only took in the sentences of another', async () => {
+      const joined = { ...row(1, 'woad', null, much), joined: [{ name: 'pastel', profile: 'A blue dye.' }] };
+      const ctx = fakeStepContext({}, (_request, index) => (index === 0 ? reply({}) : reply({ woad: [[WOAD[0], WOAD[1], [1]]] })));
+      const result = await writeNonFictionProfiles(ctx, through, CHAPTER, [joined], later, 'en');
+      expect(ctx.requests).toHaveLength(2);
+      expect(texts(result)).toEqual([['woad', 'Woad gives a blue.']]);
+      expect(result.retiredSentences).toEqual([{ entity: 1, name: 'woad', text: 'A blue dye.', reason: 'replaced' }]);
     });
   });
 
-  it('asks nothing when no entry gets a profile', async () => {
+  it('counts every mention of the unit for a row', () => {
+    const text = Array.from({ length: much + 2 }, () => 'The madder was sold.').join(' ');
+    const dyed = essayCast({ c1p1: [{ name: 'madder', subkind: 'substance' }] }, undefined, [[text]]);
+    expect(nonFictionProfilesRows(0, dyed.text, dyed.merge, dyed.review, new Map(), 'en')[0].mentions).toBe(much + 2);
+  });
+
+  it('asks nothing when no entry gets a profile, and fails only on a reply that cannot be read at all', async () => {
     const ctx = fakeStepContext({});
     expect(await writeNonFictionProfiles(ctx, through, '', [], later)).toEqual({ through, profiles: [], dropped: [], rewritten: 0 });
     expect(ctx.requests).toEqual([]);
+    const unread = fakeStepContext({}, () => 'no json');
+    await expect(writeNonFictionProfiles(unread, through, CHAPTER, rows, later)).rejects.toThrow();
+    expect(unread.requests).toHaveLength(2);
   });
 });
 
@@ -494,6 +566,12 @@ describe('linesForProfiles', () => {
     expect(run([], [profiles(1, { willpower: 'What a keystone habit spares. Second.' })])).toEqual([]);
     expect(run([], [profiles(1, { willpower: `${words(40)}. Second.` })])).toEqual([]);
   });
+
+  it('adds no line that is a note on the passage, in a language whose notes can be told', () => {
+    const profiled = [profiles(1, { willpower: 'A wish the passage argues against. Second.' })];
+    expect(run([], profiled)).toEqual([]);
+    expect(linesForProfiles([], profiled, cast.text, cast.merge, cast.review, 'fr')).toHaveLength(1);
+  });
 });
 
 describe('nonFictionProfilesAiStep', () => {
@@ -507,22 +585,64 @@ describe('nonFictionProfilesAiStep', () => {
   });
 
   it('is the profiles step of the story pipeline in id, slot, order and what it reads', () => {
-    expect(step).toMatchObject({ id: 'profiles', version: 4, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
+    expect(step).toMatchObject({ id: 'profiles', version: 5, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
     expect(step.optional).toBeUndefined();
     expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
   });
 
-  it('chains the units: the profile of chapter one is current in chapter two and changes its fingerprint', async () => {
-    const first = fakeStepContext(results(), () => reply({ willpower: 'The capacity to act against a present wish.' }));
-    const one = (await step.run(first, { id: 'c1' })) as StoryProfilesResult;
+  const LOOP: Sentence = ['A cue, a routine and a reward.', 'a cue, a routine and a reward that follow'];
+  const EASE: Sentence = ['The habit loop needs no effort.', 'A habit loop, unlike willpower, needs no effort'];
+
+  it('chains the units: the sentences of chapter one are numbered in chapter two, stay with their quotes, and change its fingerprint', async () => {
+    const first = fakeStepContext(results(), () => reply({ 'habit loop': [LOOP, EASE] }));
+    const one = (await step.run(first, { id: 'c1' })) as NonFictionProfilesResult;
     expect(first.requests[0].user).toContain('Dunmore studied at Harrow College');
-    const withOne = results({
-      c1: { ...one, profiles: [{ entity: cast.id('habit loop'), name: 'habit loop', text: 'A cue, a routine and a reward.' }] },
-    });
-    const second = fakeStepContext(withOne, () => reply({ 'Peter Vance': 'Teacher of Dunmore and member of the Reform Society.' }));
-    const two = (await step.run(second, { id: 'c2' })) as StoryProfilesResult;
-    expect(second.requests[0].user).toContain('- habit loop | term | current: A cue, a routine and a reward.');
-    expect(two.profiles.map((item) => item.name)).toEqual(['Peter Vance']);
-    expect(step.fingerprint(second, { id: 'c2' })).not.toBe(step.fingerprint(fakeStepContext(results()), { id: 'c2' }));
+    const example: Sentence = ['A keystone habit is one case of it.', 'A keystone habit is an example of a habit loop', [2]];
+    const second = fakeStepContext(results({ c1: one }), () => reply({ 'habit loop': [example] }));
+    const two = (await step.run(second, { id: 'c2' })) as NonFictionProfilesResult;
+    expect(second.requests[0].user).toContain(
+      '- habit loop | term | profile:\n  1. A cue, a routine and a reward.\n  2. The habit loop needs no effort.',
+    );
+    expect(two.profiles.map((item) => item.text)).toEqual(['A cue, a routine and a reward. A keystone habit is one case of it.']);
+    expect(two.sentences![0].sentences).toEqual([
+      { text: LOOP[0], quote: LOOP[1], through: { chapter: 1, part: null } },
+      { text: example[0], quote: example[1], through: { chapter: 2, part: null } },
+    ]);
+    const fingerprint = (saved: Record<string, StoryProfilesResult>) => step.fingerprint(fakeStepContext(results(saved)), { id: 'c2' });
+    expect(fingerprint({ c1: one })).not.toBe(fingerprint({}));
+    const requoted = {
+      ...one,
+      sentences: [{ ...one.sentences![0], sentences: one.sentences![0].sentences.map((item) => ({ ...item, quote: 'x' })) }],
+    };
+    expect(fingerprint({ c1: requoted })).not.toBe(fingerprint({ c1: one }));
+  });
+
+  it('numbers stored sentences as they were stored, and splits a profile stored without them', async () => {
+    const entity = cast.id('habit loop');
+    const text = 'A loop of Wm. Dunmore kind. It runs.';
+    const whole: NonFictionProfilesResult = {
+      through: { chapter: 1, part: null },
+      profiles: [{ entity, name: 'habit loop', text }],
+      dropped: [],
+      rewritten: 0,
+      sentences: [
+        {
+          entity,
+          sentences: [
+            { text: 'A loop of Wm. Dunmore kind.', quote: '' },
+            { text: 'It runs.', quote: '' },
+          ],
+        },
+      ],
+    };
+    const shown = async (saved: NonFictionProfilesResult) => {
+      const ctx = fakeStepContext(results({ c1: saved }), () => reply({}));
+      await step.run(ctx, { id: 'c2' });
+      return /^- habit loop .*\n((?: {2}\d.*\n)+)/mu.exec(ctx.requests[0].user)![1];
+    };
+    expect(await shown(whole)).toBe('  1. A loop of Wm. Dunmore kind.\n  2. It runs.\n');
+    const split = { ...whole };
+    delete split.sentences;
+    expect(await shown(split)).toBe('  1. A loop of Wm.\n  2. Dunmore kind.\n  3. It runs.\n');
   });
 });

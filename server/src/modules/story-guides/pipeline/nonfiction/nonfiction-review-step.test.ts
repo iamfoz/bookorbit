@@ -535,6 +535,35 @@ describe('evidence that two listed people are two', () => {
   });
 });
 
+describe('professors', () => {
+  it('joins "Prof.", "Professor" and the name alone across chapters, without a listing', () => {
+    expect(people({ name: 'Prof. Penn' }, { name: 'Penn' }).members([])).toEqual([[0, 1]]);
+    expect(people({ name: 'Penn' }, { name: 'Prof. Penn' }, { name: 'Professor Penn' }).members([])).toEqual([[0, 1, 2]]);
+    expect(people({ name: 'Prof. Hugh Penn' }, { name: 'Hugh Penn' }).members([])).toEqual([[0, 1]]);
+  });
+
+  it('keeps one apart from another title of the surname and from another professor', () => {
+    expect(people({ name: 'Prof. Penn' }, { name: 'Mrs. Penn' }).listed()).toEqual([]);
+    expect(people({ name: 'Prof. Penn' }, { name: 'Prof. Wren' }).listed()).toEqual([]);
+    expect(people({ name: 'Prof. Hugh Penn' }, { name: 'Prof. Martin Penn' }).listed()).toEqual([]);
+    // The title is no word the two share, so there is no join to take back.
+    const two = people({ name: 'Prof. Penn' }, { name: 'Prof. Wren' });
+    expect(applyNonFictionReview([{ ids: two.all, from: 1 }], two.merge, two.text).undone).toEqual([]);
+    expect(people([{ name: 'Prof. Penn' }, { name: 'Penn' }]).listed()).toEqual([]);
+  });
+
+  it('reads the short title in no book of a language without words of its own', () => {
+    const { merge, text } = people({ name: 'Prof. Penn' }, { name: 'Penn' });
+    expect(applyNonFictionReview([], merge, text, undefined, 'de').joins).toEqual([]);
+    expect(applyNonFictionReview([], merge, text, undefined, null).joins).toHaveLength(1);
+  });
+
+  it('shows the name as the book writes it', () => {
+    const { merge, text } = people({ name: 'Prof. Penn' }, { name: 'Penn' });
+    expect(applyNonFictionReview([], merge, text).cast.map((entity) => entity.name)).toEqual(['Prof. Penn']);
+  });
+});
+
 describe('plain duplicates', () => {
   it('joins a person named in full as a passage called another entry, without a listing', () => {
     const cast = people({ name: 'Goodman of Leeds', aliases: ['Miller of Leeds'] }, { name: 'Penn' }, { name: 'Miller of Leeds' });
@@ -599,7 +628,7 @@ describe('plain duplicates', () => {
 });
 
 describe('concepts, terms, substances and apparatus in the review', () => {
-  const dye = (first: string, second: string, names = ['orchil water', 'orchil waters']) =>
+  const dye = (first: string, second: string, names = ['orchil crème', 'orchil creme']) =>
     essayCast(
       { c1p1: [{ name: names[0], subkind: first }], c2p1: [{ name: names[1], subkind: second }] },
       (id) => [{ ids: [id(names[0]), id(names[1])], from: 2 }],
@@ -793,19 +822,19 @@ describe('the name of joined ideas', () => {
   });
 
   it('changes nothing for bodies, places and works', () => {
-    const club = (subkind: string) =>
+    const club = (subkind: string, first: string, second: string) =>
       joinedAs(
         [
-          ['Reform Club. Reform Club. Reform Club.', 'Reform Club'],
-          ['Reform Clubs.', 'Reform Clubs'],
-          ['Reform Clubs.', 'Reform Clubs'],
+          [`${first}. ${first}. ${first}.`, first],
+          [`${second}.`, second],
+          [`${second}.`, second],
         ],
         [],
         subkind,
       );
     for (const subkind of ['organisation', 'place', 'work', 'school'])
-      expect(club(subkind).cast, subkind).toEqual([['Reform Clubs', 'Reform Clubs', 'Reform Club']]);
-    expect(club('substance').cast).toEqual([['Reform Club', 'Reform Club', 'Reform Clubs']]);
+      expect(club(subkind, 'Reform Club', 'Reform Clubs').cast, subkind).toEqual([['Reform Clubs', 'Reform Clubs', 'Reform Club']]);
+    expect(club('substance', 'orchil crème', 'orchil creme').cast).toEqual([['orchil crème', 'orchil crème', 'orchil creme']]);
   });
 });
 
@@ -814,7 +843,7 @@ describe('nonFictionReviewAiStep', () => {
 
   it('is the review step of the story pipeline in id, slot and what it reads', () => {
     const { text, merge } = essayCast();
-    expect(step).toMatchObject({ id: 'review', version: 7, slot: 'careful', dependsOn: ['text', 'merge'] });
+    expect(step).toMatchObject({ id: 'review', version: 8, slot: 'careful', dependsOn: ['text', 'merge'] });
     const ctx = fakeStepContext({ text: { book: text }, merge: { book: merge } });
     expect(step.units(ctx)).toEqual([{ id: 'cast' }]);
     expect(step.fingerprint(ctx, { id: 'cast' })).toMatch(/^[0-9a-f]{64}$/u);

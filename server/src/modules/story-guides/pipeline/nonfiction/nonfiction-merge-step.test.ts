@@ -2,8 +2,9 @@ import { STORY_GUIDE_SUBKIND_KINDS, type StoryGuideSubkind } from '@bookorbit/ty
 
 import { entityKind, mergeNames } from '../merge-step';
 import { fakeStepContext } from '../step-context.testing';
+import { ENGLISH_STORY_LEXICON } from '../story-lexicon';
 import { ESSAY_BLOCKS, ESSAY_NAMES, essayCast } from './nonfiction-book.testing';
-import { nonFictionCastLexicon } from './nonfiction-cast-lexicon';
+import { nonFictionCastLexicon, withTitleForms } from './nonfiction-cast-lexicon';
 import {
   PASSAGE_IDEAS,
   mergeNonFictionNames,
@@ -171,6 +172,277 @@ describe('wordingKey', () => {
     expect(wordingKey('liberty of the individual', nonFictionCastLexicon('de'))).not.toBe(
       wordingKey('individual liberty', nonFictionCastLexicon('de')),
     );
+  });
+});
+
+describe('wordingKey of several words', () => {
+  const same = (a: string, b: string, words = cast) => wordingKey(a, words) === wordingKey(b, words);
+
+  it('leaves out a possessive, straight or curly, and the regular plural of the last word', () => {
+    for (const [a, b] of [
+      ["Hale's ring", 'Hale rings'],
+      ['Hale\u2019s rings', "Hale's ring"],
+      ["the weavers' knot", 'weavers knot'],
+      ['moth-box', 'Moth-Boxes'],
+      ['slate torch', 'slate torches'],
+      ['bone ash', 'bone ashes'],
+      ['line of pull', 'lines of pull'],
+    ])
+      expect(same(a, b), `${a} / ${b}`).toBe(true);
+  });
+
+  it('joins no words that only look so', () => {
+    for (const [a, b] of [
+      ['ash', 'ashes'],
+      ['axe', 'axes'],
+      ['well', 'the Wells'],
+      ['tilt axis', 'tilt axes'],
+      ['stone axe', 'stone axes'],
+      ['iron work', 'iron works'],
+      ['eye-glass', 'eye-glasses'],
+      ['tallow', 'tallow wax'],
+      ['weaver knot', 'weavers knot'],
+      ["Saint Hale's", 'Saint Hale'],
+    ])
+      expect(same(a, b), `${a} / ${b}`).toBe(false);
+  });
+
+  it('compares the words as they are where asked to, and in a language whose endings it does not know', () => {
+    expect(wordingKey('moth-box', cast, true)).not.toBe(wordingKey('moth-boxes', cast, true));
+    expect(same('moth-box', 'moth-boxes', nonFictionCastLexicon('de'))).toBe(false);
+    expect(same("Hale's ring", 'Hale ring', nonFictionCastLexicon('de'))).toBe(false);
+  });
+});
+
+describe('what is no entry of its own', () => {
+  type Listed = { name: string; aliases?: string[]; subkind?: string; what?: string };
+  const book = (passages: readonly (readonly [text: string, entries: Listed[]])[], language = 'en') => {
+    const { text, names } = essayCast(
+      Object.fromEntries(passages.map(([, entries], index) => [`c${index + 1}p1`, entries.map((entry) => ({ subkind: 'work', ...entry }))])),
+      undefined,
+      passages.map(([body]) => body.split('\n')),
+    );
+    return mergeNonFictionNames(text.passages, names, undefined, language);
+  };
+  const called = (merge: NonFictionCastMergeResult) => merge.entities.map((entity) => entity.name);
+
+  it('drops the label of a figure once for all its passages, whatever it was filed as', () => {
+    const merge = book([
+      ['See Fig. 2 and Plate IV of the loom.', [{ name: 'Fig. 2' }, { name: 'Plate IV', subkind: 'apparatus' }]],
+      ['See Fig. 2 and Table A.', [{ name: 'Fig. 2' }, { name: 'Table A', subkind: 'concept' }]],
+    ]);
+    expect(called(merge)).toEqual([]);
+    expect(merge.dropped).toEqual([
+      { name: 'Fig. 2', subkind: 'work', passages: ['c1p1', 'c2p1'], reason: 'figure-label' },
+      { name: 'Plate IV', subkind: 'apparatus', passages: ['c1p1'], reason: 'figure-label' },
+      { name: 'Table A', subkind: 'concept', passages: ['c2p1'], reason: 'figure-label' },
+    ]);
+    expect(merge.placement.c1p1).toEqual({});
+  });
+
+  it('tells a label from a name that starts like one', () => {
+    const { figureLabel } = cast;
+    for (const label of [
+      'Fig.2',
+      'FIG. IV',
+      'Figures 3 and 4',
+      'Figs. 2-5',
+      'Plates I and II',
+      'Diagram 3a',
+      'Illustration 4',
+      'Figure 3.2',
+      'Table 2.1',
+      'Fig. 3(a)',
+      'Figs. 2.1-2.3',
+      'Table No. 3',
+    ])
+      expect(figureLabel!.test(label), label).toBe(true);
+    for (const name of [
+      'Chapter 11',
+      'Table Mountain',
+      'Plate tectonics',
+      'Plate',
+      'Plate Mill',
+      'Table mix',
+      'Figure Eight',
+      'table a',
+      'Table Talk',
+    ])
+      expect(figureLabel!.test(name), name).toBe(false);
+    expect(nonFictionCastLexicon('de').figureLabel).toBeNull();
+  });
+
+  it('keeps a label with a real name under that name, and the written one in its passage', () => {
+    const merge = book([
+      ['Fig. 2, the treadle loom, is tall.', [{ name: 'Fig. 2', aliases: ['treadle loom'], subkind: 'apparatus' }]],
+      ['The treadle loom is old.', [{ name: 'treadle loom', subkind: 'apparatus' }]],
+    ]);
+    expect(called(merge)).toEqual(['treadle loom']);
+    expect(merge.entities[0].passages).toEqual(['c1p1', 'c2p1']);
+    expect(merge.placement.c1p1['fig 2']).toBe(0);
+    expect(merge.renamed).toEqual([{ from: 'Fig. 2', to: 'treadle loom' }]);
+    expect(called(book([['Fig. 2 is tall, the figure is old.', [{ name: 'Fig. 2', aliases: ['the figure'] }]]]))).toEqual([]);
+  });
+
+  it('keeps a label in a language whose words it does not know', () => {
+    expect(called(book([['Siehe Fig. 2.', [{ name: 'Fig. 2' }]]], 'de'))).toEqual(['Fig. 2']);
+  });
+
+  it('keeps what is no pointer: a thing in capitals, a law, and a plate or table the book speaks of as a work', () => {
+    const one = (text: string, name: string, subkind: string) => called(book([[text, [{ name, subkind }]]]));
+    expect(one('Soak FIGS for a night and stew them.', 'FIGS', 'substance')).toEqual(['FIGS']);
+    expect(one('Table A applies unless the articles exclude it.', 'Table A', 'law')).toEqual(['Table A']);
+    expect(one('The maker is bound (see Table A).', 'Table A', 'law')).toEqual(['Table A']);
+    expect(one('Hale etched Plate 43, which shows a man asleep.', 'Plate 43', 'work')).toEqual(['Plate 43']);
+    expect(one('The loom is tall (see Plate 43).', 'Plate 43', 'work')).toEqual([]);
+    expect(one('The loom is tall, as Fig. 8 shows.', 'Fig. 8', 'concept')).toEqual([]);
+  });
+
+  const printer = { name: 'Marsh & Sons, Limited', subkind: 'organisation' };
+  const places = ['Leeds', 'Selby'].map((name) => ({ name, subkind: 'place' }));
+  const LINE = 'Marsh & Sons, Limited, Leeds & Selby.';
+  const printed = (line: string, opening = 'The loom is old.', language = 'en', close = 'THE END.') =>
+    book(
+      [
+        [opening, []],
+        ['The loom was sold.', []],
+        [`So it was.\n${close}\n${line}\nA loom at work.`, [printer, ...places]],
+      ],
+      language,
+    );
+
+  it("drops a place or body named only in the printer's line", () => {
+    const merge = printed(LINE);
+    expect(called(merge)).toEqual([]);
+    expect(merge.dropped.map(({ name, reason }) => [name, reason])).toEqual([
+      ['Marsh & Sons, Limited', 'imprint'],
+      ['Leeds', 'imprint'],
+      ['Selby', 'imprint'],
+    ]);
+    for (const line of ['PRINTED BY MARSH & SONS, LIMITED, LEEDS AND SELBY.', 'Printed in Selby by Marsh & Sons, Limited, Leeds'])
+      expect(called(printed(line)), line).toEqual([]);
+    const front = book([
+      ['The Loom\nMarsh & Sons, Limited, Leeds and Selby\nThe loom is old.', [printer, ...places]],
+      ['It was sold.', []],
+    ]);
+    expect(called(front)).toEqual([]);
+  });
+
+  it('keeps one the book also speaks of, its title page in capitals aside', () => {
+    expect(called(printed(LINE, 'The loom stood in Leeds.'))).toEqual(['Leeds']);
+    expect(called(printed(LINE, 'READ AT THE LEEDS HALL\nThe loom is old.'))).toEqual([]);
+    expect(called(printed(LINE, `${'The loom is old.\n'.repeat(12)}THE FAIR OF LEEDS`))).toEqual(['Leeds']);
+    // One in the title page's capitals alone is in no such line.
+    const { text, names } = essayCast({ c1p1: [...places, { name: 'Whitby', subkind: 'place' }] }, undefined, [
+      ['Read at Whitby', LINE, 'It is old.'],
+    ]);
+    const passages = text.passages.map((passage) => ({ ...passage, text: passage.text.replace('Read at Whitby', 'READ AT WHITBY') }));
+    expect(called(mergeNonFictionNames(passages, names, undefined, 'en'))).toEqual(['Whitby']);
+  });
+
+  it('keeps those of a line that is a sentence, a bare name, long, or further inside the book', () => {
+    const all = ['Marsh & Sons, Limited', 'Leeds', 'Selby'];
+    expect(called(printed('Marsh & Sons, Limited, sold it in Leeds and Selby.'))).toEqual(all);
+    expect(called(printed('Printed by hand, it went from Marsh & Sons, Limited, to Leeds and Selby.'))).toEqual(all);
+    expect(called(printed(`${LINE} ${'Hull, York. '.repeat(10)}`))).toEqual(all);
+    expect(called(printed(LINE, undefined, undefined, 'The end.') && printed(`${LINE}\nA.\nB.\nC.`))).toEqual(all);
+    expect(
+      called(
+        book([
+          ['It is old.', []],
+          [LINE, [printer, ...places]],
+          ['It was sold.', []],
+        ]),
+      ),
+    ).toEqual(all);
+  });
+
+  it('keeps the place of a heading that only reads like a printer\u2019s line', () => {
+    const place = (name: string) => [{ name, subkind: 'place' }];
+    const opens = (line: string, name: string) =>
+      called(
+        book([
+          [`THE LOOM\n${line}\nThe first loom came from one shop.`, place(name)],
+          ['It was sold.', []],
+        ]),
+      );
+    expect(opens('Printed in Selby', 'Selby')).toEqual(['Selby']);
+    expect(opens('Set in Selby', 'Selby')).toEqual(['Selby']);
+    expect(opens('Printed in Selby by Hale & Sons', 'Selby')).toEqual([]);
+  });
+
+  it('reads a title page with a dedication run into it as one in capitals', () => {
+    const title = 'READ BEFORE THE WEAVERS OF THE LEEDS HALL, AND PRINTED FOR THEM. To Ann.';
+    expect(called(printed(LINE, `${title}\nThe loom is old.`))).toEqual([]);
+  });
+
+  it('keeps them in a language whose printers it does not know', () => {
+    expect(called(printed(LINE, undefined, 'de'))).toHaveLength(3);
+  });
+
+  it('drops the plural title of a list of people from the one it stands beside', () => {
+    const person = (name: string, ...aliases: string[]) => ({ name, aliases, subkind: 'person' });
+    const merge = book([
+      ['So Professors Hale and Marsh found.', [person('Professors Hale'), person('Marsh')]],
+      ['Then Hale wrote.', [person('Hale')]],
+    ]);
+    expect(called(merge)).toEqual(['Hale', 'Marsh']);
+    expect(merge.entities[0]).toMatchObject({
+      passages: ['c1p1', 'c2p1'],
+      names: [{ key: 'hale', text: 'Hale', at: { passage: 'c1p1', offset: 14, text: 'Hale' } }],
+    });
+    expect(merge.placement.c1p1).toEqual({ hale: 0, 'professors hale': 0, marsh: 1 });
+    expect(merge.renamed).toEqual([{ from: 'Professors Hale', to: 'Hale' }]);
+    expect(merge.plainNames).toEqual({});
+  });
+
+  it('reads "Prof." as a title and no first name or role', () => {
+    const person = (name: string, what: string, ...aliases: string[]) => ({ name, aliases, what, subkind: 'person' });
+    const full = book([
+      ['Hugh Hale wrote.', [person('Hugh Hale', 'a writer')]],
+      ['Prof. Hale, that is Hugh Hale, came.', [person('Prof. Hale', 'a guest', 'Hugh Hale')]],
+    ]);
+    expect(called(full)).toEqual(['Hugh Hale']);
+    const hughs = book([
+      ['Hugh Hale wrote.', [person('Hugh Hale', 'a writer')]],
+      ['Hugh Wren sang.', [person('Hugh Wren', 'a singer')]],
+      ['Prof. Hugh came.', [person('Prof. Hugh', 'a guest')]],
+      ['Hugh left.', [person('Hugh', 'prof at some school')]],
+    ]);
+    expect(hughs.entities).toHaveLength(4);
+  });
+
+  it('joins ideas and experiments by their looser wording, but no names and nothing a passage lists side by side', () => {
+    const two = (a: string, b: string, subkind: string, other = subkind) =>
+      book([
+        [`He saw ${a}. So ${a} it was.`, [{ name: a, subkind }]],
+        [`He saw ${b}. So ${b} it was.`, [{ name: b, subkind: other }]],
+      ]);
+    expect(two("Hale's Trial", 'Hale trial', 'experiment').joined).toEqual([{ name: 'Hale trial', into: "Hale's Trial" }]);
+    expect(two('moth-lamp', 'Moth-Lamps', 'apparatus', 'concept').joined).toEqual([{ name: 'Moth-Lamps', into: 'moth-lamp' }]);
+    for (const subkind of ['place', 'organisation', 'work', 'law', 'event'])
+      expect(two('Hale Moor', 'Hale Moors', subkind).joined, subkind).toEqual([]);
+    expect(two('Moth Lamps', 'moth lamp', 'work', 'concept').entities).toHaveLength(2);
+    const said = (one: string, other: string, subkind: string) =>
+      book([
+        [`He saw the ${one}. So the ${one} it was.`, [{ name: one, subkind, what: 'The loss one weaver must show.' }]],
+        [`He saw ${other}. So ${other} it was.`, [{ name: other, subkind, what: 'Money a court awards.' }]],
+      ]).entities.map((entity) => entity.name);
+    for (const subkind of ['term', 'concept', 'law'])
+      expect(said('special claim', 'special claims', subkind)).toEqual(['special claim', 'special claims']);
+    const beside = book([['The moth-lamp is one of the moth-lamps.', ['moth-lamp', 'moth-lamps'].map((name) => ({ name, subkind: 'concept' }))]]);
+    expect(beside.joined).toEqual([]);
+  });
+
+  it('loses no place whose wording is that of one already joined by its spelling', () => {
+    const merge = book(['Hale Marsden', 'Hale Marsdon', 'Hale-Marsdon'].map((name) => [`He saw ${name}.`, [{ name, subkind: 'place' }]] as const));
+    expect(merge.entities.map(({ name, passages }) => [name, passages])).toEqual([['Hale Marsden', ['c1p1', 'c2p1', 'c3p1']]]);
+  });
+
+  it('never changes the shared titles', () => {
+    expect(withTitleForms(ENGLISH_STORY_LEXICON, cast).titles.has('prof')).toBe(true);
+    expect(ENGLISH_STORY_LEXICON.titles.has('prof')).toBe(false);
+    expect(withTitleForms(ENGLISH_STORY_LEXICON, nonFictionCastLexicon('de'))).toBe(ENGLISH_STORY_LEXICON);
   });
 });
 
@@ -633,7 +905,7 @@ describe('nonFictionMergeAiStep', () => {
   it('is the merge step of the story pipeline in id, slot and what it reads, and runs the non-fiction merge', async () => {
     const step = nonFictionMergeAiStep();
     const { text, names, merge } = essayCast();
-    expect(step).toMatchObject({ id: 'merge', version: 7, slot: null, dependsOn: ['text', 'names'] });
+    expect(step).toMatchObject({ id: 'merge', version: 8, slot: null, dependsOn: ['text', 'names'] });
     const ctx = fakeStepContext({ text: { book: text }, names: Object.fromEntries(names) });
     expect(step.units(ctx)).toEqual([{ id: 'book' }]);
     expect(step.fingerprint(ctx, { id: 'book' })).toBe(step.fingerprint(ctx, { id: 'book' }));

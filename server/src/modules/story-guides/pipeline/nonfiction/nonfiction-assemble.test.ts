@@ -86,7 +86,7 @@ describe('assembleNonFictionGuide', () => {
   const { cast, input, payload, dropped } = guide();
   const entity = (key: string) => payload.entities.find((item) => item.key === key)!;
 
-  it('is the story payload with only optional fields added', () => {
+  it('is the story payload with only optional fields and early lines added', () => {
     const story = assembleStoryGuide(input).payload;
     const bare: StoryGuidePayloadV1 = JSON.parse(JSON.stringify(payload));
     delete bare.variant;
@@ -98,8 +98,10 @@ describe('assembleNonFictionGuide', () => {
     for (const line of bare.summaries ?? []) delete line.claim;
     const unordered = (built: StoryGuidePayloadV1) => {
       const byText = (a: { text: string }, b: { text: string }) => (a.text < b.text ? -1 : a.text > b.text ? 1 : 0);
-      return { ...built, entities: built.entities.map((item) => ({ ...item, names: [...item.names].sort(byText) })) };
+      return { ...built, entities: built.entities.map((item) => ({ ...item, lines: [], names: [...item.names].sort(byText) })) };
     };
+    for (const item of story.entities.filter((one) => one.lines.length > 0)) expect(entity(item.key).lines).toEqual(item.lines);
+    expect(entity('stoics').lines).toEqual([{ through: { s: 2, end: true }, text: 'Taught the doctrine of willpower' }]);
     expect(unordered(bare)).toEqual(unordered(JSON.parse(JSON.stringify(story))));
     expect(payload.format).toBe(1);
     expect(payload.variant).toBe('nonfiction');

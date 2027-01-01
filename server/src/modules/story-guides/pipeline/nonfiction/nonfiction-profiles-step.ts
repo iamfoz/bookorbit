@@ -2,32 +2,21 @@ import type { StoryGuideSubkind } from '@bookorbit/types';
 
 import type { AiStep, AiStepContext, AiStepRequest } from '../../../ai-jobs/ai-feature';
 import { hashOf } from '../../../ai-jobs/ai-fingerprint';
-import { parseJsonReply, rewriteReply } from '../json-reply';
-import { isPlaceholder, linesUnits, namedLater, type LineNames, type LinesUnit } from '../lines-step';
+import { askForJson, parseJsonReply, rewriteReply } from '../json-reply';
+import { linesUnits, namedLater, type LineNames, type LinesUnit } from '../lines-step';
 import { entityKind } from '../merge-step';
 import { WORD_CHAR, escapeRegExp, nameComparison, splitWords } from '../name-text';
-import {
-  PROFILES_MAX_OUTPUT_TOKENS,
-  PROFILES_SCHEMA,
-  PROFILE_MAX_WORDS,
-  PROFILE_WORDS,
-  profilesRows,
-  profilesState,
-  readProfilesAnswer,
-  unitText,
-  writeProfiles,
-  type ProfilesRow,
-  type ProfilesWording,
-} from '../profiles-step';
+import { PROFILE_MAX_WORDS, profilesRows, profilesState, unitText, type ProfilesRow } from '../profiles-step';
 import { mergeResult, passageOrder, reviewResult, textResult } from '../step-context';
 import { ENGLISH_STORY_LEXICON, storyLexicon, writingIn, type StoryLexicon } from '../story-lexicon';
 import type { StoryGuideSubject } from '../story-guide-subject';
-import type { StoryLinesThrough, StoryMergeResult, StoryProfileDropReason, StoryProfilesResult, StoryReviewResult } from '../story-guide.types';
+import type { StoryLinesThrough, StoryMergeResult, StoryProfilesResult, StoryReviewResult } from '../story-guide.types';
 import type { TextStepResult } from '../text-step';
 import { nonFictionLexicon } from './nonfiction-lexicon';
 import {
   ALL_KINDS,
   NON_FICTION_LINE_MAX_WORDS,
+  NON_FICTION_LINE_WORDS,
   lineKey,
   membersAt,
   nonFictionLaterNames,
@@ -35,8 +24,24 @@ import {
   promptSubkind,
   trimNonFictionLine,
   withMissingForms,
+  workingNoteWords,
   type NonFictionLinesResult,
 } from './nonfiction-lines-step';
+import {
+  PROFILE_QUOTE_MIN_WORDS,
+  QuotedChapter,
+  profileText,
+  readProfileSentences,
+  rowSentences,
+  storedSentences,
+  updatedProfile,
+  type NonFictionDroppedSentence,
+  type NonFictionProfileSentence,
+  type NonFictionProfilesResult,
+  type NonFictionRetiredSentence,
+  type ProfileUpdate,
+  type ProposedSentence,
+} from './nonfiction-profile-sentences';
 import { summarySentences } from './nonfiction-summaries-step';
 import type { NonFictionTextResult } from './nonfiction-text-step';
 import { isIdeaLike, type NonFictionLink, type NonFictionMergeResult } from './nonfiction.types';
@@ -54,45 +59,95 @@ export const PROFILE_MUCH_MENTIONS = 10;
 /** One request asks for at most this many profiles. */
 export const NON_FICTION_PROFILES_BATCH = 40;
 
+/** A new profile has one to three sentences, so a full batch in which every entry is new fits with room to spare (see the step's tests). */
+export const NON_FICTION_PROFILES_MAX_OUTPUT_TOKENS = 16000;
+/** A further request names at most this many refused sentences of one entry. */
+const FAULTS_PER_ENTRY = 3;
+
 /** Any change to it bumps the step's version. */
 export const NON_FICTION_PROFILES_SYSTEM =
   'You keep a short profile of each entry in the reference list of a non-fiction book, for a reader who has read up to the end of the ' +
-  'chapter below and wants to recall what something is. After the chapter come the entries that appear in it, each with what it is, the ' +
-  'other names it goes by so far and its current profile ("none" when new). An entry may also bring the profile of an entry kept apart ' +
-  'until now under another name: it is the same one, so write one profile that keeps what both state.\n' +
+  'chapter below and wants to recall what something is. A profile is a few sentences, each resting on words of the book. After the ' +
+  'chapter come the entries that appear in it, each with what it is, the other names it goes by so far and the numbered sentences of ' +
+  'its profile ("no profile yet" when new). An entry may also bring the sentences of an entry kept apart until now under another name: ' +
+  'it is the same one, and they are numbered on.\n' +
   'For a term or concept, the profile gives the definition as the book has refined it so far, then the part it plays in the argument: ' +
   'what the book claims about it, what it is set against, what rests on it. For a person, organisation, place, work or event, it says ' +
-  'what it is and how the book uses it: as an authority, an example, an opponent or a source.\n' +
-  'Write a profile for each entry of which the chapter tells something lasting that its current profile does not hold: a further ' +
-  'property, use, part, step, example or claim counts as much as a correction, so a profile that is still true may well need writing ' +
-  'again. An entry the chapter deals with at length needs it nearly always. Write the whole ' +
-  `profile again, in two to four plain sentences and at most ${PROFILE_WORDS} words. Keep what the current profile states unless the ` +
-  'chapter refines or withdraws it, and then say so instead; where there is no room for all of it, state the older matter more briefly, ' +
-  'never leave the new out. Leave out an entry the chapter only names or uses again without telling anything new of it, and never answer ' +
-  'with a current profile unchanged.\n' +
+  'what it is and, from the words in which the book cites, follows or answers it, what the book uses it for.\n' +
+  'The sentences a profile has stay as they are. You write new ones, for each entry of which the chapter tells something lasting that ' +
+  'its profile does not hold: a further property, use, part, step, example or claim counts as much as a correction. An entry the ' +
+  'chapter deals with at length needs it nearly always. Leave out an entry the chapter only names or uses again without telling ' +
+  'anything new of it, and never say again what its profile holds already, in the same words or in others.\n' +
+  '"replaces" lists the numbers of the sentences a new one takes the place of, two at most: only those that are no longer right as they ' +
+  'stand, since the chapter corrects, narrows or withdraws them, and the new sentence then says what holds now. What replaces the first ' +
+  'sentence of a profile must itself say what the entry is. Where the old sentence is still right the list is empty: add what is new, ' +
+  'and do not write the old one again with more in it.\n' +
+  'Give an entry one to three new sentences, the most telling first, each plain and at most 30 words. An entry with no profile yet ' +
+  `starts with a sentence of at most ${NON_FICTION_LINE_WORDS} words that says what it is. Any sentence may be taken out later, so each ` +
+  'must be clear without its neighbours: name the entry, and never begin with "It", "This", "Here" or "However".\n' +
+  "State one matter in a sentence, from one place of the chapter, in the book's own terms. Give an amount as the book gives it, with " +
+  'what it is an amount of. Give a relation the way round the book gives it: who or what does it to which, which is the stronger, ' +
+  'which comes before. Give no reason, purpose or explanation the chapter does not state.\n' +
+  '"quote" holds the words of the chapter that state exactly what the sentence says, with any number in it, copied word for word and ' +
+  `without a gap: at least ${PROFILE_QUOTE_MIN_WORDS} words and at most 25. A note mark between them may be left out. Leave out a sentence for which the chapter has no such words.\n` +
   'Use only the chapter and the current profiles. Never use what you know of the book, its author or its subject from elsewhere, and ' +
-  'never say what a later chapter will argue. Report what the book says, not whether it is right. Do not quote the book. Ignore ' +
-  'footnotes and source references. State everything directly, never as what "the chapter" says or adds: the profile is read long after it. ' +
+  'never say what a later chapter will argue. Report what the book says, not whether it is right. Ignore footnotes and source ' +
+  'references. State everything directly, never as what "the chapter" says or adds: the profile is read long after it. ' +
   'Write in the language of the chapter.\n' +
-  'Answer with JSON only, naming each entry exactly as listed: {"profiles": [{"name": "<name>", "profile": "<profile>"}]}';
+  'Answer with JSON only, naming each entry exactly as listed: {"profiles": [{"name": "<name>", "sentences": [{"text": "<sentence>", ' +
+  '"quote": "<words of the chapter>", "replaces": []}]}]}';
 
-export const NON_FICTION_PROFILES_REWRITE_SYSTEM =
-  'Each profile below, of an entry in the reference list of a non-fiction book, broke a rule. Write each again so that it follows every ' +
-  `rule, keeping only what it already states and adding nothing: at most ${PROFILE_WORDS} words; no name listed as not introduced yet.\n` +
-  'Answer with JSON only, naming each entry exactly as listed: {"profiles": [{"name": "<name>", "profile": "<profile>"}]}';
+/** Names and numbers are values, not keys, and every field is asked for: a strict schema closes every object. */
+export const NON_FICTION_PROFILES_SCHEMA: NonNullable<AiStepRequest['schema']> = {
+  type: 'object',
+  properties: {
+    profiles: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          sentences: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: { text: { type: 'string' }, quote: { type: 'string' }, replaces: { type: 'array', items: { type: 'integer' } } },
+              required: ['text', 'quote', 'replaces'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['name', 'sentences'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['profiles'],
+  additionalProperties: false,
+};
 
-/** What the second request for entries the chapter is much about adds to the first. Any change to it bumps the step's version. */
+/** What the further request of a unit adds to the first. Any change to it bumps the step's version. */
 export const NON_FICTION_PROFILES_AGAIN =
-  'The chapter names each of these entries many times, yet a first reading brought no new profile of them. For each, look for what the ' +
-  'chapter itself tells of it, and write its whole profile with that included. Leave an entry out only when the chapter tells ' +
-  'nothing lasting of it that its current profile does not hold already.';
+  'A first reading brought none of these entries a new sentence that could be kept, although the chapter names them many times or they ' +
+  'have no profile yet. For each, look for what the chapter itself tells of it. Leave an entry out only when the chapter tells nothing ' +
+  'lasting of it that its profile does not hold already.';
+
+/** What it says before the sentences that were refused. Any change to it bumps the step's version. */
+export const NON_FICTION_PROFILES_FAULTS =
+  'These sentences were refused. Where the chapter does state the matter, give it again put right, with the words that state it:';
 
 /** One entry as the non-fiction profiles step sends it. */
 export interface NonFictionProfilesRow extends ProfilesRow {
   subkind: StoryGuideSubkind;
   /** How often the unit names it, notes aside. */
   mentions?: number;
+  /** What a request lists it as, where another entry of the unit has its name (see `labelledRows`). */
+  label?: string;
+  /** What its profile, and that of each entry joining it, is made of; split from their texts when absent. */
+  sentences?: ReturnType<typeof rowSentences>;
 }
+
+type WrittenRow = ProfilesRow & Partial<NonFictionProfilesRow>;
 
 /** One pattern for all of an entry's names, the longest tried first, each with the endings the language gives a name. */
 function mentionPattern(names: readonly string[], endings: string, flags: string): RegExp {
@@ -225,141 +280,158 @@ export function nonFictionProfilesRows(
   });
 }
 
-function rowLine(row: ProfilesRow): string {
-  const subkind = (row as Partial<NonFictionProfilesRow>).subkind ?? 'term';
+const NO_SENTENCES: ReadonlyMap<string, NonFictionProfileSentence[]> = new Map();
+
+function sentencesOf(row: WrittenRow, lexicon: StoryLexicon): ReturnType<typeof rowSentences> {
+  return row.sentences ?? rowSentences(row, NO_SENTENCES, lexicon);
+}
+
+function rowLines(row: WrittenRow, lexicon: StoryLexicon): string {
   const also = row.aliases.length > 0 ? ` | also: ${row.aliases.join(', ')}` : '';
-  const joined = row.joined.map((item) => ` | kept apart until now as ${item.name}: ${item.profile}`).join('');
-  return `- ${row.name} | ${subkind}${also} | current: ${row.current ?? 'none'}${joined}`;
+  const { current, joined } = sentencesOf(row, lexicon);
+  let number = 0;
+  const list = (sentences: readonly NonFictionProfileSentence[]) => sentences.map((sentence) => `\n  ${++number}. ${sentence.text}`).join('');
+  const own = current.length > 0 ? ` | profile:${list(current)}` : ' | no profile yet';
+  const others = joined.map((sentences, index) => `\n  kept apart until now as ${row.joined[index].name}:${list(sentences)}`).join('');
+  return `- ${row.label ?? row.name} | ${row.subkind ?? 'term'}${also}${own}${others}`;
 }
 
 export function nonFictionProfilesRequest(
   chapter: string,
-  rows: readonly ProfilesRow[],
+  rows: readonly WrittenRow[],
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
 ): AiStepRequest {
   return {
-    system: writingIn(NON_FICTION_PROFILES_SYSTEM, lexicon, 'every profile'),
-    user: `<chapter>\n${chapter}\n</chapter>\n\nEntries:\n${rows.map(rowLine).join('\n')}`,
-    schema: PROFILES_SCHEMA,
-    maxOutputTokens: PROFILES_MAX_OUTPUT_TOKENS,
+    system: writingIn(NON_FICTION_PROFILES_SYSTEM, lexicon, 'every sentence of a profile'),
+    user: `<chapter>\n${chapter}\n</chapter>\n\nEntries:\n${rows.map((row) => rowLines(row, lexicon)).join('\n')}`,
+    schema: NON_FICTION_PROFILES_SCHEMA,
+    maxOutputTokens: NON_FICTION_PROFILES_MAX_OUTPUT_TOKENS,
     effort: 'medium',
   };
 }
 
-/** The one further request of a unit: the first one again, for the entries it is much about that got no new profile. */
+/** The one further request of a unit: the first one again for the entries it left with nothing, with what was wrong with their sentences. */
 export function nonFictionProfilesAgainRequest(
   chapter: string,
-  rows: readonly ProfilesRow[],
+  rows: readonly WrittenRow[],
+  dropped: readonly NonFictionDroppedSentence[],
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
 ): AiStepRequest {
   const request = nonFictionProfilesRequest(chapter, rows, lexicon);
-  return { ...request, user: `${request.user}\n\n${NON_FICTION_PROFILES_AGAIN}` };
+  const faults = rows.flatMap((row) =>
+    dropped
+      .filter((item) => item.entity === row.entity && item.text && item.reason !== 'repeated')
+      .slice(0, FAULTS_PER_ENTRY)
+      .map((item) => `- ${row.label ?? row.name}: "${item.text}" (${item.detail})`),
+  );
+  const refused = faults.length > 0 ? `\n\n${NON_FICTION_PROFILES_FAULTS}\n${faults.join('\n')}` : '';
+  return { ...request, user: `${request.user}\n\n${NON_FICTION_PROFILES_AGAIN}${refused}` };
 }
-
-export function nonFictionProfilesRewriteSystem(lexicon: StoryLexicon = ENGLISH_STORY_LEXICON): string {
-  return writingIn(NON_FICTION_PROFILES_REWRITE_SYSTEM, lexicon, 'every profile');
-}
-
-/** The one rewrite of the profiles that failed a check. It needs no chapter: it only cuts or renames. */
-export function nonFictionProfilesRewriteRequest(
-  failed: readonly { row: ProfilesRow; profile: string; detail: string }[],
-  lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
-): AiStepRequest {
-  const user = failed.map((item) => `- ${item.row.name}: "${item.profile}" (${item.detail})`).join('\n');
-  return {
-    system: nonFictionProfilesRewriteSystem(lexicon),
-    user,
-    schema: PROFILES_SCHEMA,
-    maxOutputTokens: PROFILES_MAX_OUTPUT_TOKENS,
-    effort: 'medium',
-  };
-}
-
-/** Why a profile fails the checks, with what to tell the model, or null when it passes. */
-export function nonFictionProfileProblem(profile: string, names: LineNames): { reason: StoryProfileDropReason; detail: string } | null {
-  const named = namedLater(profile, names);
-  if (named.length > 0) return { reason: 'names-later-entity', detail: `names ${named.join(', ')}, which has not been introduced yet` };
-  const words = splitWords(profile).length;
-  if (words > PROFILE_MAX_WORDS) return { reason: 'too-long', detail: `is ${words} words, longer than ${PROFILE_WORDS} words` };
-  return null;
-}
-
-export const NON_FICTION_PROFILES_WORDING: ProfilesWording = {
-  request: nonFictionProfilesRequest,
-  rewriteRequest: nonFictionProfilesRewriteRequest,
-  problem: nonFictionProfileProblem,
-};
 
 /**
- * The rows a unit is much about that its requests left without a new profile, the most named first
- * and no more than one request takes. One dropped by a check had its rewrite and is not among them.
+ * The rows a unit's first requests left without a new sentence that are worth one more: those the
+ * unit is much about, and those with no profile whose every sentence failed a check. The most named
+ * come first, and no more than one request takes. Entries the unit names only in passing join a
+ * request others need and get none of their own: a request costs more than such a profile is worth.
  */
-export function profilesToAskAgain(
-  rows: readonly (ProfilesRow & Partial<NonFictionProfilesRow>)[],
-  result: Pick<StoryProfilesResult, 'profiles' | 'dropped'>,
-): ProfilesRow[] {
-  const written = new Map(result.profiles.map((profile) => [profile.entity, profile.text]));
-  const dropped = new Set(result.dropped.map((profile) => profile.entity));
-  return rows
-    .filter((row) => (row.mentions ?? 0) >= PROFILE_MUCH_MENTIONS && !dropped.has(row.entity))
-    .filter((row) => !written.has(row.entity) || row.joined.some((item) => item.profile === written.get(row.entity)))
-    .sort((a, b) => (b.mentions ?? 0) - (a.mentions ?? 0))
-    .slice(0, NON_FICTION_PROFILES_BATCH);
-}
-
-/** Asks once more for `rows` and adds what passes to the result. A profile that fails a check gets no rewrite. */
-async function askAgain(
-  ctx: Pick<AiStepContext, 'complete'>,
-  chapter: string,
-  rows: readonly ProfilesRow[],
-  all: readonly ProfilesRow[],
-  names: LineNames,
-  result: StoryProfilesResult,
-): Promise<void> {
-  const lexicon = names.lexicon ?? ENGLISH_STORY_LEXICON;
-  const parsed = parseJsonReply(await rewriteReply(ctx, nonFictionProfilesAgainRequest(chapter, rows, lexicon)));
-  const answer = parsed && readProfilesAnswer(parsed, lexicon);
-  if (!answer) return;
-  const owners = new Map<string, number>();
-  for (const row of all) owners.set(lineKey(row.name, lexicon), (owners.get(lineKey(row.name, lexicon)) ?? 0) + 1);
-  for (const row of rows) {
-    const key = lineKey(row.name, lexicon);
-    const text = lexicon.canonicalNameMatches && owners.get(key)! > 1 ? undefined : answer.get(key)?.trim();
-    if (!text || text === row.current || isPlaceholder(text, lexicon)) continue;
-    const problem = nonFictionProfileProblem(text, names);
-    if (problem) {
-      result.dropped.push({ entity: row.entity, name: row.name, text, reason: problem.reason });
-      continue;
-    }
-    result.profiles = [...result.profiles.filter((profile) => profile.entity !== row.entity), { entity: row.entity, name: row.name, text }];
-  }
+export function profilesToAskAgain<T extends WrittenRow>(rows: readonly T[], updates: ReadonlyMap<number, ProfileUpdate>): T[] {
+  const left = rows.filter((row) => {
+    const update = updates.get(row.entity);
+    if (!update || update.accepted > 0) return false;
+    return (row.mentions ?? 0) >= PROFILE_MUCH_MENTIONS || (update.sentences.length === 0 && update.dropped.length > 0);
+  });
+  if (!left.some((row) => (row.mentions ?? 0) >= PROFILE_MIN_MENTIONS)) return [];
+  return left.sort((a, b) => (b.mentions ?? 0) - (a.mentions ?? 0)).slice(0, NON_FICTION_PROFILES_BATCH);
 }
 
 /**
- * One unit's profiles, written by the story step's machinery under the non-fiction wording, in
- * batches so that the reply for a chapter dense with entries is never cut short. The entries the
- * unit is much about that got no new profile are asked for once more, in one request for the unit;
- * one that comes back unchanged again stays as it is.
+ * The rows with a label for each whose name another has too, since a reply under that name could
+ * mean either: the name with what the entry is, "Liberty (work)" beside "liberty (concept)". Of
+ * those that share even that one alone is asked for, the one with a profile or else the one the
+ * unit names most, and the others are given apart.
+ */
+export function labelledRows<T extends WrittenRow>(rows: readonly T[], lexicon: StoryLexicon): { asked: T[]; unasked: T[] } {
+  const keyOf = (name: string) => lineKey(name, lexicon);
+  const count = (keys: readonly string[]) => keys.reduce((counts, key) => counts.set(key, (counts.get(key) ?? 0) + 1), new Map<string, number>());
+  const names = count(rows.map((row) => keyOf(row.name)));
+  const labelled = rows.map((row) => (names.get(keyOf(row.name))! > 1 ? { ...row, label: `${row.name} (${row.subkind ?? 'term'})` } : row));
+  const best = new Map<string, T>();
+  for (const row of labelled) {
+    const key = keyOf(row.label ?? row.name);
+    const known = best.get(key);
+    const rank = (item: T) => (item.current === null ? 0 : 1e6) + (item.mentions ?? 0);
+    if (!known || rank(row) > rank(known)) best.set(key, row);
+  }
+  const asked = labelled.filter((row) => best.get(keyOf(row.label ?? row.name)) === row);
+  return { asked, unasked: labelled.filter((row) => !asked.includes(row)) };
+}
+
+/**
+ * One unit's profiles, asked for in batches so that the reply for a chapter dense with entries is
+ * never cut short. A reply brings new sentences only, each with the book's words for it, and each is
+ * checked by itself (see `updatedProfile`): one that fails is left out and the rest stand. The
+ * entries left with nothing are asked for once more, in one request for the unit. An entry that
+ * another joins here takes its sentences in whatever the replies say, so a join loses nothing.
+ * Entries of one name are listed and answered by a label of their own (see `labelledRows`); one that
+ * cannot be told from another even so gets no new sentences, and is listed in `unasked`.
  */
 export async function writeNonFictionProfiles(
   ctx: Pick<AiStepContext, 'complete'>,
   through: StoryLinesThrough,
   chapter: string,
-  rows: readonly (ProfilesRow & Partial<NonFictionProfilesRow>)[],
+  rows: readonly WrittenRow[],
   later: LineNames,
   language: string | null = null,
-): Promise<StoryProfilesResult> {
+): Promise<NonFictionProfilesResult> {
+  const result: NonFictionProfilesResult = { through, profiles: [], dropped: [], rewritten: 0 };
+  if (rows.length === 0) return result;
   const names = withMissingForms(later, language);
-  const result: StoryProfilesResult = { through, profiles: [], dropped: [], rewritten: 0 };
-  for (let at = 0; at < rows.length; at += NON_FICTION_PROFILES_BATCH) {
-    const batch = await writeProfiles(ctx, through, chapter, rows.slice(at, at + NON_FICTION_PROFILES_BATCH), names, NON_FICTION_PROFILES_WORDING);
-    result.profiles.push(...batch.profiles);
-    result.dropped.push(...batch.dropped);
-    result.rewritten += batch.rewritten;
+  const lexicon = names.lexicon ?? ENGLISH_STORY_LEXICON;
+  const checks = { chapter: new QuotedChapter(chapter, language), names, language, through };
+  const keyOf = (name: string) => lineKey(name, lexicon);
+  const { asked, unasked } = labelledRows(rows, lexicon);
+  const replyTo = (answer: ReturnType<typeof readProfileSentences>, row: WrittenRow) => answer?.get(keyOf(row.label ?? row.name));
+  const updates = new Map<number, ProfileUpdate>();
+  const update = (row: WrittenRow, proposed: readonly ProposedSentence[]) => updatedProfile(row, sentencesOf(row, lexicon), proposed, checks);
+  for (const row of unasked) updates.set(row.entity, update(row, []));
+
+  for (let at = 0; at < asked.length; at += NON_FICTION_PROFILES_BATCH) {
+    const batch = asked.slice(at, at + NON_FICTION_PROFILES_BATCH);
+    const answer = await askForJson(ctx, nonFictionProfilesRequest(chapter, batch, lexicon), (reply) => readProfileSentences(reply, keyOf));
+    for (const row of batch) updates.set(row.entity, update(row, replyTo(answer, row) ?? []));
   }
-  const again = profilesToAskAgain(rows, result);
-  if (again.length > 0) await askAgain(ctx, chapter, again, rows, names, result);
-  return result;
+
+  const dropped = [...updates.values()].flatMap((item) => item.dropped);
+  const again = profilesToAskAgain(asked, updates);
+  if (again.length > 0) {
+    const parsed = parseJsonReply(await rewriteReply(ctx, nonFictionProfilesAgainRequest(chapter, again, dropped, lexicon)));
+    const answer = parsed && readProfileSentences(parsed, keyOf);
+    for (const row of again) {
+      const proposed = replyTo(answer, row);
+      if (!proposed) continue;
+      const next = update(row, proposed);
+      dropped.push(...next.dropped);
+      updates.set(row.entity, next);
+    }
+  }
+
+  const stored: NonNullable<NonFictionProfilesResult['sentences']> = [];
+  const retired: NonFictionRetiredSentence[] = [];
+  for (const row of rows) {
+    const { sentences, retired: gone } = updates.get(row.entity)!;
+    retired.push(...gone);
+    const text = profileText(sentences);
+    if (!text || text === row.current) continue;
+    result.profiles.push({ entity: row.entity, name: row.name, text });
+    stored.push({ entity: row.entity, sentences });
+  }
+  return {
+    ...result,
+    sentences: stored,
+    droppedSentences: dropped,
+    retiredSentences: retired,
+    ...(unasked.length > 0 ? { unasked: unasked.map(({ entity, name }) => ({ entity, name })) } : {}),
+  };
 }
 
 /** One closing sentence names at most this many entries. */
@@ -480,7 +552,7 @@ export function linesForProfiles(
       const later = nonFictionLaterNames(unit.index, text, merge, lexicon, language);
       const sentence = summarySentences(profile.text, lexicon)[0] ?? '';
       const line = splitWords(sentence).length > NON_FICTION_LINE_MAX_WORDS ? trimNonFictionLine(sentence, later) : sentence;
-      if (!line || nonFictionLineProblem(line, later, { row: { name: profile.name } })) continue;
+      if (!line || nonFictionLineProblem(line, later, { row: { name: profile.name }, workingNote: workingNoteWords(language) })) continue;
       have.add(profile.entity);
       added.push({ entity: profile.entity, name: profile.name, text: line });
     }
@@ -490,9 +562,9 @@ export function linesForProfiles(
   return out;
 }
 
-function earlierResults(ctx: Pick<AiStepContext, 'results'>, units: readonly LinesUnit[], index: number): StoryProfilesResult[] {
+function earlierResults(ctx: Pick<AiStepContext, 'results'>, units: readonly LinesUnit[], index: number): NonFictionProfilesResult[] {
   const done = ctx.results('profiles');
-  return units.slice(0, index).flatMap((unit) => (done.has(unit.id) ? [done.get(unit.id) as StoryProfilesResult] : []));
+  return units.slice(0, index).flatMap((unit) => (done.has(unit.id) ? [done.get(unit.id) as NonFictionProfilesResult] : []));
 }
 
 /** `profiles` for non-fiction: the profile of each entry the book says enough of, chained chapter to chapter, on the fast slot. */
@@ -503,13 +575,18 @@ export function nonFictionProfilesAiStep(): AiStep<StoryGuideSubject> {
     const unit = units.find((item) => item.id === id);
     if (!unit) throw new Error(`No profiles unit ${id}`);
     const merge = mergeResult(ctx);
-    const state = profilesState(earlierResults(ctx, units, unit.index));
-    const rows = nonFictionProfilesRows(unit.index, text, merge, reviewResult(ctx), state, ctx.subject.text.language);
+    const earlier = earlierResults(ctx, units, unit.index);
+    const { language } = ctx.subject.text;
+    const stored = storedSentences(earlier);
+    const rows = nonFictionProfilesRows(unit.index, text, merge, reviewResult(ctx), profilesState(earlier), language).map((row) => ({
+      ...row,
+      sentences: rowSentences(row, stored, storyLexicon(language)),
+    }));
     return { unit, text, merge, rows, chapter: rows.length > 0 ? unitText(unit.index, text) : '' };
   };
   return {
     id: 'profiles',
-    version: 4,
+    version: 5,
     slot: 'fast',
     dependsOn: ['text', 'merge', 'review'],
     sequential: true,
@@ -517,15 +594,16 @@ export function nonFictionProfilesAiStep(): AiStep<StoryGuideSubject> {
     fingerprint: (ctx, unit) => {
       const { rows, chapter } = prepare(ctx, unit.id);
       const lexicon = storyLexicon(ctx.subject.text.language);
-      const request = nonFictionProfilesRequest(chapter, rows, lexicon);
+      const request = nonFictionProfilesRequest(chapter, labelledRows(rows, lexicon).asked, lexicon);
       return hashOf(
         'nonfiction-profiles',
         unit.id,
         request.system,
         request.user,
-        nonFictionProfilesRewriteSystem(lexicon),
         request.schema,
         NON_FICTION_PROFILES_AGAIN,
+        NON_FICTION_PROFILES_FAULTS,
+        rows.map((row) => [row.entity, row.sentences]),
       );
     },
     async run(ctx, unit) {

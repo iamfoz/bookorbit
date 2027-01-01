@@ -14,6 +14,7 @@ import { createStoryGuidePipeline } from '../pipeline/create-pipeline';
 import { askForJson } from '../pipeline/json-reply';
 import { createNonFictionGuidePipeline } from '../pipeline/nonfiction/create-nonfiction-pipeline';
 import type { NonFictionCastNamesResult } from '../pipeline/nonfiction/nonfiction-names-step';
+import type { NonFictionProfilesResult } from '../pipeline/nonfiction/nonfiction-profile-sentences';
 import type { NonFictionSummaryStepResult } from '../pipeline/nonfiction/nonfiction-summaries-step';
 import type { NonFictionTextResult } from '../pipeline/nonfiction/nonfiction-text-step';
 import type { NonFictionNamesResult, NonFictionTiesResult } from '../pipeline/nonfiction/nonfiction.types';
@@ -207,7 +208,7 @@ function entries(...list: Entry[]) {
       name,
       aliases,
       subkind,
-      what: `What the passage says of ${name}.`,
+      what: `Known by the name ${name}.`,
       definition,
     })),
   };
@@ -221,8 +222,10 @@ function lines(...list: [name: string, line: string][]) {
   return { lines: list.map(([name, line]) => ({ name, line })) };
 }
 
-function profiles(...list: [name: string, profile: string][]) {
-  return { profiles: list.map(([name, profile]) => ({ name, profile })) };
+function profiles(...list: [name: string, ...sentences: [text: string, quote: string][]][]) {
+  return {
+    profiles: list.map(([name, ...sentences]) => ({ name, sentences: sentences.map(([text, quote]) => ({ text, quote, replaces: [] })) })),
+  };
 }
 
 function words(count: number): string {
@@ -470,7 +473,11 @@ describe('an invented book with notes, a notes section and a bibliography', () =
       c2: lines(['stewardship', 'The care of a commons by the people who use it.'], ['Garrett Pell', `An essayist ${words(30)}`]),
     },
     profiles: {
-      c2: profiles(['stewardship', 'The care of a commons by its users. The book sets it against open access and rests its case on it.']),
+      c2: profiles([
+        'stewardship',
+        ['The care of a commons by its users.', 'the care of a commons by the people who use it'],
+        ['Stewardship stands against open access.', 'Open access contrasts with stewardship'],
+      ]),
     },
     summaries: {
       c1: { claim: 'A commons is shared land that fails only under open access.', support: 'Marsh saw this at Port Ellery.', link: '' },
@@ -575,16 +582,24 @@ describe('an invented book with notes, a notes section and a bibliography', () =
     const linesOf = (name: string) => entityOf(run.payload, name).lines.map((line) => [line.through, line.text]);
     expect(entityOf(run.payload, 'commons').lines.map((line) => line.text)).toEqual(['Land a village holds together and no household may fence.']);
     expect(linesOf('stewardship')).toEqual([
-      [{ s: 0, end: true }, 'What the passage says of stewardship.'],
+      [{ s: 0, end: true }, 'Known by the name stewardship.'],
       [{ s: 2, end: true }, 'The care of a commons by the people who use it.'],
     ]);
-    expect(linesOf('Port Ellery')).toEqual([[{ s: 0, end: true }, 'What the passage says of Port Ellery.']]);
-    expect(linesOf('Garrett Pell')).toEqual([[{ s: 2, end: true }, 'What the passage says of Garrett Pell.']]);
+    expect(linesOf('Port Ellery')).toEqual([[{ s: 0, end: true }, 'Known by the name Port Ellery.']]);
+    expect(linesOf('Garrett Pell')).toEqual([[{ s: 2, end: true }, 'Known by the name Garrett Pell.']]);
     const first = run.results.lines.get('c1') as StoryLinesResult;
     expect(first.dropped.map((line) => `${line.name}: ${line.reason}`)).toEqual(['Port Ellery: names-later-entity']);
     expect((run.results.lines.get('c2') as StoryLinesResult).dropped.map((line) => `${line.name}: ${line.reason}`)).toEqual([
       'Garrett Pell: too-long',
     ]);
+  });
+
+  it('keeps the sentences of a profile whose quotes stand in their own chapter, and no other', () => {
+    expect(entityOf(run.payload, 'stewardship').profiles?.map((profile) => [profile.through, profile.text])).toEqual([
+      [{ s: 2, end: true }, 'The care of a commons by its users. Contrasted with open access.'],
+    ]);
+    const { droppedSentences } = run.results.profiles.get('c2') as NonFictionProfilesResult;
+    expect(droppedSentences?.map((item) => `${item.text} ${item.reason}`)).toEqual(['Stewardship stands against open access. quote-not-found']);
   });
 
   it('summarises each chapter as a claim with its support, and writes none for an answer with no claim', () => {
@@ -805,10 +820,13 @@ describe('On Liberty, the first three sections, with hand-written answers', () =
       c1: profiles(
         [
           'Civil, or Social Liberty',
-          'The limits of the power society may rightly hold over the individual. The essay takes it as its subject and sets it apart from the freedom of the will.',
+          [
+            'The limits of the power society may rightly hold over the individual.',
+            'the nature and limits of the power which can be legitimately exercised by society over the individual',
+          ],
+          ['The essay takes it as its subject and sets it apart from the freedom of the will.', 'not the so-called Liberty of the Will'],
         ],
-        ['Wilhelm Von Humboldt', 'A writer whose words on human development open the essay.'],
-        ['self-protection', words(200)],
+        ['self-protection', [words(200), 'the sole end for which mankind are warranted']],
       ),
     },
     summaries: {
@@ -961,15 +979,25 @@ describe('On Liberty, the first three sections, with hand-written answers', () =
     expect(measure(card, 'reference.definitions.found')).toMatchObject({ value: 3, of: 9 });
   });
 
-  it('keeps the lines and profiles that pass, gives the rest the note of their passage, and closes a profile with its entry’s link', () => {
-    const linesOf = (name: string) => entityOf(run.payload, name).lines.map((line) => line.text);
-    expect(linesOf('Civil, or Social Liberty')).toEqual(['The nature and limits of the power society may exercise over the individual.']);
-    expect(linesOf('Greece')).toEqual(['What the passage says of Greece.']);
-    expect(linesOf('Rome')).toEqual(['What the passage says of Rome.']);
+  it('keeps the lines and profiles that pass, gives each entry the note of its first passage from there on, and closes a profile with its entry’s link', () => {
+    const linesOf = (name: string) => entityOf(run.payload, name).lines.map((line) => [line.through, line.text]);
+    const { passages } = run.results.text.get('book') as NonFictionTextResult;
+    const raw = book.sections.find((section) => section.index === 1)!.text;
+    const [first] = entityOf(run.payload, 'Greece').lines;
+    const at = first.through as Extract<StoryGuideAnchor, { q: string }>;
+    expect(raw.slice(0, at.o + at.q.length).trim()).toBe(raw.slice(0, passages[0].end).trim());
+    expect(linesOf('Civil, or Social Liberty')).toEqual([
+      [at, 'Known by the name Civil, or Social Liberty.'],
+      [{ s: 1, end: true }, 'The nature and limits of the power society may exercise over the individual.'],
+    ]);
+    expect(linesOf('Greece')).toEqual([[at, 'Known by the name Greece.']]);
+    expect(linesOf('Rome')).toEqual([[at, 'Known by the name Rome.']]);
     expect(entityOf(run.payload, 'Civil, or Social Liberty').profiles?.map((profile) => profile.text)).toEqual([
       'The limits of the power society may rightly hold over the individual. The essay takes it as its subject and sets it apart from the freedom of the will. Contrasted with Liberty of the Will.',
     ]);
     expect(entityOf(run.payload, 'self-protection').profiles ?? []).toEqual([]);
+    const { droppedSentences } = run.results.profiles.get('c1') as NonFictionProfilesResult;
+    expect(droppedSentences?.map((item) => `${item.name}: ${item.reason}`)).toEqual(['self-protection: too-long']);
     const dropped = (run.results.lines.get('c1') as StoryLinesResult).dropped.map((line) => `${line.name}: ${line.reason}`);
     expect(dropped).toEqual(['Greece: names-later-entity', 'Rome: too-long']);
   });

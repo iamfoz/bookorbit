@@ -1,4 +1,5 @@
 import { WORD_CHAR } from '../name-text';
+import type { StoryLexicon } from '../story-lexicon';
 
 /**
  * The words the checks on a non-fiction cast read: which names are fragments, which name a group of
@@ -81,6 +82,36 @@ export interface NonFictionCastLexicon {
   titleBy: RegExp | null;
   /** How a description gives another name of its entry ("also called"), with all after it as group 1; null without words. */
   alsoCalled: RegExp | null;
+  /** A name in the form of a label of a figure ("Fig. 3", "Plate IV"), not of what it shows; null without words. */
+  figureLabel: RegExp | null;
+  /** Such a name that can also be a thing's own ("Plate 43", an etching): only how the book uses it tells. */
+  figureOrThing: RegExp | null;
+  /** What stands before or after a label where a text only points at the figure ("see", "shows"); null without words. */
+  figurePointer: { before: RegExp; after: RegExp } | null;
+  /** What makes a short line of capitalised words a printer's or publisher's line; null without words. */
+  imprint: NonFictionImprintCues | null;
+  /** Other forms of a title and the form the story lexicon knows: "prof" is "professor". */
+  titleForms: ReadonlyMap<string, string>;
+  /** "professors": before a list of people, and no title of the one it stands beside. */
+  pluralTitles: ReadonlySet<string>;
+  /** The ending of a possessive ("'s"), by which two wordings of one term may differ; null without words. */
+  possessive: RegExp | null;
+  /** The ending that makes a regular plural, taken off to compare two wordings; null without words. */
+  regularPlural: RegExp | null;
+  /** "works", "arms": plurals that mean something else than their singular, or belong to two words. */
+  ownPlurals: ReadonlySet<string>;
+}
+
+/** Each is tested on a whole line. */
+export interface NonFictionImprintCues {
+  /** The line has only capitalised words, numbers and small words, as no sentence has. */
+  plain: RegExp;
+  /** It opens with who printed or published the book, or where. */
+  made: RegExp;
+  /** It also says by whom or when: "Printed in" a town alone can be a heading. */
+  sure: RegExp;
+  /** It opens with the name of a firm and goes on with its places. */
+  firm: RegExp;
 }
 
 /** Both patterns name their groups `holder`, the person whose relative it is, and `relation`. */
@@ -242,6 +273,23 @@ const EN_VESSEL_SHAPES = 'bent big closed curved empty flat full large little lo
 /** The words and their plurals. */
 const withPlurals = (list: string) =>
   words(list.replace(/\S+/gu, (word) => `${word} ${word.endsWith('f') ? `${word.slice(0, -1)}ves` : word + (/(?:x|sh)$/u.test(word) ? 'es' : 's')}`));
+/** A roman numeral up to 399: a longer one is more likely a word ("mix"). */
+const ROMAN = '(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})';
+const EN_FIGURE_DIGITS = '\\d+(?:\\.\\d+)*\\s?(?:[a-zA-Z]|\\([a-zA-Z]\\))?';
+const EN_FIGURE_NUMBER = `(?:${EN_FIGURE_DIGITS}|${ROMAN}|[A-Z])`;
+/** Only digits may follow the word at once: "FIGS" and "TABLED" are words. */
+const figureLabel = (names: string) =>
+  new RegExp(
+    `^(?:${eitherCase(names)}|${names.toUpperCase().split(' ').join('|')})(?:\\.?\\s*(?:[Nn]os?\\.\\s*)?(?=\\d)|(?:\\.\\s*|\\s+)(?:[Nn]os?\\.\\s*)?)` +
+      `${EN_FIGURE_NUMBER}(?:\\s*(?:,|&|-|\u2013|and|to)\\s*${EN_FIGURE_NUMBER})*\\.?$`,
+    'u',
+  );
+const EN_THING_LABELS = 'plate plates table tables diagram diagrams illustration illustrations';
+/** One word of a firm's name, or of its places. */
+const EN_FIRM_WORD = "\\p{Lu}[\\p{L}.'\u2019-]*,?";
+const EN_FIRM_END = '(?:(?:&|and|AND)\\s+(?:sons?|co|company|brothers|bros)|limited|ltd|printers|publishers|publishing\\s+(?:co|company|house))';
+/** The pattern with each letter in either case, where the rest of it has to tell capitals. */
+const anyCase = (pattern: string) => pattern.replace(/(?<!\\)[a-z]/gu, (letter) => `[${letter.toUpperCase()}${letter}]`);
 const EN_HOLDER = '(?<holder>\\p{Lu}[\\p{L}.-]*(?:\\s+\\p{Lu}[\\p{L}.-]*){0,3})';
 
 const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
@@ -323,6 +371,31 @@ const ENGLISH: Omit<NonFictionCastLexicon, 'language'> = {
     'u',
   ),
   titleBy: /^["'\u201D\u2019\u00BB]?,?\s+(?:written\s+)?by\s+\p{Lu}/u,
+  figureLabel: figureLabel(`fig figs figure figures ${EN_THING_LABELS}`),
+  figureOrThing: figureLabel(EN_THING_LABELS),
+  figurePointer: {
+    before: /(?:[([]\s*|(?<!\p{L})(?:see|cf\.?|compare|in|on|from|to|of|and|or|also|with|by)\s+(?:the\s+)?)$/iu,
+    after:
+      /^\s*(?:[.:)\]\u2013\u2014-]|$|(?:also\s+|here\s+)?(?:shows?|gives?|lists?|illustrates?|represents?|contains?|compares?|presents?|sums?|summari[sz]es?|explains?|depicts?)(?!\p{L}))/iu,
+  },
+  imprint: {
+    plain: /^(?:(?:[^\p{L}\s]*\p{Lu}\S*|[^\p{L}\s]+|(?:and|at|bound|by|for|in|of|on|printed|published|the|to|under)[,:]?)(?:\s+|$))+$/u,
+    made: /^[^\p{L}]*(?:\p{Lu}[\p{L}.-]*:\s+)?(?:first\s+|re-?)?(?:set,?\s+(?:and\s+)?)?(?:printed|published)(?:,?\s+(?:and|printed|published|bound))*\s+(?:at|by|for|in|under)\s/iu,
+    sure: /(?<!\p{L})(?:by|for|under)(?!\p{L})|(?<!\p{N})1[4-9]\d\d(?!\p{N})|(?<!\p{N})20\d\d(?!\p{N})/iu,
+    firm: new RegExp(
+      `^(?:(?:${EN_FIRM_WORD}|&|and|of|the)\\s+){1,8}?${anyCase(EN_FIRM_END)}(?!\\p{L})(?:[.,]*\\s+${anyCase(EN_FIRM_END)}(?!\\p{L}))*[.,:;]*\\s+(?!${anyCase(EN_FIRM_END)}(?!\\p{L}))\\p{Lu}`,
+      'u',
+    ),
+  },
+  titleForms: new Map([
+    ['prof', 'professor'],
+    ['profs', 'professor'],
+    ['professors', 'professor'],
+  ]),
+  pluralTitles: words('profs professors'),
+  possessive: /'s?$/u,
+  regularPlural: /(?<=\p{L}(?:x|ch|sh))es$|(?<=\p{L}{2}[^\P{L}siu])(?<!i[ce])s$/u,
+  ownPlurals: words('arms axes customs goods manners means morals spirits works'),
   alsoCalled: /(?<!\p{L})(?:(?:also|otherwise)\s+(?:called|named|termed|known\s+as)|another\s+(?:name|word|term)\s+for)\s+(.+)$/iu,
 };
 
@@ -362,10 +435,28 @@ const NONE: Omit<NonFictionCastLexicon, 'language'> = {
   titledWork: null,
   titleBy: null,
   alsoCalled: null,
+  figureLabel: null,
+  figureOrThing: null,
+  figurePointer: null,
+  imprint: null,
+  titleForms: new Map(),
+  pluralTitles: new Set(),
+  possessive: null,
+  regularPlural: null,
+  ownPlurals: new Set(),
 };
 
 /** The cast words for a book's language. A book with no language is read as English, as the other lexicons read it. */
 export function nonFictionCastLexicon(language: string | null | undefined): NonFictionCastLexicon {
   const key = language || 'en';
   return { language: key, ...(key === 'en' ? ENGLISH : NONE) };
+}
+
+/**
+ * The story lexicon with the forms of a title that non-fiction writes and stories do not ("Prof."). It is a copy, since
+ * the story guide and the other steps read the lexicon as it is. The forms are no honorifics of their own, which would
+ * set "Prof." against "Professor": whoever compares honorifics reads them through `titleForms`.
+ */
+export function withTitleForms(lexicon: StoryLexicon, cast: NonFictionCastLexicon): StoryLexicon {
+  return cast.titleForms.size === 0 ? lexicon : { ...lexicon, titles: new Set([...lexicon.titles, ...cast.titleForms.keys()]) };
 }

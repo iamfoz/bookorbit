@@ -23,7 +23,7 @@ import { ENGLISH_STORY_LEXICON, storyLexicon, type StoryLexicon } from '../story
 import type { StoryGuideSubject } from '../story-guide-subject';
 import type { StoryCastEntity, StoryJoin, StoryMergeResult, StoryMergedEntity, StoryReviewGroup, StoryReviewResult } from '../story-guide.types';
 import type { TextStepResult } from '../text-step';
-import { nonFictionCastLexicon, type NonFictionCastLexicon } from './nonfiction-cast-lexicon';
+import { nonFictionCastLexicon, withTitleForms, type NonFictionCastLexicon } from './nonfiction-cast-lexicon';
 import { wordBesidePhrase, writtenAloneIn, type NonFictionCastMergeResult } from './nonfiction-merge-step';
 import { closeSpelling, descriptionsAgree, kinIn, ofAPlace, sameFirstName, twoLetterSpelling } from './nonfiction-namesakes';
 import { IDEA_LIKE_SUBKINDS, isIdeaLike, type NonFictionApartPair } from './nonfiction.types';
@@ -69,6 +69,22 @@ function plainMerge(merge: StoryMergeResult): StoryMergeResult {
   const plain = (merge as Partial<NonFictionCastMergeResult>).plainNames ?? {};
   if (Object.keys(plain).length === 0) return merge;
   return { ...merge, entities: merge.entities.map((entity) => ({ ...entity, name: plain[entity.id] ?? entity.name })) };
+}
+
+/** The merge with each title of a person in the form the lexicon knows, so that "Prof. Marsh" is held against "Mrs. Marsh" as "Professor Marsh" is. */
+function usualTitles(merge: StoryMergeResult, cast: NonFictionCastLexicon): StoryMergeResult {
+  if (cast.titleForms.size === 0) return merge;
+  const usual = (name: string) =>
+    name
+      .split(/(\s+)/u)
+      .map((word) => cast.titleForms.get(nameKey(word)) ?? word)
+      .join('');
+  const entities = merge.entities.map((entity) =>
+    entityKind(entity) === 'character'
+      ? { ...entity, name: usual(entity.name), names: entity.names.map((name) => ({ ...name, key: usual(name.key) })) }
+      : entity,
+  );
+  return { ...merge, entities };
 }
 
 interface ReviewBatch {
@@ -379,8 +395,9 @@ export function applyNonFictionReview(
   merge: StoryMergeResult,
   text: TextStepResult,
   lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
+  language: string | null | undefined = lexicon.language,
 ): NonFictionCastReviewResult {
-  return applyNonFictionAnswers([{ groups: answered, rows: merge.entities.length }], merge, text, lexicon);
+  return applyNonFictionAnswers([{ groups: answered, rows: merge.entities.length }], merge, text, lexicon, language);
 }
 
 /** `applyNonFictionReview` for answers to several lists, each judged as an answer on its own. */
@@ -388,8 +405,13 @@ export function applyNonFictionAnswers(
   answers: readonly NonFictionReviewAnswer[],
   merge: StoryMergeResult,
   text: TextStepResult,
-  lexicon: StoryLexicon = ENGLISH_STORY_LEXICON,
+  storyWords: StoryLexicon = ENGLISH_STORY_LEXICON,
+  language: string | null | undefined = storyWords.language,
 ): NonFictionCastReviewResult {
+  const words = nonFictionCastLexicon(storyWords.language);
+  // The English story lexicon stands in for a language without one, whose books these title forms are not read in.
+  const own = nonFictionCastLexicon(language);
+  const lexicon = withTitleForms(storyWords, own);
   const answeredGroups: StoryReviewGroup[] = [];
   const groups: StoryReviewGroup[] = [];
   const oversized: { group: number; size: number; rows: number }[] = [];
@@ -405,8 +427,7 @@ export function applyNonFictionAnswers(
       answeredGroups.push(group);
     }
   }
-  const plain = plainMerge(oneIdeaKind(merge));
-  const words = nonFictionCastLexicon(lexicon.language);
+  const plain = usualTitles(plainMerge(oneIdeaKind(merge)), own);
   const base = applyReview(groups, plain, text, lexicon);
   const entities = plain.entities;
   const kept = new Map<string, NonFictionApartPair['reason']>();
@@ -556,7 +577,7 @@ export function nonFictionReviewAiStep(): AiStep<StoryGuideSubject> {
   const logger = new Logger('StoryGuidePipeline');
   return {
     id: 'review',
-    version: 7,
+    version: 8,
     slot: 'careful',
     dependsOn: ['text', 'merge'],
     units: () => [{ id: 'cast' }],
@@ -608,7 +629,7 @@ export function nonFictionReviewAiStep(): AiStep<StoryGuideSubject> {
           );
         }
       }
-      const result = applyNonFictionAnswers(answers, merge, text, lexicon);
+      const result = applyNonFictionAnswers(answers, merge, text, lexicon, ctx.subject.text.language);
       return {
         ...result,
         ...(unread > 0 ? { unread } : {}),

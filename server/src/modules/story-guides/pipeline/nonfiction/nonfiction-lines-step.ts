@@ -286,6 +286,75 @@ export function withMissingForms(names: LineNames, language: string | null | und
   return { ...names, lexicon: extended };
 }
 
+const EN_PASSAGE = '(?:passage|excerpt)';
+/** The passage where a line speaks of it: with its article, or alone with nothing after it, as "passage graves" are graves. */
+const EN_IN_PASSAGE = `(?:(?:the|this)\\s+${EN_PASSAGE}(?!\\p{L})|${EN_PASSAGE}(?=\\s*(?:[.;,]|$)))`;
+/** The passage as the one who speaks: "the passage", or "passage" alone where a clause opens with it, but not "a passage". */
+const EN_THE_PASSAGE = `(?:(?<!\\p{L})(?:the|this)\\s+|^|[;:,.]\\s+)${EN_PASSAGE}`;
+const EN_TELLS =
+  'argues|asserts|associates|attributes|calls|cites|claims|classifies|compares|concerns|considers|contrasts|credits|criticises|criticizes|' +
+  'deals|defends|defines|denies|describes|discusses|equates|examines|explains|identifies|illustrates|imagines|introduces|lists|likens|' +
+  'mentions|names|narrates|notes|praises|presents|quotes|reads|reconstructs|recounts|refers|rejects|reports|says|shows|states|suggests|' +
+  'tells|tests|treats|urges|uses';
+const EN_TOLD =
+  'associated|called|cited|classified|compared|contrasted|defined|described|discussed|equated|explained|identified|introduced|listed|' +
+  'mentioned|named|noted|quoted|stated|treated';
+const EN_CLAUSE_WORDS = '(?:\\s+[^\\s;:,.]+){0,8}?';
+
+/**
+ * A line about the passage its words were taken from and not about its entry: what the passage says,
+ * that it names the entry, that it leaves it unexplained. Only the constructions are read and never
+ * the word alone, as a passage can be part of a house, a body or a sea route.
+ */
+const EN_WORKING_NOTE = new RegExp(
+  [
+    `${EN_THE_PASSAGE}\\s+(?:(?:also|first|then|\\p{L}+ly)\\s+)?(?:${EN_TELLS})(?!\\p{L})`,
+    `${EN_THE_PASSAGE}['\u2019]s\\s+(?:\\p{L}+\\s+)?(?:account|analogy|argument|author|claim|description|discussion|example|heading|list|objectors?|opponents?|point|speaker|subject|theme|title|topic|writer)(?!\\p{L})`,
+    `(?<!\\p{L})(?:${EN_TOLD})${EN_CLAUSE_WORDS}\\s+in\\s+${EN_IN_PASSAGE}(?!\\s+(?:from|of)(?!\\p{L}))`,
+    `(?<!\\p{L})(?:${EN_TOLD})${EN_CLAUSE_WORDS}\\s+by\\s+${EN_IN_PASSAGE}(?!\\s+(?:across|at|between|from|into|of|over|through|to)(?!\\p{L}))`,
+    `(?<!\\p{L})(?:${EN_TOLD})${EN_CLAUSE_WORDS}\\s+in\\s+(?:the|this)\\s+heading(?=\\s*(?:[.;,]|$)|\\s+as\\s)`,
+    `(?<!\\p{L})(?:per|according\\s+to)\\s+(?:(?:the|this)\\s+)?${EN_PASSAGE}(?!\\p{L})`,
+    `(?<!\\p{L})(?:focus|subject|theme|topic)\\s+of\\s+(?:the|this)\\s+${EN_PASSAGE}(?!\\p{L}|\\s+(?:from|of)(?!\\p{L}))`,
+    `^(?:(?:chapter|section)\\s+|sub-?)heading\\s+(?:for|in|introducing|on|that)(?!\\p{L})`,
+    `^heading\\s+(?:for|in|introducing|on|that)(?=\\s[^;.]*(?<!\\p{L})(?:${EN_PASSAGE}|chapter|section|next|following)(?!\\p{L}))`,
+    `(?<!\\p{L})(?:undefined|unexplained|unidentified|not\\s+(?:defined|described|explained|identified))\\s+(?:here(?!\\s+or\\s)|in\\s+the\\s+(?:notes|passage|text))(?!\\p{L})`,
+    `(?<!\\p{L})mentioned\\s+(?:here|in\\s+passing|only\\s+(?:as|here|in\\s+passing))(?!\\p{L})`,
+    // "Where the plague is first mentioned" is told of the plague, "whose walls are mentioned" of the notes.
+    `(?<!\\p{L}|(?<!\\p{L})(?:when|where|in\\s+which)(?:\\s+[^\\s;:,.]+){1,6}\\s+(?:is|are|was|were)\\s+(?:[^\\s;:,.]+\\s+)?)mentioned(?=\\s*(?:[.;]|$))`,
+  ].join('|'),
+  'iu',
+);
+
+/** What shows that a line is a note on the extraction, a book with no language being read as English; null for a language without any. */
+export function workingNoteWords(language: string | null | undefined): RegExp | null {
+  return nonFictionLexicon(language).supported ? EN_WORKING_NOTE : null;
+}
+
+/** What is left of a line without its note needs this many words to say what the entry is. */
+const NOTE_REST_WORDS = 3;
+/** After a comma, a note that starts further into the clause belongs to what stands before it ("pans and pots the passage names"). */
+const NOTE_LEAD_WORDS = 2;
+
+const EN_JOINED_NOTE = new RegExp(`^(?:and|or|(?:the|this)\\s+${EN_PASSAGE})\\s`, 'iu');
+
+/** A line without the clauses at its end that are a working note, where what stands before them has none; otherwise the line as it is. */
+export function withoutWorkingNote(line: string, workingNote: RegExp | null | undefined): string {
+  if (!workingNote?.test(line)) return line;
+  const stop = /[.\u3002]$/u.exec(line)?.[0] ?? '';
+  for (const mark of [...line.matchAll(/([;,])\s+/gu)].reverse()) {
+    const rest = line.slice(0, mark.index).replace(/[\s;:,]+$/u, '');
+    if (splitWords(rest).length < NOTE_REST_WORDS) break;
+    if (workingNote.test(rest)) continue;
+    const after = line.slice(mark.index + mark[0].length);
+    const note = workingNote.exec(after);
+    const own = note && (mark[1] === ';' || splitWords(after.slice(0, note.index)).length <= NOTE_LEAD_WORDS);
+    // "For whose guild, the Weavers, the passage says he wrote": what opens with the passage may close the clause before the comma.
+    const joined = mark[1] === ',' && EN_JOINED_NOTE.test(after);
+    return own && !joined ? rest + stop : line;
+  }
+  return line;
+}
+
 const NOTE_MARKERS = 'new|defined|glossary';
 const LEADING_MARKERS = new RegExp(`^(?:(?:${NOTE_MARKERS})\\s*:\\s*)+`, 'iu');
 const INNER_MARKERS = new RegExp(`([;:,.]\\s+)(?:(?:${NOTE_MARKERS})\\s*:\\s*)+`, 'giu');
@@ -301,7 +370,7 @@ export function cleanNonFictionLine(line: string): string {
   return line.trim().replace(LEADING_MARKERS, '').replace(INNER_MARKERS, '$1').trim();
 }
 
-function capitalised(text: string): string {
+export function capitalised(text: string): string {
   const first = String.fromCodePoint(text.codePointAt(0) ?? 32);
   return first.toLocaleUpperCase() + text.slice(first.length);
 }
@@ -358,10 +427,11 @@ export interface NonFictionLinesResult extends Omit<StoryLinesResult, 'dropped'>
   dropped: NonFictionDroppedLine[];
 }
 
-/** What a line is checked against besides the names: its entry, and the vague words of the book's language. */
+/** What a line is checked against besides the names: its entry, and the vague words and the working notes of the book's language. */
 export interface NonFictionLineCheck {
   row?: Pick<LinesRow, 'name'> & Partial<Pick<NonFictionLinesRow, 'definitions'>>;
   vague?: RegExp | null;
+  workingNote?: RegExp | null;
 }
 
 /** Why a line fails the checks, with what to tell the model, or null when it passes. */
@@ -379,6 +449,8 @@ export function nonFictionLineProblem(
   if (QUOTE_ONLY.test(line)) return { reason: 'malformed', detail: 'is only a quotation: say it as a plain sentence without quotation marks' };
   if (check.row && nameKey(line) === nameKey(check.row.name)) return { reason: 'malformed', detail: 'only repeats the name: say what it is' };
   if (words === 0 || BROKEN_END.test(line)) return { reason: 'malformed', detail: 'breaks off: write one complete line' };
+  const note = check.workingNote?.exec(line)?.[0].replace(/^[\s;:,.]+/u, '');
+  if (note) return { reason: 'malformed', detail: `says "${note}", which is about the notes and not the entry: say what the entry is` };
   const vague = check.vague?.exec(line)?.[0];
   if (vague) return { reason: 'vague', detail: `says "${vague}", which tells a reader nothing: say what the notes state instead, or leave it out` };
   if (check.row?.definitions && !givesDefinition(line, check.row.definitions)) {
@@ -511,10 +583,10 @@ export function fallbackNonFictionLine(
   if (defined) return defined;
   for (const note of row.notes) {
     if (MARKED_NOTE.test(note)) continue;
-    const text = cleanNonFictionLine(note);
+    const text = withoutWorkingNote(cleanNonFictionLine(note), check.workingNote);
     if (isPlaceholder(text, names.lexicon)) continue;
     const line = text && (splitWords(text).length > NON_FICTION_LINE_MAX_WORDS ? trimNonFictionLine(text, names) : capitalised(text));
-    if (line && !nonFictionLineProblem(line, names, { vague: check.vague, row: { name: row.name } })) return line;
+    if (line && !nonFictionLineProblem(line, names, { ...check, row: { name: row.name } })) return line;
   }
   return null;
 }
@@ -534,13 +606,12 @@ export function salvageNonFictionLine(
   names: LineNames,
   check: NonFictionLineCheck = {},
 ): string | null {
-  const passes = (text: string | null) =>
-    text && !nonFictionLineProblem(text, names, { vague: check.vague, row: { name: row.name } }) ? text : null;
+  const passes = (text: string | null) => (text && !nonFictionLineProblem(text, names, { ...check, row: { name: row.name } }) ? text : null);
   if (reason === 'not-the-definition') return (definitionWordsHeld(line, row.definitions ?? []) === 0 && definitionLine(row, names)) || line;
   if (reason === 'vague') return row.current === null ? line : null;
   if (row.current !== null && reason !== 'malformed') {
     const updated = trimUpdatedNonFictionLine(line, row.current, names);
-    return updated && !nonFictionLineProblem(updated, names, { row, vague: check.vague }) ? updated : null;
+    return updated && !nonFictionLineProblem(updated, names, { ...check, row }) ? updated : null;
   }
   const kept = reason === 'malformed' ? passes(unquotedLine(line)) : passes(trimNonFictionLine(line, names));
   return kept ?? (row.current === null ? fallbackNonFictionLine(row, names, check) : null);
@@ -555,7 +626,7 @@ async function writeLinesBatch(
   ctx: Pick<AiStepContext, 'complete'>,
   rows: readonly LinesRow[],
   later: LineNames,
-  vague: RegExp | null,
+  words: Pick<NonFictionLineCheck, 'vague' | 'workingNote'>,
   result: NonFictionLinesResult,
 ): Promise<void> {
   const lexicon = later.lexicon ?? ENGLISH_STORY_LEXICON;
@@ -571,7 +642,7 @@ async function writeLinesBatch(
   const lookup = (reply: ReadonlyMap<string, string>, row: LinesRow) => {
     const key = lineKey(row.name, lexicon);
     const line = ambiguous.has(key) ? undefined : reply.get(key);
-    const clean = line === undefined ? '' : cleanNonFictionLine(line);
+    const clean = line === undefined ? '' : withoutWorkingNote(cleanNonFictionLine(line), words.workingNote);
     return clean && !isPlaceholder(clean, lexicon) ? clean : null;
   };
   const accept = (row: LinesRow, line: string) => {
@@ -582,12 +653,12 @@ async function writeLinesBatch(
   for (const row of rows) {
     const line = lookup(answer, row);
     if (!line) {
-      const fallback = row.current === null ? fallbackNonFictionLine(row, later, { vague }) : null;
+      const fallback = row.current === null ? fallbackNonFictionLine(row, later, words) : null;
       if (fallback) accept(row, fallback);
       continue;
     }
     if (line === row.current && !(row as Partial<NonFictionLinesRow>).newlyDefined) continue;
-    const problem = nonFictionLineProblem(line, later, { row, vague });
+    const problem = nonFictionLineProblem(line, later, { ...words, row });
     if (problem) failed.push({ row, line, ...problem });
     else accept(row, line);
   }
@@ -598,14 +669,14 @@ async function writeLinesBatch(
   const rewritten = (parsed && readLinesAnswer(parsed, lexicon)) ?? new Map<string, string>();
   for (const item of failed) {
     const line = lookup(rewritten, item.row);
-    const problem = line ? nonFictionLineProblem(line, later, { row: item.row, vague }) : null;
+    const problem = line ? nonFictionLineProblem(line, later, { ...words, row: item.row }) : null;
     if (line && !problem) {
       accept(item.row, line);
       continue;
     }
     const text = line ?? item.line;
     const reason = problem?.reason ?? item.reason;
-    const kept = salvageNonFictionLine(text, reason, item.row, later, { vague });
+    const kept = salvageNonFictionLine(text, reason, item.row, later, words);
     if (kept !== text) result.dropped.push({ entity: item.row.entity, name: item.row.name, text, reason });
     if (kept) accept(item.row, kept);
   }
@@ -626,10 +697,10 @@ export async function writeNonFictionLines(
   language: string | null = null,
 ): Promise<NonFictionLinesResult> {
   const result: NonFictionLinesResult = { through, lines: [], dropped: [], rewritten: 0 };
-  const vague = vagueLineWords(language);
+  const words = { vague: vagueLineWords(language), workingNote: workingNoteWords(language) };
   const names = withMissingForms(later, language);
   for (let at = 0; at < rows.length; at += NON_FICTION_LINES_BATCH) {
-    await writeLinesBatch(ctx, rows.slice(at, at + NON_FICTION_LINES_BATCH), names, vague, result);
+    await writeLinesBatch(ctx, rows.slice(at, at + NON_FICTION_LINES_BATCH), names, words, result);
   }
   return result;
 }
@@ -652,7 +723,7 @@ export function nonFictionLinesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'lines',
-    version: 4,
+    version: 5,
     slot: 'fast',
     dependsOn: ['text', 'merge', 'review'],
     sequential: true,

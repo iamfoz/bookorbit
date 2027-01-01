@@ -308,7 +308,8 @@ class Namesake {
     const own = new Set(this.entity.names.flatMap((name) => ownWords(name.text, this.lexicon)));
     const roles = this.entity.names
       .flatMap((name) => name.key.split(' '))
-      .filter((word) => (this.lexicon.titles.has(word) || own.has(word)) && word !== this.mention?.word && !this.lexicon.honorifics.has(word));
+      .filter((word) => (this.lexicon.titles.has(word) || own.has(word)) && word !== this.mention?.word)
+      .filter((word) => !this.lexicon.honorifics.has(this.cast.titleForms.get(word) ?? word));
     return {
       words: new Set(this.entity.what.flatMap((item) => descriptionWords(item.text, this.cast))),
       roles: new Set(roles),
