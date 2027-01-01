@@ -75,8 +75,9 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
   readonly pipeline: string;
   /** Null when the pipeline it was given builds stories only. */
   private readonly nonFiction: { name: string; parts: StoryGuidePipeline } | null;
-  /** Each step with the steps the runner finishes before it, for timing steps that run side by side. */
+  /** Each story step with its slot and the steps the runner finishes before it, for timing steps that run side by side. */
   readonly plan: StoryGuidePlanStep[];
+  private readonly nonFictionPlan: StoryGuidePlanStep[];
 
   constructor(
     private readonly texts: StoryTextService,
@@ -94,7 +95,9 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
       if (name.length > PIPELINE_NAME_MAX) throw new Error(`The story guide pipeline name ${name} is longer than ${PIPELINE_NAME_MAX} characters`);
     }
     const gates = stepGates(parts.steps, AI_JOBS_STEP_ORDER);
-    this.plan = parts.steps.map((step) => ({ id: step.id, after: gates.get(step.id) ?? [] }));
+    const planOf = (steps: StoryGuidePipeline['steps']) => steps.map(({ id, slot }) => ({ id, slot, after: gates.get(id) ?? [] }));
+    this.plan = planOf(parts.steps);
+    this.nonFictionPlan = own ? planOf(own.steps) : this.plan;
   }
 
   async resolveSubject(ref: AiJobSubjectRef): Promise<StoryGuideSubject> {
@@ -118,6 +121,10 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
     return variant === 'nonfiction' && this.nonFiction ? this.nonFiction.name : this.pipeline;
   }
 
+  planOfVariant(variant: StoryGuideVariant): StoryGuidePlanStep[] {
+    return variant === 'nonfiction' ? this.nonFictionPlan : this.plan;
+  }
+
   /** Whether a non-fiction guide can be built here. */
   get buildsNonFiction(): boolean {
     return this.nonFiction !== null;
@@ -133,21 +140,24 @@ export class StoryGuideFeature implements AiFeature<StoryGuideSubject, unknown> 
   }
 
   estimate(subject: StoryGuideSubject, reuse: AiEstimateReuse): Promise<AiJobEstimate> {
-    return this.estimator.estimate(subject.text, this.stepsToRun(reuse, subject.variant), reuse.models, this.plan);
+    const variant = subject.variant ?? 'fiction';
+    return this.estimator.estimate(subject.text, this.stepsToRun(reuse, variant), reuse.models, this.planOfVariant(variant));
   }
 
   /** What a build runs: everything, except an update, which runs the steps whose version or model changed. */
   stepsToRun(reuse: Pick<AiEstimateReuse, 'kind' | 'models' | 'artifact'>, variant: StoryGuideVariant = 'fiction'): string[] {
     const all = this.steps.map((step) => step.id);
     if (reuse.kind !== 'update' || !reuse.artifact) return all;
+    const slots = new Map(this.planOfVariant(variant).map(({ id, slot }) => [id, slot]));
     const changed = new Set(
       variant === 'nonfiction' && this.nonFiction
         ? nonFictionChangedSteps(this.nonFiction.parts.steps, reuse.artifact.pipeline, this.nonFiction.name)
         : changedSteps(this.steps, reuse.artifact.pipeline, this.pipeline),
     );
     for (const step of this.steps) {
-      const built = step.slot ? reuse.artifact.models?.[step.slot] : null;
-      const now = step.slot ? reuse.models[step.slot] : null;
+      const slot = slots.get(step.id);
+      const built = slot ? reuse.artifact.models?.[slot] : null;
+      const now = slot ? reuse.models[slot] : null;
       if (built && now && (built.model !== now.model || built.connectionId !== now.connectionId)) changed.add(step.id);
       if (step.dependsOn.some((id) => changed.has(id))) changed.add(step.id);
     }

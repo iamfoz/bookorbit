@@ -40,7 +40,7 @@ ChatGPT, Claude and Gemini consumer plans sign in with an account, not an API ke
 Features send requests to three slots:
 
 - **Fast**: many small requests, such as reading each passage. A quick, low-cost model fits.
-- **Careful**: fewer requests that need the best judgement, such as the final review.
+- **Careful**: fewer requests that need the best judgement, such as the review of the cast list, and the profiles in a non-fiction guide.
 - **Vision**: requests that carry a picture, such as photo scans. The model must read images.
 
 Each slot names a connection and a model; both may use the same one. Prices, in dollars per million input and output tokens, are filled in when the provider's model list carries them (OpenRouter does) and can be typed otherwise. **Try it** runs a short story-guide passage on a public-domain excerpt and shows what the model found, how long it took and what it cost, which is a cheap way to judge a model before a real book.

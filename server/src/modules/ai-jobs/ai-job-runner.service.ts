@@ -15,6 +15,7 @@ import {
   AiJobPause,
   AiUnitSkipped,
   pipelineOf,
+  slotOf,
   slotsOf,
   type AiFeature,
   type AiJobInfo,
@@ -278,7 +279,8 @@ export class AiJobRunner {
     const units = step.units(context);
     validateUnits(step, units);
     const upstream = upstreamDigest(step.dependsOn.map((id) => ({ id, data: { results: run.results(id), skipped: run.skipped(id) } })));
-    const model = step.slot ? (run.models[step.slot]?.model ?? null) : null;
+    const slot = slotOf(step, run.subject);
+    const model = slot ? (run.models[slot]?.model ?? null) : null;
     const scope: CacheScope = { feature: run.feature.id, subjectKey: run.row.subjectKey, step: step.id };
     const fingerprint = (unit: AiUnit) =>
       unitFingerprint({
@@ -371,7 +373,7 @@ export class AiJobRunner {
     if (units.length - finished > allowed) {
       throw new AiStepError(step.id, new AiJobFailure('low-coverage', `Step ${step.id} finished ${finished} of ${units.length} units`));
     }
-    const use = step.slot ? run.models[step.slot] : undefined;
+    const use = slot ? run.models[slot] : undefined;
     if (use && ran > 0) {
       run.timings.push({
         feature: run.feature.id,
@@ -432,11 +434,12 @@ export class AiJobRunner {
     };
     await stored('save', run.signal, () => this.steps.save(scope, saved));
     run.apply(step.id, unit.id, value);
-    if (step.slot && value.outcome === 'ok') run.finished.add(step.id);
+    if (slotOf(step, run.subject) && value.outcome === 'ok') run.finished.add(step.id);
   }
 
   private async request(run: JobRun, step: AiStep, request: AiStepRequest, usage: UnitUsage): Promise<AiResult> {
-    if (!step.slot) throw new Error(`Step ${step.id} runs code only and cannot send requests`);
+    const slot = slotOf(step, run.subject);
+    if (!slot) throw new Error(`Step ${step.id} runs code only and cannot send requests`);
     await run.ensureStillRunning();
     if (run.overCap()) throw new AiJobPause('over-estimate');
     let result: AiResult;
@@ -444,11 +447,11 @@ export class AiJobRunner {
       result = await this.ports.client.complete({
         ...request,
         feature: run.feature.id,
-        slot: step.slot,
+        slot,
         jobId: run.row.id,
         signal: run.signal,
         beforeSend: () => this.beforeSend(run, usage),
-        use: run.models[step.slot],
+        use: run.models[slot],
       });
     } catch (error) {
       const spent = aiErrorSpent(error);

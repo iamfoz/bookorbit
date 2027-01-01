@@ -16,8 +16,8 @@ import { AiSettingsService } from '../ai/ai-settings.service';
 import { AiStepRates } from '../ai-jobs/ai-step-rates.service';
 import {
   estimateStoryGuide,
-  STORY_GUIDE_STEP_COSTS,
   storyGuideMinutesLeft,
+  storyGuideStepSlot,
   type StoryGuidePlanStep,
   type StoryGuideStepRates,
 } from './story-guide-estimate';
@@ -30,7 +30,7 @@ export interface StoryGuideRunProgress {
   phase: string | null;
   done: number;
   total: number;
-  /** How the runner starts the steps. */
+  /** How the runner starts the steps, and their slots. */
   plan?: readonly StoryGuidePlanStep[];
 }
 
@@ -49,9 +49,9 @@ export class StoryGuideEstimator {
     private readonly rates: AiStepRates,
   ) {}
 
-  /** `models` are the connections and models the steps would use; `plan` is how the runner starts the steps. */
+  /** `models` are the connections and models the steps would use; `plan` is how the runner starts the steps, and their slots. */
   async estimate(text: Sections, steps: readonly string[], models: AiJobModels, plan?: readonly StoryGuidePlanStep[]): Promise<AiJobEstimate> {
-    const [slots, rates] = await Promise.all([this.settings.slots(), this.ratesFor(steps, models)]);
+    const [slots, rates] = await Promise.all([this.settings.slots(), this.ratesFor(steps, models, plan)]);
     return estimateStoryGuide({
       sections: text.sections,
       language: text.language,
@@ -62,6 +62,7 @@ export class StoryGuideEstimator {
     });
   }
 
+  /** What stories cost together: a batch builds no other variant. */
   async totalCost(texts: readonly Sections[], steps: readonly string[]): Promise<number | null> {
     const slots = await this.settings.slots();
     let total = 0;
@@ -86,7 +87,7 @@ export class StoryGuideEstimator {
       language: text.language,
       order: progress.order,
       steps,
-      rates: await this.ratesFor(progress.order, models),
+      rates: await this.ratesFor(progress.order, models, progress.plan),
       phase: progress.phase,
       done: progress.done,
       total: progress.total,
@@ -94,12 +95,12 @@ export class StoryGuideEstimator {
     });
   }
 
-  private async ratesFor(steps: readonly string[], models: AiJobModels): Promise<StoryGuideStepRates> {
+  private async ratesFor(steps: readonly string[], models: AiJobModels, plan?: readonly StoryGuidePlanStep[]): Promise<StoryGuideStepRates> {
     const table = await this.rates.table(STORY_GUIDE_FEATURE);
     const rates: StoryGuideStepRates = {};
     for (const step of steps) {
-      const shape = STORY_GUIDE_STEP_COSTS[step];
-      if (shape) rates[step] = table.msPerUnit(step, models[shape.slot]);
+      const slot = storyGuideStepSlot(step, plan);
+      if (slot) rates[step] = table.msPerUnit(step, models[slot]);
     }
     return rates;
   }

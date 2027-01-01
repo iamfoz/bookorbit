@@ -1,4 +1,4 @@
-import type { AiStep, AiUnit } from '../../ai-jobs/ai-feature';
+import { slotOf, slotsOf, type AiStep, type AiUnit } from '../../ai-jobs/ai-feature';
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
 import { createStoryGuidePipeline, storyGuidePipelineName } from './create-pipeline';
 import { fakeStepContext, syntheticNames, syntheticText, type FakeStepContext } from './step-context.testing';
@@ -134,7 +134,7 @@ describe('variantStep', () => {
 
   it.each([
     ['id', { id: 'other' }],
-    ['slot', { slot: 'careful' as const }],
+    ['slot', { slot: null }],
     ['dependsOn', { dependsOn: ['text', 'merge', 'review'] }],
     ['sequential', { sequential: true }],
     ['optional', { optional: true }],
@@ -142,6 +142,21 @@ describe('variantStep', () => {
     const names = fiction.steps.find((step) => step.id === 'names')!;
     const other = standIn().steps.find((step) => step.id === 'names')!;
     expect(() => variantStep(names, { ...other, ...change })).toThrow(`differs from the story step names in ${what}`);
+  });
+
+  it("sends each variant on its own step's slot, and leaves a step on one slot without a choice", () => {
+    const own = standIn((step) => (step.id === 'profiles' ? { slot: 'careful' } : {}));
+    const mixed = createVariantPipeline(fiction, own);
+    const subject = (variant?: 'fiction' | 'nonfiction') => context({}, variant).subject;
+    for (const [index, step] of mixed.steps.entries()) {
+      expect(step.slot).toBe(fiction.steps[index].slot);
+      expect(slotOf(step, subject())).toBe(fiction.steps[index].slot);
+      expect(slotOf(step, subject('fiction'))).toBe(fiction.steps[index].slot);
+      expect(slotOf(step, subject('nonfiction'))).toBe(own.steps[index].slot);
+      expect('slotFor' in step).toBe(step.id === 'profiles');
+      if (own.steps[index].slot) expect(slotsOf(mixed)).toContain(own.steps[index].slot);
+    }
+    expect(storyGuidePipelineName(mixed.steps, mixed.assembleVersion)).toBe(storyGuidePipelineName(fiction.steps, fiction.assembleVersion));
   });
 
   it('refuses a non-fiction pipeline with another number of steps, or a step out of place', () => {

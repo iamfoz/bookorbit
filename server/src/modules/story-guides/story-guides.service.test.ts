@@ -140,6 +140,7 @@ function setup(
     pipeline: storyGuidePipelineName(steps, 1),
     steps,
     stepsToRun: vi.fn().mockReturnValue(steps.map((step) => step.id)),
+    planOfVariant: vi.fn(),
     buildsNonFiction: options.nonFiction ?? false,
     pipelineOfVariant: (variant: StoryGuideVariant) => (variant === 'nonfiction' && options.nonFiction ? NON_FICTION_PIPELINE : feature.pipeline),
   };
@@ -698,6 +699,17 @@ describe('StoryGuideEstimator', () => {
     expect(await estimator().estimate(text, [], models)).toEqual({ words: 42_000, minutes: 0, cost: 0 });
   });
 
+  it("reads a step at the speed of the model on the plan's slot, for an estimate and for the time left", async () => {
+    const plan = [{ id: 'lines', after: [], slot: 'careful' as const }];
+    const progress = { order: ['lines'], phase: null, done: 0, total: 0 };
+    const fast = estimator(learned(['m']));
+    expect((await fast.estimate(text, ['lines'], models)).minutes).not.toBeNull();
+    expect((await fast.estimate(text, ['lines'], models, plan)).minutes).toBeNull();
+    expect(await fast.minutesLeft(text, ['lines'], models, progress)).not.toBeNull();
+    expect(await fast.minutesLeft(text, ['lines'], models, { ...progress, plan })).toBeNull();
+    expect((await estimator(learned(['c'])).estimate(text, ['lines'], models, plan)).minutes).not.toBeNull();
+  });
+
   it('reads each step at the speed of the model its slot uses', async () => {
     expect((await estimator(learned(['m'])).estimate(text, ['names', 'lines'], models)).minutes).not.toBeNull();
     expect((await estimator(learned(['m'])).estimate(text, ['review'], models)).minutes).toBeNull();
@@ -969,6 +981,7 @@ describe('StoryGuidesService and the non-fiction variant', () => {
     const { status } = await service.status(3, undefined, builder());
     expect(status.variant).toEqual({ suggested: 'nonfiction' });
     expect(feature.stepsToRun).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'build' }), 'nonfiction');
+    expect(feature.planOfVariant).toHaveBeenLastCalledWith('nonfiction');
 
     const reader = setup({ nonFiction: true, genres: PHILOSOPHY });
     expect((await reader.service.status(3, undefined, user())).status).not.toHaveProperty('variant');
@@ -993,6 +1006,7 @@ describe('StoryGuidesService and the non-fiction variant', () => {
     const story = setup({ nonFiction: true, artifact: guide('x0.old') });
     expect((await story.service.status(3, undefined, builder())).status.guide).toMatchObject({ outdated: true });
     expect(story.feature.stepsToRun).toHaveBeenCalledWith(expect.objectContaining({ kind: 'update' }), 'fiction');
+    expect(story.feature.planOfVariant).toHaveBeenLastCalledWith('fiction');
   });
 
   it('marks a job that builds non-fiction, and times it by its own steps', async () => {

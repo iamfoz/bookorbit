@@ -29,7 +29,7 @@ describe('createNonFictionGuidePipeline', () => {
   const name = nonFictionPipelineName(pipeline.steps, pipeline.assembleVersion);
 
   it('has the pinned name: a change to a step version or the assembly changes it and marks built guides outdated', () => {
-    expect(name).toBe(`nf.x${STORY_TEXT_EXTRACTION_VERSION}te4na6me8re8ti6li5pr6su8as7`);
+    expect(name).toBe(`nf.x${STORY_TEXT_EXTRACTION_VERSION}te4na6me8re8ti6li5pr7su8as7`);
     expect(pipeline.assembleVersion).toBe(NON_FICTION_ASSEMBLE_VERSION);
   });
 
@@ -47,10 +47,11 @@ describe('createNonFictionGuidePipeline', () => {
     expect(storyGuideVariantOfPipeline(story)).toBe('fiction');
   });
 
-  it('has the story pipeline step for step: the same ids, slots, order, flags and what each reads', () => {
+  it('has the story pipeline step for step: the same ids, order, flags and what each reads, and the same slots but for the profiles', () => {
     const shape = (steps: typeof pipeline.steps) =>
       steps.map((step) => ({ id: step.id, slot: step.slot, dependsOn: step.dependsOn, sequential: !!step.sequential, optional: !!step.optional }));
-    expect(shape(pipeline.steps)).toEqual(shape(fiction.steps));
+    expect(shape(pipeline.steps)).toEqual(shape(fiction.steps).map((step) => (step.id === 'profiles' ? { ...step, slot: 'careful' } : step)));
+    expect(fiction.steps.find((step) => step.id === 'profiles')!.slot).toBe('fast');
   });
 
   it('has each step and the assembly at the version of its last change', () => {
@@ -61,7 +62,7 @@ describe('createNonFictionGuidePipeline', () => {
       review: 8,
       ties: 6,
       lines: 5,
-      profiles: 6,
+      profiles: 7,
       summaries: 8,
     });
     expect(pipeline.assembleVersion).toBe(7);

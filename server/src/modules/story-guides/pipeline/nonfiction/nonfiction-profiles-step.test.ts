@@ -587,8 +587,8 @@ describe('nonFictionProfilesAiStep', () => {
     profiles,
   });
 
-  it('is the profiles step of the story pipeline in id, slot, order and what it reads', () => {
-    expect(step).toMatchObject({ id: 'profiles', version: 6, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
+  it('is the profiles step of the story pipeline in id, order and what it reads, on the careful slot', () => {
+    expect(step).toMatchObject({ id: 'profiles', version: 7, slot: 'careful', dependsOn: ['text', 'merge', 'review'], sequential: true });
     expect(step.optional).toBeUndefined();
     expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
   });

@@ -698,20 +698,21 @@ export class StoryGuidesService {
   /** From the job's progress and the speed its own models have shown, not from the clock. */
   private minutesLeft(row: AiJobRow, text: BookFileTextRow, artifact: AiArtifactInfo | null, current: AiJobModels): Promise<number | null> {
     const models: AiJobModels = { ...current, ...row.models };
+    const variant = variantOfRef(row.subjectRef);
     const steps = this.feature.stepsToRun(
       {
         kind: row.kind as AiJobKind,
         models,
         artifact: artifact ? { pipeline: artifact.pipeline, generation: artifact.generation, models: artifact.models } : null,
       },
-      variantOfRef(row.subjectRef),
+      variant,
     );
     return this.estimator.minutesLeft(text, steps, models, {
       order: this.feature.steps.map((step) => step.id),
       phase: row.phase,
       done: row.done,
       total: row.total,
-      plan: this.feature.plan,
+      plan: this.feature.planOfVariant(variant),
     });
   }
 
@@ -731,7 +732,7 @@ export class StoryGuidesService {
       },
       variant,
     );
-    const estimate = await this.estimator.estimate(text, steps, models, this.feature.plan);
+    const estimate = await this.estimator.estimate(text, steps, models, this.feature.planOfVariant(variant));
     return { words: estimate.words, minutes: estimate.minutes, ...(withCost ? { cost: estimate.cost } : {}) };
   }
 }

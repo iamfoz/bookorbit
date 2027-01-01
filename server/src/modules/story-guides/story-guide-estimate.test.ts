@@ -132,6 +132,17 @@ describe('estimateStoryGuide', () => {
     expect(estimateStoryGuide({ sections, steps: ['names'], prices: PRICES, rates: { names: MINUTE } }).minutes).not.toBeNull();
   });
 
+  it("prices a step on the plan's slot, and on the story's where the plan names none", () => {
+    const cost = (slot?: 'fast' | 'careful', prices: Parameters<typeof estimateStoryGuide>[0]['prices'] = PRICES) =>
+      estimateStoryGuide({ sections, steps: ['profiles'], prices, rates: {}, plan: [{ id: 'profiles', after: [], ...(slot ? { slot } : {}) }] }).cost;
+    const story = estimateStoryGuide({ sections, steps: ['profiles'], prices: PRICES, rates: {} }).cost!;
+    expect(cost()).toBe(story);
+    expect(cost('fast')).toBe(story);
+    // Both careful prices are ten times the fast ones.
+    expect(cost('careful')).toBeCloseTo(story * 10, 2);
+    expect(cost('careful', { fast: PRICES.fast, careful: null })).toBeNull();
+  });
+
   it('prices only the steps that run, and leaves cost null for a slot without prices', () => {
     const full = estimateStoryGuide({ sections, steps: ALL_STEPS, prices: PRICES, rates: RATES });
     const review = estimateStoryGuide({ sections, steps: ['review'], prices: PRICES, rates: RATES });

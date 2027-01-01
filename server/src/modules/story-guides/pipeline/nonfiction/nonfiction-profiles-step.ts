@@ -573,7 +573,7 @@ function earlierResults(ctx: Pick<AiStepContext, 'results'>, units: readonly Lin
   return units.slice(0, index).flatMap((unit) => (done.has(unit.id) ? [done.get(unit.id) as NonFictionProfilesResult] : []));
 }
 
-/** `profiles` for non-fiction: the profile of each entry the book says enough of, chained chapter to chapter, on the fast slot. */
+/** `profiles` for non-fiction: the profile of each entry the book says enough of, chained chapter to chapter, on the careful slot. */
 export function nonFictionProfilesAiStep(): AiStep<StoryGuideSubject> {
   const prepare = (ctx: Parameters<AiStep<StoryGuideSubject>['fingerprint']>[0], id: string) => {
     const text = textResult(ctx);
@@ -592,8 +592,8 @@ export function nonFictionProfilesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'profiles',
-    version: 6,
-    slot: 'fast',
+    version: 7,
+    slot: 'careful',
     dependsOn: ['text', 'merge', 'review'],
     sequential: true,
     units: (ctx) => linesUnits(textResult(ctx)).units.map((unit) => ({ id: unit.id })),

@@ -37,6 +37,7 @@ function proseOf(language: string | null | undefined): ProseShape {
  * is read once by `names` and once by `ties` on top of `callIn`.
  */
 interface StepCost {
+  /** The story pipeline's slot; a plan may put the step on another. */
   slot: AiSlot;
   /** One call per passage, per unit of the `lines` step (a chapter, or a part of a long one), or one for the book. */
   unit: 'passage' | 'lines' | 'book';
@@ -71,6 +72,8 @@ export type StoryGuideStepRates = Partial<Record<string, number | null>>;
 export interface StoryGuidePlanStep {
   id: string;
   after: readonly string[];
+  /** The slot the step uses, where the plan's variant says. */
+  slot?: AiSlot | null;
 }
 
 export interface StoryGuideEstimateInput {
@@ -82,7 +85,7 @@ export interface StoryGuideEstimateInput {
   steps: readonly string[];
   prices: Partial<Record<AiSlot, AiModelPrices | null>>;
   rates: StoryGuideStepRates;
-  /** How the runner starts the steps. Without it they are timed one after another. */
+  /** How the runner starts the steps and the slots they use. Without it they are timed one after another, on the story's slots. */
   plan?: readonly StoryGuidePlanStep[];
 }
 
@@ -147,6 +150,12 @@ function wallMs(times: ReadonlyMap<string, number>, plan: readonly StoryGuidePla
   return Math.max(0, ...ends.values());
 }
 
+/** The slot a model step uses: the plan's own, or the story pipeline's. Null for a step that runs code only. */
+export function storyGuideStepSlot(step: string, plan?: readonly StoryGuidePlanStep[]): AiSlot | null {
+  const shape = STORY_GUIDE_STEP_COSTS[step];
+  return shape ? (plan?.find(({ id }) => id === step)?.slot ?? shape.slot) : null;
+}
+
 function toMinutes(ms: number): number {
   return Math.max(1, Math.ceil(ms / 60_000));
 }
@@ -169,7 +178,7 @@ export function estimateStoryGuide(input: StoryGuideEstimateInput): AiJobEstimat
     const rate = input.rates[step];
     if (rate == null) timed = false;
     else times.set(step, stepMs(shape, count, rate));
-    const prices = input.prices[shape.slot];
+    const prices = input.prices[storyGuideStepSlot(step, input.plan) ?? shape.slot];
     if (!prices) cost = null;
     else if (cost !== null) {
       const tokensIn = storyTokens * shape.read + shape.callIn * count;

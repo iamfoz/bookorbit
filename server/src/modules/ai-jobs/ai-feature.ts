@@ -73,6 +73,8 @@ export interface AiStep<Subject extends AiSubject = AiSubject> {
   /** Bumped by any change to the step's prompt, schema or checks. */
   version: number;
   slot: AiSlot | null;
+  /** The slot for one subject, where it is not `slot`. It must be a slot some step of the feature declares. */
+  slotFor?(subject: Subject): AiSlot | null;
   dependsOn: string[];
   units(ctx: AiRunContext<Subject>): AiUnit[];
   /**
@@ -178,6 +180,11 @@ export class AiJobPause extends Error {
 /** The pipeline a subject is built by. */
 export function pipelineOf<Subject extends AiSubject>(feature: Pick<AiFeature<Subject>, 'pipeline' | 'pipelineFor'>, subject: Subject): string {
   return feature.pipelineFor?.(subject) ?? feature.pipeline;
+}
+
+/** The slot a step sends a subject's requests on. */
+export function slotOf<Subject extends AiSubject>(step: Pick<AiStep<Subject>, 'slot' | 'slotFor'>, subject: Subject): AiSlot | null {
+  return step.slotFor ? step.slotFor(subject) : step.slot;
 }
 
 /** The slots a feature's steps send requests on. */

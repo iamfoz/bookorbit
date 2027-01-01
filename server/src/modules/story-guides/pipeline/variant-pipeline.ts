@@ -1,6 +1,6 @@
 import type { StoryGuideVariant } from '@bookorbit/types';
 
-import type { AiRunContext, AiStep } from '../../ai-jobs/ai-feature';
+import { slotOf, type AiRunContext, type AiStep } from '../../ai-jobs/ai-feature';
 import { hashOf } from '../../ai-jobs/ai-fingerprint';
 import type { StoryGuidePipeline } from './story-guide-pipeline';
 import type { StoryGuideSubject } from './story-guide-subject';
@@ -20,7 +20,8 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
 
 function stepDifference(fiction: AiStep<StoryGuideSubject>, nonFiction: AiStep<StoryGuideSubject>): string | null {
   if (fiction.id !== nonFiction.id) return 'id';
-  if (fiction.slot !== nonFiction.slot) return 'slot';
+  // Each may use its own model, but a step that runs code only does so for both.
+  if ((fiction.slot === null) !== (nonFiction.slot === null)) return 'slot';
   if (!sameList(fiction.dependsOn, nonFiction.dependsOn)) return 'dependsOn';
   if (!!fiction.sequential !== !!nonFiction.sequential) return 'sequential';
   if (!!fiction.optional !== !!nonFiction.optional) return 'optional';
@@ -30,7 +31,7 @@ function stepDifference(fiction: AiStep<StoryGuideSubject>, nonFiction: AiStep<S
 /**
  * One step under the fiction step's id, version and place in the plan. A fiction subject gets the
  * fiction step's units, fingerprint and result untouched; a non-fiction subject gets the other
- * step's, under a fingerprint no fiction unit can have.
+ * step's, on that step's slot, under a fingerprint no fiction unit can have.
  */
 export function variantStep(fiction: AiStep<StoryGuideSubject>, nonFiction: AiStep<StoryGuideSubject>): AiStep<StoryGuideSubject> {
   const differs = stepDifference(fiction, nonFiction);
@@ -45,6 +46,7 @@ export function variantStep(fiction: AiStep<StoryGuideSubject>, nonFiction: AiSt
       isNonFiction(ctx) ? hashOf('nonfiction', nonFiction.version, nonFiction.fingerprint(ctx, unit)) : fiction.fingerprint(ctx, unit),
     run: (ctx, unit) => (isNonFiction(ctx) ? nonFiction.run(ctx, unit) : fiction.run(ctx, unit)),
   };
+  if (fiction.slot !== nonFiction.slot) step.slotFor = (subject) => slotOf(subject.variant === 'nonfiction' ? nonFiction : fiction, subject);
   if (fiction.sequential !== undefined) step.sequential = fiction.sequential;
   if (fiction.optional !== undefined) step.optional = fiction.optional;
   return step;

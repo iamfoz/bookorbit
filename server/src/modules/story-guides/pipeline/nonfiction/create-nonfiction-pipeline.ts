@@ -30,7 +30,7 @@ export function nonFictionPipelineName(steps: readonly { id: string; version: nu
   return STORY_GUIDE_NONFICTION_PIPELINE_PREFIX + parts.join('');
 }
 
-/** The non-fiction guide's steps, with the story guide's ids, slots and order, and its payload assembly. */
+/** The non-fiction guide's steps, with the story guide's ids and order, and its payload assembly. Only `profiles` is on another slot. */
 export function createNonFictionGuidePipeline(source: StoryTextSource): StoryGuidePipeline {
   const logger = new Logger('StoryGuidePipeline');
   const steps = [

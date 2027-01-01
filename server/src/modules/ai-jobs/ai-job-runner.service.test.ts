@@ -62,6 +62,32 @@ describe('AiJobRunner', () => {
     expect(h.saves.find((save) => save.step === 'names')).toBeDefined();
   });
 
+  it("sends a step on the slot it gives the subject, and times and caches its units under that slot's model", async () => {
+    const h = createRunnerHarness();
+    const step = h.feature.steps.find((item) => item.id === 'names')!;
+    step.slotFor = (subject) => (subject.passages.length === 2 ? 'careful' : 'fast');
+    h.client.handler = (request) =>
+      defaultAnswer(
+        request.jobId && request.schema && 'names' in (request.schema as { properties: object }).properties ? { ...request, slot: 'fast' } : request,
+      );
+    const row = h.job(2);
+    const outcome = await h.run(row);
+    expect(h.client.calls.map((call) => [call.slot, call.use?.model])).toEqual(Array(3).fill(['careful', 'careful-model']));
+    expect(outcome.kind === 'completed' && outcome.timings.map(({ step: id, model }) => [id, model])).toEqual([
+      ['names', 'careful-model'],
+      ['summary', 'careful-model'],
+    ]);
+
+    h.client.calls.length = 0;
+    step.slotFor = () => 'fast';
+    await h.run(row);
+    expect(h.client.calls.filter((call) => call.slot === 'fast')).toHaveLength(2);
+
+    h.client.calls.length = 0;
+    await h.run(h.job(3));
+    expect(h.client.calls.map((call) => call.slot)).toEqual(['fast', 'fast', 'fast', 'careful']);
+  });
+
   it('reports progress per step', async () => {
     const h = createRunnerHarness();
     await h.run(h.job(3));

@@ -119,7 +119,7 @@ describe('StoryGuideFeature with both variants', () => {
     const artifact = { pipeline: nonFictionPipelineName(standIn({ names: 2, summaries: 0 }).steps, 1), generation: 1, models: MODELS };
     const reuse = { kind: 'update' as const, generation: 1, models: MODELS, artifact };
     await feature.estimate(await feature.resolveSubject({ bookId: 3, fileId: 11, variant: 'nonfiction' }), reuse);
-    expect(estimator.estimate).toHaveBeenLastCalledWith(expect.anything(), ['summaries'], MODELS, feature.plan);
+    expect(estimator.estimate).toHaveBeenLastCalledWith(expect.anything(), ['summaries'], MODELS, feature.planOfVariant('nonfiction'));
     await feature.estimate(await feature.resolveSubject({ bookId: 3, fileId: 11 }), reuse);
     expect(estimator.estimate).toHaveBeenLastCalledWith(
       expect.anything(),
@@ -146,5 +146,26 @@ describe('the pipelines the module puts together', () => {
     expect(feature.pipelineOfVariant('nonfiction')).toBe(nonFictionPipelineName(nonFiction.steps, nonFiction.assembleVersion));
     expect(feature.pipelineOfVariant('nonfiction').length).toBeLessThanOrEqual(40);
     expect(() => validateFeature(feature as never)).not.toThrow();
+  });
+
+  it("writes non-fiction profiles on the careful slot, in the plan, an update's steps and the estimate, and a story's on the fast one", async () => {
+    const { feature, estimator } = makeFeature(createVariantPipeline(createStoryGuidePipeline(source), nonFiction));
+    const slots = (variant: 'fiction' | 'nonfiction') => Object.fromEntries(feature.planOfVariant(variant).map(({ id, slot }) => [id, slot]));
+    expect(slots('fiction')).toMatchObject({ names: 'fast', review: 'careful', profiles: 'fast', summaries: 'fast' });
+    expect(slots('nonfiction')).toEqual({ ...slots('fiction'), profiles: 'careful' });
+
+    const changed = (variant: 'fiction' | 'nonfiction', slot: 'fast' | 'careful') => {
+      const built = { ...MODELS, [slot]: { connectionId: 1, model: 'older' } };
+      const artifact = { pipeline: feature.pipelineOfVariant(variant), generation: 1, models: built };
+      return feature.stepsToRun({ kind: 'update', models: MODELS, artifact }, variant);
+    };
+    expect(changed('nonfiction', 'careful')).toEqual(['review', 'ties', 'lines', 'profiles']);
+    expect(changed('fiction', 'careful')).toEqual(changed('nonfiction', 'careful'));
+
+    const reuse = { kind: 'build' as const, generation: 1, models: MODELS, artifact: null };
+    await feature.estimate(await feature.resolveSubject({ bookId: 3, fileId: 11, variant: 'nonfiction' }), reuse);
+    expect(estimator.estimate.mock.lastCall![3]).toEqual(feature.planOfVariant('nonfiction'));
+    await feature.estimate(await feature.resolveSubject({ bookId: 3, fileId: 11 }), reuse);
+    expect(estimator.estimate.mock.lastCall![3]).toEqual(feature.plan);
   });
 });
