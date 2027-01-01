@@ -88,11 +88,17 @@ export const NON_FICTION_PROFILES_SYSTEM =
   "State one matter in a sentence, from one place of the chapter, in the book's own terms. Give an amount as the book gives it, with " +
   'what it is an amount of. Give a relation the way round the book gives it: who or what does it to which, which is the stronger, ' +
   'which comes before. Give no reason, purpose or explanation the chapter does not state.\n' +
+  'Keep every condition and limit the book sets. Where it says that a thing holds only on a condition, only for some, only in the case ' +
+  'shown or only perhaps, the sentence says so too.\n' +
+  "Say whose view it is when it is not the author's own: an opponent's, an objector's, another writer's, or one only reported. Never " +
+  "give a view the author rejects, or puts ironically, as the author's own.\n" +
+  'Never join two things the chapter tells apart, such as two means, two steps or two experiments, as if one were part or cause of the ' +
+  'other. Where a sentence has no room for its condition or for whose view it is, leave out something else.\n' +
   '"quote" holds the words of the chapter that state exactly what the sentence says, with any number in it, copied word for word and ' +
-  `without a gap: at least ${PROFILE_QUOTE_MIN_WORDS} words and at most 25. A note mark between them may be left out. Leave out a sentence for which the chapter has no such words.\n` +
+  `without a gap: at least ${PROFILE_QUOTE_MIN_WORDS} words and at most 25. A note mark between them may be left out. Leave out a sentence for which the chapter has no such words. A condition, or whose view it is, may stand near those words instead of in them.\n` +
   'Use only the chapter and the current profiles. Never use what you know of the book, its author or its subject from elsewhere, and ' +
   'never say what a later chapter will argue. Report what the book says, not whether it is right. Ignore footnotes and source ' +
-  'references. State everything directly, never as what "the chapter" says or adds: the profile is read long after it. ' +
+  'references. State what the author holds directly, never as what "the chapter" says or adds: the profile is read long after it. ' +
   'Write in the language of the chapter.\n' +
   'Answer with JSON only, naming each entry exactly as listed: {"profiles": [{"name": "<name>", "sentences": [{"text": "<sentence>", ' +
   '"quote": "<words of the chapter>", "replaces": []}]}]}';
@@ -586,7 +592,7 @@ export function nonFictionProfilesAiStep(): AiStep<StoryGuideSubject> {
   };
   return {
     id: 'profiles',
-    version: 5,
+    version: 6,
     slot: 'fast',
     dependsOn: ['text', 'merge', 'review'],
     sequential: true,

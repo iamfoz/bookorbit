@@ -48,7 +48,7 @@ describe('non-fiction profiles prompt', () => {
         .update(NON_FICTION_PROFILES_SYSTEM + NON_FICTION_PROFILES_AGAIN + NON_FICTION_PROFILES_FAULTS)
         .digest('hex')
         .slice(0, 16),
-    ).toBe('236b8950b3cce6fe');
+    ).toBe('35d318041a696f10');
   });
 
   it('is not the story prompt, and asks for the definition as refined and its part in the argument', () => {
@@ -63,6 +63,9 @@ describe('non-fiction profiles prompt', () => {
     expect(NON_FICTION_PROFILES_SYSTEM).toContain('copied word for word and without a gap');
     expect(NON_FICTION_PROFILES_SYSTEM).toContain('Give a relation the way round the book gives it');
     expect(NON_FICTION_PROFILES_SYSTEM).toContain('Give no reason, purpose or explanation the chapter does not state.');
+    expect(NON_FICTION_PROFILES_SYSTEM).toContain('Keep every condition and limit the book sets');
+    expect(NON_FICTION_PROFILES_SYSTEM).toContain("Say whose view it is when it is not the author's own");
+    expect(NON_FICTION_PROFILES_SYSTEM).toContain('Never join two things the chapter tells apart');
   });
 
   it('sends the chapter and each entry with its subkind, other names and numbered sentences, those of a joined entry numbered on', () => {
@@ -585,7 +588,7 @@ describe('nonFictionProfilesAiStep', () => {
   });
 
   it('is the profiles step of the story pipeline in id, slot, order and what it reads', () => {
-    expect(step).toMatchObject({ id: 'profiles', version: 5, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
+    expect(step).toMatchObject({ id: 'profiles', version: 6, slot: 'fast', dependsOn: ['text', 'merge', 'review'], sequential: true });
     expect(step.optional).toBeUndefined();
     expect(step.units(fakeStepContext(results()))).toEqual([{ id: 'c1' }, { id: 'c2' }]);
   });
